@@ -302,7 +302,6 @@ impl Chord {
     }
 }
 
-/// As in the settings.
 impl Chord {
     /// As it is written on the keys: "Ctrl+B".
     pub fn label(&self) -> String {
@@ -317,6 +316,7 @@ impl Chord {
     }
 }
 
+/// As in the settings.
 impl fmt::Display for Chord {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(if self.ctrl { "C-" } else { "" })?;

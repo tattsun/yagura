@@ -110,6 +110,9 @@ impl Guide {
             w: w.round(),
             h,
         };
+        // The corners of the frames are less round: they would show behind it.
+        let foot = c.px(9.0);
+        c.fill(Rect { y: rect.y + rect.h - foot, h: foot, ..rect }, theme.bg);
         panel(rect, theme, c);
         let step = (inner + gap) / columns as f32;
         for (i, key) in keys.into_iter().enumerate() {
