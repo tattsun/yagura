@@ -97,7 +97,14 @@ macOS; [the README](README.md#keys) has the others.
 - **Names of tabs** follow `cd`. While `sleep 10` or `top` runs, the tab has the
   name of that program, even where the prompt sets a title (as bash on Ubuntu
   does).
-- **Groups** in the sidebar: tabs in different repositories get different ones.
+- **Groups** in the sidebar: tabs in different repositories get different ones, and
+  a repository has the same color after a restart. Open tabs in two repositories in
+  turns: the numbers go from the top to the bottom, and Ctrl+B and `n` does too. `cd`
+  to the other one takes the tab there, and `cd` there and back at once does not.
+- **Many tabs**: with 30 of them, the wheel scrolls the sidebar, the selected tab
+  comes into view when you change to it, and dragging still works.
+- **Colors**: with `background = "#fdf6e3"` and `foreground = "#586e75"` under
+  `[colors]`, everything around the terminal can be read too.
 - **Search**: ⌘F jumps to the latest match while you type; Enter, Shift+Enter,
   Esc. Try it with Japanese too.
 - **Language**: with `language = "en"` and with `"ja"` under `[ui]`, nothing is cut
@@ -109,8 +116,10 @@ macOS; [the README](README.md#keys) has the others.
 - **List of shells** (Windows): open a tab of each, then reorder
   `[[shell.profiles]]` and remove one. Open tabs keep running, splitting them gives
   the same shell, and new tabs and the list follow the file.
-- **Agents**: run `claude`. The tab has a blue ● while it works and a yellow ● when
-  it waits, with `(1m)` after a minute. In another tab, you get a notification.
+- **Agents**: run `claude`. The tab has a turning ring, the time and what it is doing
+  while it works, and an amber ● when it waits. Look at another tab: you get a
+  notification, and a card in the sidebar with its question. A click on the card goes
+  there. With the tabs at the top, so does one on the name in the line at the bottom.
   - Quit it while you look at another tab: a green ✓, which goes away when you look
     at the tab. Quit it while you watch: no ✓.
   - ⌘J goes to the next tab that waits or is done.

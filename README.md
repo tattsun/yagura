@@ -15,16 +15,21 @@ you, and which one is done.
 ## What it does
 
 - **Tabs grouped by project.** A tab belongs to the Git repository its shell is
-  in. The list is a sidebar, or a bar at the top if you prefer.
+  in. Every project has a color and keeps it: its name, the selected tab, the frame
+  around the selected pane and the line at the bottom are all in it. The list is a
+  sidebar, or a bar at the top if you prefer.
 - **Agent status.** A tab where a known agent runs (Claude Code, Codex, Gemini
   CLI, Aider and others; [the list is yours to change](docs/configuration.md#agents))
   has a mark:
-  - blue ● — it is working
-  - yellow ● — it is waiting for you, with the minutes if it has been waiting
-    for longer than one
+  - a turning ring — it is working. The sidebar also has the time it has been
+    working for, and the last thing it said it is doing
+  - amber ● — it is waiting for you
   - green ✓ — it has exited, and you have not looked yet
 
-  yagura tells the first two apart by whether the program keeps writing output.
+  A card above the tabs shows who is waiting, for how long and what for. Click on it
+  to go there. If the tabs are at the top, the line at the bottom has the name.
+
+  yagura tells working and waiting apart by whether the program keeps writing output.
   When an agent you are not looking at starts to wait or exits, you get a
   notification (macOS and Windows).
 - **Panes.** Split a tab side by side or stacked, and split the panes again.
@@ -99,7 +104,7 @@ gh attestation verify yagura-macos.zip -R tattsun/yagura
 yagura opens with one tab that runs your login shell (on Windows, the first shell
 in [its list](#choose-a-shell-on-windows)). Open more tabs with <kbd>⌘T</kbd> on
 macOS or <kbd>Ctrl+Shift+T</kbd> elsewhere; they start in the directory of the
-current one. The sidebar shows the most important keys at its bottom.
+current one. [The keys](#keys) are below.
 
 Closing the last tab quits yagura. Tabs are not restored the next time.
 
@@ -112,7 +117,7 @@ mistakes are shown at the bottom of the window.
 
 ### Choose a shell on Windows
 
-<kbd>Ctrl+Shift+Alt+T</kbd>, or a click on `+ New tab ▾` below the tabs (`+ ▾` if
+<kbd>Ctrl+Shift+Alt+T</kbd>, or a click on `New tab ▾` below the tabs (`+ ▾` if
 they are at the top), lists your WSL distributions, PowerShell and cmd. Type a few
 letters to narrow it down, and press <kbd>Enter</kbd>.
 
@@ -150,9 +155,14 @@ Good to know:
   one.
 - **Ctrl+C and Ctrl+V** (Windows, Linux) go to the program as usual when there is
   nothing selected, or no text to paste.
-- **Mouse**: drag tabs to reorder them, click one with the middle button to close
-  it, and drag the edge of the sidebar or the line between two panes. In a
-  program that uses the mouse itself, hold <kbd>Shift</kbd> to select text.
+- **Numbers of tabs**: tabs are counted from the top of the sidebar, or from the left
+  if they are at the top, and all keys go by that order. The tabs of a project are
+  next to each other, with new ones at the end. If you `cd` to another project, the
+  tab moves there after a moment. Nothing else changes the order but you.
+- **Mouse**: drag a tab to another place in its project. Drag it further, or drag the
+  name of the project, and the whole project moves. Click a tab with the middle
+  button to close it, and drag the edge of the sidebar or the line between two panes.
+  In a program that uses the mouse itself, hold <kbd>Shift</kbd> to select text.
 - These keys cannot be changed.
 
 ### Keys of tmux
@@ -164,7 +174,7 @@ these. The sidebar shows the most important ones while yagura waits for it.
 |---|---|
 | `c` | New tab |
 | `n` / `p` / `l` | Next tab / previous tab / the tab you were in before |
-| `1` – `9`, `0` | Go to the tab with that number; `0` is the tenth |
+| `1` – `9`, `0` | Go to the tab with that number, as you see it in the list; `0` is the tenth |
 | `w` or `f` | Find a tab |
 | `,` | Rename the tab. An empty name brings back the automatic one |
 | `&` | Close the tab |

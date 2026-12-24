@@ -1,0 +1,707 @@
+//! The list of tabs on the left. At the top is a card for the agents that wait
+//! for the user, at the bottom the way to a new tab, and in between the tabs by
+//! project.
+//!
+//! The tabs keep their order whatever happens in them, or they would be hard to
+//! find. When there are many, they move closer together, and after that the list
+//! scrolls. The card gives way to them in a low window: it leaves out the other
+//! agents first, then what the first one asks.
+
+use crate::agent::State;
+use crate::canvas::{Canvas, Font, Hit};
+use crate::lang::Lang;
+use crate::pane::Rect;
+use crate::theme::{Theme, Tint, mix};
+
+/// An agent that waits.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Waiting {
+    /// The index of its tab.
+    pub tab: usize,
+    pub pane: u64,
+    pub project: String,
+    pub name: String,
+    /// "waiting 2 min", and the same as "2m". That is empty at first.
+    pub since: String,
+    pub short_since: String,
+    /// What it asks, in lines.
+    pub question: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Group {
+    pub name: String,
+    pub color: usize,
+    pub tabs: Vec<TabRow>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct TabRow {
+    pub index: usize,
+    pub name: String,
+    pub state: State,
+    /// How long it has been in that state, or empty.
+    pub time: String,
+    /// What the agent in it does right now, or empty.
+    pub activity: String,
+    pub selected: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Sidebar {
+    pub lang: Lang,
+    /// The one that is shown in full comes first.
+    pub waiting: Vec<Waiting>,
+    pub groups: Vec<Group>,
+    pub new_tab: String,
+    /// The keys for it, or empty.
+    pub new_tab_keys: String,
+    /// Keys for what is open right now. They take the place of the button.
+    pub hints: Vec<&'static str>,
+}
+
+/// How far down the list is scrolled.
+#[derive(Default)]
+pub struct Scroll {
+    offset: f32,
+    /// The user has just scrolled, and may leave the selected tab behind.
+    by_hand: bool,
+    /// As of the last frame: which tab is selected, out of how many, and whether
+    /// all of it can be seen.
+    selected: (usize, usize),
+    in_view: bool,
+}
+
+impl Scroll {
+    pub fn by(&mut self, pixels: f32) {
+        self.offset += pixels;
+        self.by_hand = true;
+    }
+
+    /// Keeps the selected tab in view, unless the user has scrolled away from it
+    /// and selected no other since.
+    fn settle(&mut self, selected: (usize, usize), row: Option<(f32, f32)>, room: f32, all: f32) {
+        let (top, bottom) = row.unwrap_or_default();
+        if !self.by_hand && (self.in_view || self.selected != selected) {
+            self.offset = self.offset.min(top).max(bottom - room);
+        }
+        self.offset = self.offset.clamp(0.0, (all - room).max(0.0)).round();
+        self.by_hand = false;
+        self.selected = selected;
+        self.in_view = top >= self.offset && bottom <= self.offset + room;
+    }
+}
+
+/// The heights of the rows of tabs, in the design.
+struct Spacing {
+    above_heading: f32,
+    below_heading: f32,
+    /// Above and below the text of a tab.
+    padding: f32,
+}
+
+const LINE: f32 = 20.0;
+const SECOND_LINE: f32 = 17.0;
+const RADIUS: f32 = 7.0;
+
+const ROOMY: Spacing = Spacing { above_heading: 13.0, below_heading: 6.0, padding: 6.0 };
+const DENSE: Spacing = Spacing { above_heading: 7.0, below_heading: 2.0, padding: 2.0 };
+
+/// The height of the button for a new tab.
+const FOOTER: f32 = LINE + 20.0;
+
+/// The height of a card with a question, and the space around it. What the
+/// spacing is may not depend on whether an agent waits right now.
+const USUAL_CARD: f32 = 123.0;
+
+/// What there is room for from left to right.
+struct Columns {
+    /// Outside the row of a tab, and in it left and right of the text.
+    outer: f32,
+    inner: f32,
+    number: Option<f32>,
+    gap: f32,
+    time: bool,
+}
+
+impl Columns {
+    fn of(width: f32, c: &mut Canvas, tabs: usize) -> Self {
+        let wide = |design: f32| width >= c.px(design);
+        let (roomy, number, time) = (wide(210.0), wide(140.0), wide(180.0));
+        let digits = c.width(&tabs.to_string(), Font::NORMAL);
+        let (padding, gap) = if roomy { (12.0, 9.0) } else { (6.0, 6.0) };
+        Self {
+            outer: c.px(padding),
+            inner: c.px(padding),
+            number: number.then(|| digits.max(c.px(16.0))),
+            gap: c.px(gap),
+            time,
+        }
+    }
+}
+
+impl Sidebar {
+    pub fn draw(&self, area: Rect, theme: &Theme, scroll: &mut Scroll, c: &mut Canvas) {
+        c.fill(area, theme.sidebar);
+        c.click(area, Hit::Nothing);
+        let tabs: usize = self.groups.iter().map(|group| group.tabs.len()).sum();
+        let columns = Columns::of(area.w, c, tabs);
+        let footer_h = self.footer_h(area.h, c);
+        let room = area.h - footer_h;
+        let card = Card::for_room(self, room * 0.5, c);
+        let list_top = card.as_ref().map_or(c.px(4.0), |card| c.px(12.0) + card.h + c.px(6.0));
+        let list = Rect { y: area.y + list_top, h: (room - list_top).max(0.0), ..area };
+
+        let height = |spacing: &Spacing, c: &Canvas| {
+            let heading = c.px(spacing.above_heading + LINE + spacing.below_heading);
+            let tab = c.px(LINE + 2.0 * spacing.padding);
+            self.groups.len() as f32 * heading + tabs as f32 * tab
+        };
+        // As with the card, it does not count that there are hints right now.
+        let roomy = height(&ROOMY, c) <= area.h - c.px(FOOTER + USUAL_CARD);
+        let spacing = if roomy { ROOMY } else { DENSE };
+        let overflows = self.draw_list(list, &spacing, &columns, theme, scroll, c);
+
+        let footer = Rect { y: area.y + room, h: footer_h, ..area };
+        if overflows {
+            // The rows that are only half in the list stick out of it.
+            c.fill(Rect { h: list.y - area.y, ..area }, theme.sidebar);
+            c.fill(footer, theme.sidebar);
+            c.fill(Rect { h: c.m.thin(), ..footer }, theme.line);
+        }
+        if let Some(card) = card {
+            let padding = c.px(12.0).min(columns.outer);
+            let place = Rect {
+                x: area.x + padding,
+                y: area.y + c.px(12.0),
+                w: area.w - 2.0 * padding,
+                h: card.h,
+            };
+            card.draw(self, place, theme, c);
+        }
+        self.draw_footer(footer, columns.outer + columns.inner, theme, c);
+    }
+
+    /// Returns whether there is more of it than fits.
+    fn draw_list(
+        &self,
+        list: Rect,
+        spacing: &Spacing,
+        columns: &Columns,
+        theme: &Theme,
+        scroll: &mut Scroll,
+        c: &mut Canvas,
+    ) -> bool {
+        let heading_h = c.px(spacing.above_heading + LINE + spacing.below_heading);
+        let row_h = |tab: &TabRow, c: &Canvas| {
+            let second = if tab.shows_activity() { SECOND_LINE } else { 0.0 };
+            c.px(LINE + 2.0 * spacing.padding + second)
+        };
+        // Where everything is, from the top of the list.
+        let mut y = 0.0;
+        let mut headings = Vec::new();
+        let mut rows = Vec::new();
+        let mut selected = ((usize::MAX, 0), None);
+        for group in &self.groups {
+            headings.push((group, y));
+            // The first tab of a project comes into view with its name.
+            let mut top = y;
+            y += heading_h;
+            for tab in &group.tabs {
+                let h = row_h(tab, c);
+                rows.push((group, tab, y, h));
+                if tab.selected {
+                    selected = ((tab.index, 0), Some((top, y + h)));
+                }
+                y += h;
+                top = y;
+            }
+        }
+        selected.0.1 = rows.len();
+        let all = y;
+        scroll.settle(selected.0, selected.1, list.h, all);
+        let top = list.y - scroll.offset;
+        let visible = |y: f32, h: f32| top + y + h > list.y && top + y < list.y + list.h;
+
+        c.clip = Some(list);
+        // As drawn, with the tabs in between.
+        let mut starts = headings.iter().map(|(_, y)| top + y).peekable();
+        for (_, _, y, h) in &rows {
+            if let Some(start) = starts.next_if(|start| *start < top + y) {
+                c.picture.places.project(start);
+            }
+            c.picture.places.tab(top + y, top + y + h);
+        }
+        for (group, y) in headings.into_iter().filter(|(_, y)| visible(*y, heading_h)) {
+            let all = Rect { x: list.x, y: top + y, w: list.w, h: heading_h };
+            if let Some(first) = group.tabs.first() {
+                c.click(all, Hit::Project(first.index));
+            }
+            let middle = top + y + c.px(spacing.above_heading + LINE / 2.0);
+            let left = list.x + columns.outer + c.px(14.0).min(columns.inner);
+            let right = list.x + list.w - columns.outer - c.px(2.0);
+            let color = theme.project(group.color).color;
+            c.text(&group.name, Font::SMALL, color, left, middle, right - left);
+            let line_left = left + c.width(&group.name, Font::SMALL) + c.px(10.0);
+            if right - line_left >= c.px(12.0) {
+                let line = Rect {
+                    x: line_left.round(),
+                    y: middle.round(),
+                    w: (right - line_left).round(),
+                    h: c.m.thin(),
+                };
+                c.fill(line, mix(theme.sidebar, color, 0.32));
+            }
+        }
+        for (group, tab, y, h) in rows.into_iter().filter(|(_, _, y, h)| visible(*y, *h)) {
+            let row = Rect {
+                x: list.x + columns.outer,
+                y: top + y,
+                w: list.w - 2.0 * columns.outer,
+                h,
+            };
+            // The gap to the edge of the window belongs to the tab too.
+            c.click(Rect { x: list.x, w: list.w, ..row }, Hit::Tab(tab.index));
+            tab.draw(row, spacing.padding, columns, theme.project(group.color), theme, c);
+        }
+        c.clip = None;
+        if all > list.h && list.h > 0.0 {
+            let h = (list.h * list.h / all).max(c.px(24.0)).min(list.h);
+            let bar = Rect {
+                x: list.x + list.w - c.px(5.0),
+                y: list.y + scroll.offset / (all - list.h) * (list.h - h),
+                w: c.px(3.0),
+                h,
+            };
+            c.round(bar, theme.line, bar.w / 2.0);
+        }
+        all > list.h
+    }
+
+    /// `room` is the height of the sidebar, of which at least half is for the
+    /// tabs.
+    fn footer_h(&self, room: f32, c: &Canvas) -> f32 {
+        let lines = self.hints.len().max(1) as f32;
+        let most = (room / 2.0 / c.px(LINE)).floor().max(1.0);
+        c.px(FOOTER) + (lines.min(most) - 1.0) * c.px(LINE)
+    }
+
+    fn draw_footer(&self, footer: Rect, padding: f32, theme: &Theme, c: &mut Canvas) {
+        let left = footer.x + padding;
+        let right = footer.x + footer.w - padding;
+        let first = footer.y + c.px(8.0 + LINE / 2.0);
+        if !self.hints.is_empty() {
+            for (i, hint) in self.hints.iter().enumerate() {
+                let middle = first + i as f32 * c.px(LINE);
+                if middle > footer.y + footer.h {
+                    break;
+                }
+                c.text(hint, Font::SMALL, theme.soft_text, left, middle, right - left);
+            }
+            return;
+        }
+        let keys = Font::SMALL;
+        let (label_w, keys_w) = (c.width(&self.new_tab, keys), c.width(&self.new_tab_keys, keys));
+        c.text(&self.new_tab, keys, theme.soft_text, left, first, right - left);
+        if label_w + keys_w + c.px(10.0) <= right - left {
+            let x = right - keys_w;
+            c.text(&self.new_tab_keys, keys, theme.soft_text, x, first, keys_w + 1.0);
+        }
+        c.click(footer, Hit::NewTab);
+    }
+}
+
+impl TabRow {
+    fn shows_activity(&self) -> bool {
+        self.state == State::Working && !self.activity.is_empty()
+    }
+
+    fn draw(
+        &self,
+        row: Rect,
+        padding: f32,
+        columns: &Columns,
+        tint: &Tint,
+        theme: &Theme,
+        c: &mut Canvas,
+    ) {
+        if self.selected {
+            c.round(row, tint.color, c.px(RADIUS));
+        }
+        let (ink, soft_ink) = if self.selected {
+            (tint.ink, tint.soft_ink)
+        } else {
+            (theme.text, theme.soft_text)
+        };
+        let middle = row.y + c.px(padding + LINE / 2.0);
+        let mut x = row.x + columns.inner;
+        draw_state(self.state, x + c.px(6.0), middle, self.selected.then_some(ink), tint, theme, c);
+        x += c.px(14.0) + columns.gap;
+        if let Some(width) = columns.number {
+            let number = (self.index + 1).to_string();
+            let font = if self.selected { Font::BOLD } else { Font::NORMAL };
+            let left = x + width - c.width(&number, font);
+            c.text(&number, font, soft_ink, left, middle, width + 1.0);
+            x += width + columns.gap;
+        }
+        let right = row.x + row.w - columns.inner;
+        let mut name_w = right - x;
+        if columns.time && !self.time.is_empty() {
+            let time_w = c.width(&self.time, Font::SMALL);
+            c.text(&self.time, Font::SMALL, soft_ink, right - time_w, middle, time_w + 1.0);
+            name_w -= time_w + columns.gap;
+        }
+        let font = if self.selected { Font::BOLD } else { Font::NORMAL };
+        c.text(&self.name, font, ink, x, middle, name_w);
+        if self.shows_activity() {
+            let middle = row.y + c.px(padding + LINE + SECOND_LINE / 2.0 - 1.0);
+            c.text(&self.activity, Font::SMALL, soft_ink, x, middle, right - x);
+        }
+    }
+}
+
+/// The mark of a state, around `x` and `middle`. `ink` is the color of the text
+/// if it is on the color of the project.
+pub fn draw_state(
+    state: State,
+    x: f32,
+    middle: f32,
+    ink: Option<crate::color::Rgb>,
+    tint: &Tint,
+    theme: &Theme,
+    c: &mut Canvas,
+) {
+    match state {
+        State::Idle => {}
+        State::Working => c.ring(x, middle, ink.unwrap_or(tint.color)),
+        State::NeedsInput => c.dot(x, middle, ink.unwrap_or(theme.waiting)),
+        State::Done => c.check(x, middle, ink.unwrap_or(theme.done)),
+    }
+}
+
+/// How much the card shows.
+struct Card {
+    /// The lines of the question. None: there is one line for everything.
+    question: Option<usize>,
+    /// How many other agents get a line.
+    others: usize,
+    /// Whether there is a line for those that do not.
+    more: bool,
+    h: f32,
+}
+
+/// Space above and below the line between the first agent and the others.
+const OTHERS_GAP: f32 = 7.0;
+const OTHER_LINE: f32 = 22.0;
+const QUESTION_LINE: f32 = 18.0;
+
+impl Card {
+    /// The largest one that is no higher than `room`. None if nobody waits.
+    fn for_room(view: &Sidebar, room: f32, c: &Canvas) -> Option<Self> {
+        let asked = view.waiting.first()?.question.len().min(2);
+        let others = view.waiting.len() - 1;
+        let few = if others <= 3 { others } else { 2 };
+        let all = [(Some(asked), few), (Some(asked), 0), (Some(asked.min(1)), 0), (Some(0), 0)]
+            .into_iter()
+            .chain([(None, 0)])
+            .map(|(question, shown)| {
+                let more = question.is_some() && shown < others;
+                let h = match question {
+                    None => c.px(LINE + 8.0),
+                    Some(lines) => {
+                        let asks =
+                            if lines > 0 { 6.0 + lines as f32 * QUESTION_LINE } else { 0.0 };
+                        let below = shown + usize::from(more);
+                        let rest = match below {
+                            0 => 0.0,
+                            n => 2.0 * OTHERS_GAP + n as f32 * OTHER_LINE - 6.0,
+                        };
+                        c.px(10.0 + LINE + 1.0 + LINE + asks + rest + 11.0)
+                    }
+                };
+                Self { question, others: shown, more, h }
+            });
+        let mut all = all.collect::<Vec<_>>();
+        let fits = all.iter().position(|card| card.h <= room).unwrap_or(all.len() - 1);
+        Some(all.swap_remove(fits))
+    }
+
+    fn draw(&self, view: &Sidebar, card: Rect, theme: &Theme, c: &mut Canvas) {
+        let (first, others) = view.waiting.split_first().expect("a card is for somebody");
+        let (ink, soft_ink) = (theme.amber_ink, theme.amber_soft_ink);
+        // Light adds up on a dark background, and hardly shows on a light one.
+        c.glow(card, theme.amber, if theme.dark { 0.1 } else { 0.35 }, c.px(38.0));
+        c.round(card, theme.amber, c.px(RADIUS));
+        c.click(card, Hit::Waiting { tab: first.tab, pane: first.pane });
+        let padding = c.px(14.0).min(card.w * 0.08).round();
+        let (left, right) = (card.x + padding, card.x + card.w - padding);
+        let inner = right - left;
+        // A text at the right end if there is room for it next to one of at least
+        // `other` on the left, which gets what is left.
+        let beside = |text: &str, color, middle, other: f32, c: &mut Canvas| {
+            let w = c.width(text, Font::SMALL);
+            if text.is_empty() || w + c.px(8.0) + other > inner {
+                return inner;
+            }
+            c.text(text, Font::SMALL, color, right - w, middle, w + 1.0);
+            inner - w - c.px(8.0)
+        };
+        let Some(question) = self.question else {
+            let middle = card.y + card.h / 2.0;
+            let count = if others.is_empty() { String::new() } else { format!("+{}", others.len()) };
+            let w = beside(&count, soft_ink, middle, c.px(40.0), c);
+            c.text(&first.name, Font::SMALL_BOLD, ink, left, middle, w);
+            return;
+        };
+
+        let mut middle = card.y + c.px(10.0 + LINE / 2.0);
+        let project_w = c.width(&first.project, Font::SMALL);
+        let since_w = c.width(&first.since, Font::SMALL);
+        if project_w + since_w + c.px(8.0) <= inner {
+            let w = beside(&first.since, soft_ink, middle, project_w, c);
+            c.text(&first.project, Font::SMALL, soft_ink, left, middle, w);
+        } else {
+            // Which project it is can be seen in the list too.
+            c.text(&first.since, Font::SMALL, soft_ink, left, middle, inner);
+        }
+        middle += c.px(LINE + 1.0);
+        c.text(&first.name, Font::LARGE, ink, left, middle, inner);
+        let mut y = middle + c.px(LINE / 2.0);
+        if question > 0 {
+            y += c.px(6.0);
+            for line in &first.question[..question] {
+                c.text(line, Font::SMALL, ink, left, y + c.px(QUESTION_LINE / 2.0), inner);
+                y += c.px(QUESTION_LINE);
+            }
+        }
+        if self.others > 0 || self.more {
+            y += c.px(OTHERS_GAP);
+            let line = Rect { x: left, y, w: inner, h: c.m.thin() };
+            c.fill(line, mix(theme.amber, ink, 0.22));
+            y += c.px(OTHERS_GAP - 2.0);
+        }
+        let row = |y: f32, c: &Canvas| Rect { y, h: c.px(OTHER_LINE), ..card };
+        for other in &others[..self.others] {
+            let middle = y + c.px(OTHER_LINE / 2.0);
+            let w = beside(&other.short_since, soft_ink, middle, c.px(60.0), c);
+            c.text(&other.name, Font::SMALL, ink, left, middle, w);
+            c.click(row(y, c), Hit::Waiting { tab: other.tab, pane: other.pane });
+            y += c.px(OTHER_LINE);
+        }
+        if self.more {
+            let more = view.lang.more_waiting(others.len() - self.others);
+            c.text(&more, Font::SMALL, soft_ink, left, y + c.px(OTHER_LINE / 2.0), inner);
+            c.click(row(y, c), Hit::MoreWaiting);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::{Measure, Picture};
+    use crate::canvas::tests::{Monospace, metrics};
+    use crate::color::Palette;
+
+    fn tab(index: usize, name: &str) -> TabRow {
+        TabRow {
+            index,
+            name: name.into(),
+            state: State::Idle,
+            time: String::new(),
+            activity: String::new(),
+            selected: index == 0,
+        }
+    }
+
+    /// `tabs` of them in three projects.
+    fn sidebar(tabs: usize, waiting: usize) -> Sidebar {
+        let groups = ["lantern", "harbor", "tidewater"].iter().enumerate().map(|(g, name)| Group {
+            name: name.to_string(),
+            color: g,
+            tabs: (tabs * g / 3..tabs * (g + 1) / 3).map(|i| tab(i, "zsh")).collect(),
+        });
+        let waiting = (0..waiting).map(|i| Waiting {
+            tab: i,
+            pane: 100 + i as u64,
+            project: "lantern".into(),
+            name: "Split the settings".into(),
+            since: "waiting 2 min".into(),
+            short_since: "2m".into(),
+            question: vec!["Edit src/settings.rs?".into(), "1 Yes  2 No".into()],
+        });
+        Sidebar {
+            lang: Lang::En,
+            waiting: waiting.collect(),
+            groups: groups.collect(),
+            new_tab: "New tab".into(),
+            new_tab_keys: "Ctrl+B c".into(),
+            hints: Vec::new(),
+        }
+    }
+
+    fn draw(view: &Sidebar, w: f32, h: f32, scroll: &mut Scroll) -> Picture {
+        draw_at(view, w, h, 1.0, scroll)
+    }
+
+    fn draw_at(view: &Sidebar, w: f32, h: f32, scale: f32, scroll: &mut Scroll) -> Picture {
+        let theme = Theme::new(&Palette::default());
+        let m = metrics(scale);
+        let mut measure = Monospace(m.font_px);
+        let mut c = Canvas::new(m, &mut measure);
+        view.draw(Rect { x: 0.0, y: 0.0, w, h }, &theme, scroll, &mut c);
+        c.picture
+    }
+
+    fn rows(picture: &Picture) -> Vec<(usize, Rect)> {
+        let tabs = picture.hits.iter().filter_map(|(rect, hit)| match hit {
+            Hit::Tab(index) => Some((*index, *rect)),
+            _ => None,
+        });
+        tabs.collect()
+    }
+
+    fn texts(picture: &Picture) -> Vec<&str> {
+        picture.layers[0].labels.iter().map(|label| label.text.as_str()).collect()
+    }
+
+    /// In every size there may be, nothing is outside or over something else.
+    #[test]
+    fn everything_has_its_own_place() {
+        let mut long = sidebar(40, 6);
+        for (i, tab) in long.groups.iter_mut().flat_map(|g| &mut g.tabs).enumerate() {
+            tab.name = "とても長い名前のタブ 🦀 and more of it".repeat(3);
+            tab.time = "59m".into();
+            tab.activity = "Reading the files".repeat(9);
+            tab.state = [State::Working, State::Done, State::NeedsInput][i % 3];
+        }
+        for waiting in &mut long.waiting {
+            waiting.name = "Name ".repeat(30);
+            waiting.project = "プロジェクト".repeat(9);
+        }
+        for view in [sidebar(1, 0), sidebar(6, 1), sidebar(12, 3), sidebar(40, 9), long] {
+            for scale in [1.0, 1.5, 2.0] {
+                for w in [90.0, 135.0, 200.0, 306.0, 540.0] {
+                    for h in [60.0, 150.0, 400.0, 711.0, 1400.0] {
+                        let (w, h) = (w * scale, h * scale);
+                        let picture = draw_at(&view, w, h, scale, &mut Scroll::default());
+                        for label in &picture.layers[0].labels {
+                            let right = label.x + label.width.min(
+                                Monospace(15.0 * scale).width(&label.text, label.font),
+                            );
+                            assert!(label.x >= 0.0 && right <= w + 1.0, "{label:?} in {w}");
+                        }
+                        let rows = rows(&picture);
+                        for pair in rows.windows(2) {
+                            assert!(pair[0].1.y + pair[0].1.h <= pair[1].1.y + 0.5);
+                        }
+                        let below_card = picture.hits.iter().filter_map(|(rect, hit)| {
+                            matches!(hit, Hit::Waiting { .. } | Hit::MoreWaiting)
+                                .then_some(rect.y + rect.h)
+                        });
+                        let below_card = below_card.fold(0.0, f32::max);
+                        if let Some((_, first)) = rows.first() {
+                            assert!(first.y >= below_card, "{first:?} under the card");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_state_moves_no_tab_to_another_place_in_the_list() {
+        let mut view = sidebar(9, 0);
+        let order = |view: &Sidebar| {
+            let picture = draw(view, 306.0, 711.0, &mut Scroll::default());
+            rows(&picture).iter().map(|(index, _)| *index).collect::<Vec<_>>()
+        };
+        let before = order(&view);
+        assert_eq!(before, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        view.groups[2].tabs[1].state = State::Working;
+        view.groups[2].tabs[1].activity = "Running the tests".into();
+        view.waiting = sidebar(9, 3).waiting;
+        assert_eq!(order(&view), before);
+    }
+
+    #[test]
+    fn a_long_list_scrolls_and_shows_the_selected_tab() {
+        let mut view = sidebar(45, 1);
+        let mut scroll = Scroll::default();
+        let seen = |picture: &Picture, index: usize| {
+            rows(picture).iter().any(|(i, rect)| *i == index && rect.h >= 20.0)
+        };
+        let picture = draw(&view, 306.0, 711.0, &mut scroll);
+        assert!(seen(&picture, 0) && !seen(&picture, 44));
+        // Another tab is selected with a key.
+        let select = |view: &mut Sidebar, index: usize| {
+            let tabs = view.groups.iter_mut().flat_map(|group| &mut group.tabs);
+            tabs.for_each(|tab| tab.selected = tab.index == index);
+        };
+        select(&mut view, 44);
+        assert!(seen(&draw(&view, 306.0, 711.0, &mut scroll), 44));
+        // The user looks at the others. That lasts until the next selection.
+        scroll.by(-5000.0);
+        for _ in 0..3 {
+            assert!(seen(&draw(&view, 306.0, 711.0, &mut scroll), 0));
+        }
+        select(&mut view, 41);
+        assert!(seen(&draw(&view, 306.0, 711.0, &mut scroll), 41));
+        // Neither a card nor a lower window hides it.
+        view.waiting = sidebar(45, 5).waiting;
+        assert!(seen(&draw(&view, 306.0, 500.0, &mut scroll), 41));
+        scroll.by(1e6);
+        draw(&view, 306.0, 711.0, &mut scroll);
+        assert!(scroll.offset < 2000.0, "not past the end");
+    }
+
+    #[test]
+    fn the_card_makes_room_for_the_tabs() {
+        let view = sidebar(6, 6);
+        let shown = |h: f32| {
+            let picture = draw(&view, 306.0, h, &mut Scroll::default());
+            let texts = texts(&picture);
+            (
+                texts.contains(&"waiting 2 min"),
+                texts.contains(&"1 Yes  2 No"),
+                texts.iter().filter(|text| **text == "2m").count(),
+                texts.contains(&"5 more waiting"),
+                texts.contains(&"3 more waiting"),
+            )
+        };
+        assert_eq!(shown(711.0), (true, true, 2, false, true));
+        assert_eq!(shown(440.0), (true, true, 0, true, false));
+        assert_eq!(shown(300.0), (true, false, 0, true, false));
+        assert_eq!(shown(120.0), (false, false, 0, false, false));
+    }
+
+    #[test]
+    fn a_click_on_the_card_goes_to_the_agent() {
+        let picture = draw(&sidebar(6, 3), 306.0, 711.0, &mut Scroll::default());
+        assert_eq!(picture.hit(100.0, 40.0), Some(Hit::Waiting { tab: 0, pane: 100 }));
+        let others: Vec<Hit> = picture
+            .hits
+            .iter()
+            .map(|(rect, _)| (rect.x + 5.0, rect.y + rect.h / 2.0))
+            .filter_map(|(x, y)| picture.hit(x.into(), y.into()))
+            .collect();
+        for pane in 100..103 {
+            assert!(others.contains(&Hit::Waiting { tab: pane as usize - 100, pane }), "{pane}");
+        }
+        assert_eq!(picture.hit(100.0, 700.0), Some(Hit::NewTab));
+    }
+
+    #[test]
+    fn a_narrow_sidebar_leaves_out_what_matters_least() {
+        let mut view = sidebar(3, 0);
+        view.groups[0].tabs[0].time = "9m".into();
+        let shows = |w: f32| {
+            let picture = draw(&view, w, 711.0, &mut Scroll::default());
+            let texts = texts(&picture);
+            [texts.contains(&"zsh"), texts.contains(&"1"), texts.contains(&"9m")]
+        };
+        assert_eq!(shows(306.0), [true, true, true]);
+        assert_eq!(shows(190.0), [true, true, false]);
+        assert_eq!(shows(90.0), [true, false, false]);
+    }
+}

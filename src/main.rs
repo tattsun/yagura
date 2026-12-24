@@ -5,23 +5,32 @@
 // discarded on Windows release runs (attach a debugger or use unix builds).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agent;
+mod canvas;
+mod chrome;
 mod color;
 mod config;
 mod config_watch;
 mod copy_mode;
 mod diag;
 mod error;
+mod frames;
 mod gfx;
 mod lang;
+mod order;
 mod pane;
 mod prefix;
 mod procinfo;
+mod project_colors;
 mod shell;
+mod sidebar;
 mod term;
 mod text;
+mod theme;
 mod title;
 mod toast;
 mod toml;
+mod view;
 // Compiled into unix test builds too, so the sidecar protocol and command
 // line parsing tests run in CI.
 #[cfg(any(windows, test))]
@@ -39,7 +48,8 @@ mod wsl;
 #[path = "../windows/resource.rs"]
 mod resource;
 
-use std::path::PathBuf;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,7 +63,7 @@ use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{Term, TermMode, point_to_viewport, viewport_to_point};
 use alacritty_terminal::vte::ansi::CursorShape;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::LogicalSize;
 use winit::event::{
     ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
@@ -62,19 +72,21 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 
-use color::Palette;
+use agent::State;
+use canvas::{Hit, Picture};
+use color::{Palette, Rgb};
 use config::{Config, Loaded, Message};
 use config_watch::{ConfigWatcher, Outcome, Watch};
 use copy_mode::{Command, CopyMode};
-use gfx::{
-    BadgeState, BarRow, CellDraw, ConfirmView, Gfx, NoticeView, OVERLAY_PAD, PaneView, Snapshot,
-    SwitcherView, TabLabel,
-};
-use lang::{Closing, Lang};
+use gfx::{CellDraw, Gfx, PaneView};
+use lang::Lang;
+use order::Dragged;
 use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
 use prefix::{Action, Prefix, Press};
+use project_colors::ProjectColors;
 use shell::Profile;
 use term::{CursorDamper, EventProxy, MouseRequest, TabId, TermSession};
+use theme::{Theme, Tint};
 use title::OscTitle;
 
 /// Show `count` on the Dock icon (empty when zero). Main thread only.
@@ -153,21 +165,11 @@ fn usable_title(title: &str) -> Option<String> {
     Some(title::sanitize(title))
 }
 
-/// What a sidebar row does when clicked.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SidebarHit {
-    /// A project group header: nothing to click.
-    None,
-    Tab(usize),
-    /// The new-tab button pinned under the list.
-    NewTab,
-}
-
-/// Label of the new-tab button. The caret, where there is room for one, is
-/// Windows Terminal's hint that there is more than one shell behind it.
-fn new_tab_label(words: Option<&str>, caret: bool) -> String {
-    let caret = (caret && shell::profiles().len() > 1).then_some("▾");
-    ["+"].into_iter().chain(words).chain(caret).collect::<Vec<_>>().join(" ")
+/// Label of the new-tab button. The caret is Windows Terminal's hint that there is
+/// more than one shell behind it.
+fn new_tab_label(words: &str) -> String {
+    let caret = if shell::profiles().len() > 1 { " ▾" } else { "" };
+    format!("{words}{caret}")
 }
 
 /// The name of the non-shell process running in the pane, if any.
@@ -184,7 +186,7 @@ fn ask_to_close(ws: &mut WinState, target: CloseTarget, running: Vec<String>, ti
     ws.search = None;
     ws.switcher = None;
     ws.dragging = false;
-    ws.drag_tab = None;
+    ws.drag = None;
     ws.resizing_sidebar = false;
     ws.resizing_split = None;
     ws.preedit = None;
@@ -244,6 +246,16 @@ impl Project {
     fn name(&self) -> String {
         project_name(&self.root)
     }
+
+    /// The same path in two distros is two projects, and gets two colors.
+    fn color(&self, colors: &mut ProjectColors, repository: bool) -> usize {
+        let place = match &self.fs {
+            shell::Fs::Host => String::new(),
+            #[cfg(any(windows, test))]
+            shell::Fs::Wsl(distro) => format!("wsl {}:", distro.as_deref().unwrap_or_default()),
+        };
+        colors.of(&(place + &self.root.to_string_lossy()), repository)
+    }
 }
 
 /// What the system says about the program in a pane's foreground. It takes
@@ -252,8 +264,65 @@ impl Project {
 struct Seen {
     /// None for a shell at its prompt.
     program: Option<String>,
+    /// The name of that shell.
+    shell: Option<String>,
     cwd: Option<PathBuf>,
     project: Project,
+    /// The color of the project.
+    color: usize,
+    /// Which part of the project the shell is in.
+    part: Option<String>,
+    /// Another project that it has gone to, whether that is a Git repository, and
+    /// from when on that counts.
+    elsewhere: Option<(Project, bool, Instant)>,
+}
+
+/// How long a shell has to be in another project before it counts. A script, or
+/// `cd` there and back, must not have a tab jump around in the list.
+const ARRIVED: Duration = Duration::from_millis(1500);
+
+impl Seen {
+    fn new(fs: shell::Fs) -> Self {
+        let project = Project { root: PathBuf::from("-"), fs };
+        let (program, shell, cwd, part) = (None, None, None, None);
+        Self { program, shell, cwd, project, color: 0, part, elsewhere: None }
+    }
+
+    /// It is in this directory now. `repository` finds the Git repository of one.
+    /// Returns whether the project has changed, and is a repository.
+    fn is_in(
+        &mut self,
+        cwd: Option<PathBuf>,
+        now: Instant,
+        repository: impl Fn(&Path) -> Option<PathBuf>,
+    ) -> Option<bool> {
+        // Of a program that cannot be asked, nothing new is known.
+        if let Some(place) = cwd.as_deref().filter(|_| cwd != self.cwd) {
+            // The project is the root of the Git repository, or else the
+            // directory itself.
+            let root = repository(place);
+            let is_repository = root.is_some();
+            let root = root.unwrap_or_else(|| place.into());
+            let project = Project { root, fs: self.project.fs.clone() };
+            let from = match self.elsewhere.take() {
+                Some((before, _, from)) if before == project => from,
+                _ => now + ARRIVED,
+            };
+            self.elsewhere = (project != self.project).then_some((project, is_repository, from));
+        }
+        self.cwd = cwd;
+        let nowhere = self.project.root == Path::new("-");
+        let arrived = self.elsewhere.take_if(|(_, _, from)| nowhere || now >= *from);
+        let changed = arrived.map(|(project, is_repository, _)| {
+            self.project = project;
+            is_repository
+        });
+        if let (Some(cwd), None) = (&self.cwd, &self.elsewhere) {
+            let part = cwd.strip_prefix(&self.project.root).ok();
+            self.part = part.map(|part| part.to_string_lossy().into_owned());
+        }
+        changed
+    }
 }
 
 /// A program's terminal, or the copy of one in copy mode.
@@ -267,13 +336,22 @@ struct Pane {
     copy: Option<CopyMode<EventProxy>>,
     osc_title: OscTitle,
     /// Agent state, derived from the foreground process + output activity.
-    state: BadgeState,
+    state: State,
     /// Recent PTY output timestamps (newest at the back). Used to tell
     /// sustained streaming from isolated repaint bursts.
     outputs: std::collections::VecDeque<Instant>,
     /// An agent ran in this pane and the user has not looked at it since.
     agent_seen: bool,
     needs_since: Option<Instant>,
+    working_since: Option<Instant>,
+    done_since: Option<Instant>,
+    /// The user has seen it wait since then.
+    looked_at: bool,
+    /// What an agent here is doing, and what it asks, as far as its screen tells.
+    activity: String,
+    question: Vec<String>,
+    /// The last output there was when that was read, and the state.
+    read_at: Option<(Instant, State)>,
     /// Notification fired (or deemed unnecessary) for the current
     /// waiting episode; cleared only when the user responds.
     notified: bool,
@@ -292,43 +370,73 @@ struct Pane {
 }
 
 impl Pane {
-    fn new(id: u64, session: TermSession, profile: Arc<Profile>) -> Self {
-        let project = Project { root: PathBuf::from("-"), fs: profile.fs() };
+    fn new(
+        id: u64,
+        session: TermSession,
+        profile: Arc<Profile>,
+        colors: &mut ProjectColors,
+    ) -> Self {
+        let seen = Seen::new(profile.fs());
         let mut pane = Self {
             id,
             session,
             copy: None,
             profile,
             osc_title: OscTitle::default(),
-            state: BadgeState::Idle,
+            state: State::Idle,
             outputs: std::collections::VecDeque::with_capacity(16),
             agent_seen: false,
             needs_since: None,
+            working_since: None,
+            done_since: None,
+            looked_at: false,
+            activity: String::new(),
+            question: Vec::new(),
+            read_at: None,
             notified: false,
             responded_at: None,
-            seen: Seen { program: None, cwd: None, project },
+            seen,
             cursor: CursorDamper::default(),
             mouse: MouseRequest::default(),
         };
-        pane.look();
+        pane.look(colors);
         pane
     }
 
-    /// Find out what runs here now, and where. Returns whether that is news.
-    fn look(&mut self) -> bool {
+    /// Find out what runs here now, and where.
+    fn look(&mut self, colors: &mut ProjectColors) {
         let pid = self.session.foreground_pid();
         let (program, cwd) = (procinfo::foreground_program(pid), procinfo::cwd_of(pid));
-        let moved = cwd != self.seen.cwd;
-        if moved {
-            // The project is the root of the Git repository, or else the
-            // directory itself.
-            self.seen.project.root = cwd
-                .as_ref()
-                .map_or_else(|| PathBuf::from("-"), |cwd| procinfo::project_root(pid, cwd));
+        let repository = |cwd: &Path| procinfo::git_root(pid, cwd);
+        if let Some(is_repository) = self.seen.is_in(cwd, Instant::now(), repository) {
+            self.seen.color = self.seen.project.color(colors, is_repository);
         }
-        let news = moved || program != self.seen.program;
-        (self.seen.program, self.seen.cwd) = (program, cwd);
-        news
+        if program.is_none() && (self.seen.program.is_some() || self.seen.shell.is_none()) {
+            self.seen.shell = procinfo::name_of(pid);
+        }
+        self.seen.program = program;
+    }
+
+    /// Read from its screen what the agent is doing, if that may have changed.
+    fn read_agent(&mut self) {
+        let now = self.outputs.back().map(|at| (*at, self.state));
+        if now.is_none() || now == self.read_at {
+            return;
+        }
+        self.read_at = now;
+        let screen = screen_lines(&*self.session.term.lock());
+        match self.state {
+            State::Working => {
+                let activity = agent::activity(&screen);
+                // Between two repaints there may be nothing. A line that comes
+                // and goes would move all tabs below it.
+                if !activity.is_empty() {
+                    self.activity = activity;
+                }
+            }
+            State::NeedsInput => self.question = agent::question(&screen),
+            State::Idle | State::Done => {}
+        }
     }
 
     /// The terminal that is on the screen: the program's, or in copy mode the
@@ -359,6 +467,7 @@ impl Pane {
     fn mark_responded(&mut self) {
         self.notified = false;
         self.needs_since = None;
+        self.looked_at = false;
         self.responded_at = Some(Instant::now());
     }
 
@@ -368,7 +477,7 @@ impl Pane {
     fn display_title(&self) -> String {
         let Seen { program, cwd, .. } = &self.seen;
         if let Some(title) = self.osc_title.get(program.is_some()) {
-            return title.to_string();
+            return self.without_mark(title).to_string();
         }
         // Both are named by whoever made the file or the directory.
         program
@@ -388,6 +497,9 @@ impl Pane {
 /// A tab: one or more panes in a split layout.
 struct Tab {
     id: TabId,
+    /// Where it is in the list. It stays there for as long as one of its panes is
+    /// in that project, whichever has the focus.
+    project: Project,
     layout: Layout,
     panes: Vec<Pane>,
     /// Id of the focused pane (keyboard input, cursor, IME).
@@ -400,16 +512,14 @@ struct Tab {
     arrangement: Option<Arrangement>,
     /// What the user has called the tab. None: it is named after what runs.
     name: Option<String>,
-    /// Title as of the last `evaluate_states`, to notice it changing.
-    last_title: String,
 }
 
-fn state_rank(state: BadgeState) -> u8 {
+fn state_rank(state: State) -> u8 {
     match state {
-        BadgeState::NeedsInput => 3,
-        BadgeState::Working => 2,
-        BadgeState::Done => 1,
-        BadgeState::Idle => 0,
+        State::NeedsInput => 3,
+        State::Working => 2,
+        State::Done => 1,
+        State::Idle => 0,
     }
 }
 
@@ -417,6 +527,7 @@ impl Tab {
     fn new(id: TabId, pane: Pane) -> Self {
         Self {
             id,
+            project: pane.seen.project.clone(),
             layout: Layout::Leaf(pane.id),
             active_pane: pane.id,
             panes: vec![pane],
@@ -424,7 +535,6 @@ impl Tab {
             zoomed: false,
             arrangement: None,
             name: None,
-            last_title: String::new(),
         }
     }
 
@@ -479,31 +589,29 @@ impl Tab {
     }
 
     /// Aggregate badge across panes: the most urgent state wins.
-    fn state(&self) -> BadgeState {
+    fn state(&self) -> State {
         self.panes
             .iter()
             .map(|p| p.state)
             .max_by_key(|&s| state_rank(s))
-            .unwrap_or(BadgeState::Idle)
+            .unwrap_or(State::Idle)
     }
 
-    /// Earliest waiting start among input-waiting panes.
-    fn needs_since(&self) -> Option<Instant> {
-        self.panes
-            .iter()
-            .filter(|p| p.state == BadgeState::NeedsInput)
-            .filter_map(|p| p.needs_since)
-            .min()
-    }
-
-    /// Tab bar title: the name the user gave it, or the focused pane's title.
+    /// The name the user gave it, or the title of the pane it is about.
     fn display_title(&self) -> String {
-        self.name.clone().unwrap_or_else(|| self.focused().display_title())
+        self.name.clone().unwrap_or_else(|| self.speaker().display_title())
     }
 
-    /// Project of the focused pane, for sidebar grouping.
-    fn project(&self) -> &Project {
-        &self.focused().seen.project
+    /// The project that all of its panes have left for another one, if they have.
+    fn new_project(&self) -> Option<&Project> {
+        let left = self.panes.iter().all(|pane| pane.seen.project != self.project);
+        left.then(|| &self.focused().seen.project)
+    }
+
+    /// The color of its project.
+    fn color(&self) -> usize {
+        let pane = self.panes.iter().find(|pane| pane.seen.project == self.project);
+        pane.unwrap_or(self.focused()).seen.color
     }
 }
 
@@ -603,12 +711,58 @@ const NUMBERS_SHOWN: Duration = Duration::from_secs(1);
 /// counted from 1, and 0 is the tenth.
 const PANE_NUMBERS: &str = "1234567890abcdefghijklmnopqrstuvwxyz";
 
-struct WinState {
+/// The window. It knows whether what is on the screen is out of date: if it is
+/// not, a frame only moves on what turns, which takes next to nothing.
+struct Screenful {
     window: Arc<Window>,
+    stale: Cell<bool>,
+}
+
+impl std::ops::Deref for Screenful {
+    type Target = Window;
+
+    fn deref(&self) -> &Window {
+        &self.window
+    }
+}
+
+impl Screenful {
+    /// For a frame with something new in it.
+    fn request_redraw(&self) {
+        self.stale.set(true);
+        self.window.request_redraw();
+    }
+
+    fn request_turn(&self) {
+        self.window.request_redraw();
+    }
+
+    fn up_to_date(&self) {
+        self.stale.set(false);
+    }
+}
+
+/// A tab that is being dragged, or all of its project.
+struct Drag {
+    tab: TabId,
+    project: bool,
+    /// Where the button went down, until the mouse has gone some way: a click
+    /// moves nothing.
+    from: Option<(f64, f64)>,
+}
+
+struct WinState {
+    window: Screenful,
     gfx: Gfx,
     config: Config,
     lang: Lang,
     palette: Palette,
+    theme: Theme,
+    project_colors: ProjectColors,
+    /// What was around the terminals in the last frame: what it says, and what
+    /// a click on it does.
+    words: Option<view::Words>,
+    picture: Picture,
     search: Option<SearchState>,
     switcher: Option<SwitcherState>,
     pending_close: Option<CloseConfirmation>,
@@ -623,6 +777,7 @@ struct WinState {
     config_watcher: Option<ConfigWatcher>,
     /// What is wrong with the settings file, until it is fixed or dismissed.
     notice: Vec<Message>,
+    /// In the order of the list, see `order`.
     tabs: Vec<Tab>,
     active: usize,
     /// The tabs that were selected before it.
@@ -631,8 +786,9 @@ struct WinState {
     next_id: u64,
     focused: bool,
     sidebar_on: bool,
-    /// Per sidebar row: the tab index it selects (None for group headers).
-    sidebar_hits: Vec<SidebarHit>,
+    /// How wide the user has dragged it, in physical pixels.
+    sidebar_px: Option<f32>,
+    scroll: sidebar::Scroll,
     resizing_sidebar: bool,
     /// Divider being dragged to resize a split (active tab).
     resizing_split: Option<pane::Divider>,
@@ -656,10 +812,9 @@ struct WinState {
     mouse_capture: Option<MouseCapture>,
     /// Last cell a motion report was sent for, to send one per cell change.
     mouse_last_cell: Option<(u64, usize, usize)>,
-    /// Tab being dragged to reorder (index into `tabs`, kept current as the
-    /// live reorder moves it).
-    drag_tab: Option<usize>,
-    last_ime_pos: Option<(usize, usize)>,
+    /// What the user drags in the list of tabs.
+    drag: Option<Drag>,
+    last_ime_pos: Option<Rect>,
     frames: u32,
     frame_accum_ms: f32,
     frame_max_ms: f32,
@@ -669,23 +824,16 @@ struct WinState {
 }
 
 impl WinState {
-    /// The pixel area available to the active tab's panes.
+    /// The pixel area that the panes of a tab divide among themselves.
     fn content_rect(&self) -> Rect {
-        let size = self.window.inner_size();
-        let (ox, oy) = self.gfx.content_origin(self.sidebar_on);
-        Rect {
-            x: ox,
-            y: oy,
-            w: (size.width as f32 - ox).max(self.gfx.cell_w * 2.0),
-            h: (size.height as f32 - oy - self.gfx.notice_h(self.notice.len()))
-                .max(self.gfx.cell_h * 2.0),
-        }
+        self.frames().layout(self.areas().main)
     }
 
-    /// Grid size of a pixel rect, for PTY sizing.
-    fn dims_of(&self, rect: Rect) -> (usize, usize) {
-        let cols = ((rect.w / self.gfx.cell_w) as usize).max(2);
-        let rows = ((rect.h / self.gfx.cell_h) as usize).max(2);
+    /// Grid size of a pane's part of that, for PTY sizing.
+    fn dims_of(&self, part: Rect) -> (usize, usize) {
+        let text = self.frames().text(part);
+        let cols = ((text.w / self.gfx.cell_w) as usize).max(2);
+        let rows = ((text.h / self.gfx.cell_h) as usize).max(2);
         (cols, rows)
     }
 
@@ -724,36 +872,41 @@ impl WinState {
         self.tabs[self.active].pane_rects(self.content_rect())
     }
 
-    /// Pixel rect of the focused pane in the active tab.
-    fn active_pane_rect(&self) -> Rect {
+    /// The part of the focused pane in the active tab.
+    fn active_part(&self) -> Rect {
         let want = self.tabs[self.active].active_pane;
-        let (rects, _) = self.active_layout();
-        rects
-            .into_iter()
-            .find(|(id, _)| *id == want)
-            .map(|(_, r)| r)
-            .unwrap_or_else(|| self.content_rect())
+        let (parts, _) = self.active_layout();
+        let part = parts.into_iter().find(|(id, _)| *id == want).map(|(_, part)| part);
+        part.unwrap_or_else(|| self.content_rect())
     }
 
-    /// The pane (and its rect) under a window pixel position, in the active tab.
+    /// Where the text of the focused pane is.
+    fn active_text(&self) -> Rect {
+        self.frames().text(self.active_part())
+    }
+
+    /// The pane under a window pixel position, in the active tab, and where its
+    /// text is. The position may be on the frame.
     fn pane_at(&self, x: f64, y: f64) -> Option<(u64, Rect)> {
-        let (rects, _) = self.active_layout();
-        rects.into_iter().find(|(_, r)| r.contains(x, y))
+        let (parts, _) = self.active_layout();
+        let (id, part) = parts.into_iter().find(|(_, part)| part.contains(x, y))?;
+        Some((id, self.frames().text(part)))
     }
 
     /// Cell under a window pixel position, clamped to a pane's grid.
-    fn cell_in(&self, rect: Rect, x: f64, y: f64) -> (usize, usize) {
-        let (cols, rows) = self.dims_of(rect);
-        let col = (((x - rect.x as f64) / self.gfx.cell_w as f64).max(0.0) as usize).min(cols - 1);
-        let row = (((y - rect.y as f64) / self.gfx.cell_h as f64).max(0.0) as usize).min(rows - 1);
+    fn cell_in(&self, text: Rect, x: f64, y: f64) -> (usize, usize) {
+        let cols = ((text.w / self.gfx.cell_w) as usize).max(2);
+        let rows = ((text.h / self.gfx.cell_h) as usize).max(2);
+        let col = (((x - text.x as f64) / self.gfx.cell_w as f64).max(0.0) as usize).min(cols - 1);
+        let row = (((y - text.y as f64) / self.gfx.cell_h as f64).max(0.0) as usize).min(rows - 1);
         (col, row)
     }
 
-    /// Session and rect of a pane in the active tab.
-    fn pane_with_rect(&self, id: u64) -> Option<(&Pane, Rect)> {
-        let (rects, _) = self.active_layout();
-        let rect = rects.into_iter().find(|(i, _)| *i == id)?.1;
-        Some((self.tabs[self.active].pane(id)?, rect))
+    /// A pane of the active tab, and where its text is.
+    fn pane_with_text(&self, id: u64) -> Option<(&Pane, Rect)> {
+        let (parts, _) = self.active_layout();
+        let part = parts.into_iter().find(|(i, _)| *i == id)?.1;
+        Some((self.tabs[self.active].pane(id)?, self.frames().text(part)))
     }
 
     /// Report a button press to the app in the pane under the mouse when it
@@ -765,7 +918,8 @@ impl WinState {
             return false;
         }
         let (x, y) = self.mouse_pos;
-        let Some((pane_id, rect)) = self.pane_at(x, y) else {
+        // The frame is not the program's.
+        let Some((pane_id, rect)) = self.pane_at(x, y).filter(|(_, text)| text.contains(x, y)) else {
             return false;
         };
         let Some(pane) = self.tabs[self.active].pane(pane_id) else {
@@ -794,7 +948,7 @@ impl WinState {
         };
         self.mouse_capture = None;
         let (x, y) = self.mouse_pos;
-        if let Some((Pane { session, .. }, rect)) = self.pane_with_rect(cap.pane) {
+        if let Some((Pane { session, .. }, rect)) = self.pane_with_text(cap.pane) {
             let mode = *session.term.lock().mode();
             if mode.intersects(TermMode::MOUSE_MODE) {
                 let (col, row) = self.cell_in(rect, x, y);
@@ -816,11 +970,11 @@ impl WinState {
         let (pane_id, button) = match self.mouse_capture {
             Some(cap) => (cap.pane, cap.button),
             None => match self.pane_at(x, y) {
-                Some((id, _)) => (id, 3),
-                None => return,
+                Some((id, text)) if text.contains(x, y) => (id, 3),
+                _ => return,
             },
         };
-        let Some((pane, rect)) = self.pane_with_rect(pane_id) else {
+        let Some((pane, rect)) = self.pane_with_text(pane_id) else {
             return;
         };
         let mode = *pane.shown().lock().mode();
@@ -841,13 +995,9 @@ impl WinState {
         self.mouse_last_cell = Some((pane_id, col, row));
     }
 
-    /// Context-sensitive keybinding hints shown at the sidebar bottom.
-    fn cheatsheet_lines(&self) -> Option<Vec<&'static str>> {
-        if !self.sidebar_on {
-            return None;
-        }
-        let split = self.tabs[self.active].panes.len() > 1;
-        Some(if self.renaming.is_some() {
+    /// The keys for what is open right now, for the bottom of the sidebar.
+    fn key_hints(&self) -> Vec<&'static str> {
+        if self.renaming.is_some() {
             self.lang.rename_hints()
         } else if self.key_list.is_some() {
             self.lang.list_hints()
@@ -861,45 +1011,29 @@ impl WinState {
                 None => self.lang.search_hints(),
             }
         } else if self.prefix.waiting() || self.prefix.repeating() {
-            self.lang.prefix_hints(split)
+            self.lang.prefix_hints(self.tabs[self.active].panes.len() > 1)
         } else if self.copying() {
             self.lang.copy_hints()
         } else {
-            let waiting = self
-                .tabs
-                .iter()
-                .any(|t| matches!(t.state(), BadgeState::NeedsInput | BadgeState::Done));
-            self.lang.key_hints(cfg!(target_os = "macos"), split, waiting)
-        })
+            Vec::new()
+        }
     }
 
-    /// Whether a top-bar click landed on the new-tab button.
-    fn new_tab_button_at(&self, x: f64) -> bool {
-        let width = self.window.inner_size().width as f32;
-        self.gfx
-            .new_tab_x(self.tabs.len(), width)
-            .is_some_and(|bx| x >= bx as f64 && x < (bx + self.gfx.new_tab_w()) as f64)
-    }
-
-    /// Sidebar row index at pixel y; None when y falls on the cheatsheet.
-    fn sidebar_row_at(&self, y: f64) -> Option<usize> {
-        (y < self.gfx.sidebar_bottom() as f64).then(|| (y / self.gfx.row_h() as f64) as usize)
-    }
-
-    /// The split divider under a window pixel position (with grab slack).
+    /// The split divider under a window pixel position: the space between two
+    /// frames.
     fn divider_at(&self, x: f64, y: f64) -> Option<pane::Divider> {
-        const GRAB: f64 = 3.0;
-        let (_, divs) = self.active_layout();
-        divs.into_iter().find(|d| {
-            x >= d.rect.x as f64 - GRAB
-                && x < (d.rect.x + d.rect.w) as f64 + GRAB
-                && y >= d.rect.y as f64 - GRAB
-                && y < (d.rect.y + d.rect.h) as f64 + GRAB
-        })
+        let frames = self.frames();
+        let (_, dividers) = self.active_layout();
+        dividers.into_iter().find(|divider| frames.grip(divider.rect).contains(x, y))
     }
 
-    /// Re-derive every pane's agent state and title. Returns true if anything
-    /// changed. Throttled to avoid hammering proc syscalls during output bursts.
+    /// Whether a window pixel position is on the edge of the sidebar.
+    fn on_sidebar_edge(&self, x: f64) -> bool {
+        self.sidebar_on && (x - self.sidebar_w() as f64).abs() <= 5.0
+    }
+
+    /// Re-derive every pane's agent state and title. Throttled to avoid hammering
+    /// proc syscalls during output bursts. Returns whether it was time to.
     fn evaluate_states(&mut self, force: bool) -> bool {
         if !force && self.last_eval.elapsed() < Duration::from_millis(250) {
             return false;
@@ -907,13 +1041,12 @@ impl WinState {
         self.last_eval = Instant::now();
         let quiet = Duration::from_millis(self.config.agents.quiet_ms);
         let agents = self.config.agents.names.clone();
-        let mut changed = false;
         for i in 0..self.tabs.len() {
             // Every pane of the active tab is on screen.
             let is_visible = i == self.active && self.focused;
             let name = self.tabs[i].name.clone();
             for pane in &mut self.tabs[i].panes {
-                changed |= pane.look();
+                pane.look(&mut self.project_colors);
                 if let Some(at) = pane.session.shell_seen() {
                     pane.shell_seen(at);
                 }
@@ -940,22 +1073,22 @@ impl WinState {
                         .responded_at
                         .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3));
                     if (output_recent && streaming) || responded_grace {
-                        BadgeState::Working
+                        State::Working
                     } else {
-                        BadgeState::NeedsInput
+                        State::NeedsInput
                     }
                 } else if pane.agent_seen {
-                    BadgeState::Done
+                    State::Done
                 } else {
-                    BadgeState::Idle
+                    State::Idle
                 };
                 if new_state != pane.state {
-                    changed = true;
                     let title = name.clone().unwrap_or_else(|| pane.display_title());
                     match new_state {
-                        BadgeState::NeedsInput => {
+                        State::NeedsInput => {
                             if pane.needs_since.is_none() {
                                 pane.needs_since = Some(now);
+                                pane.looked_at = false;
                             }
                             if is_visible {
                                 // The user is looking right at it.
@@ -965,49 +1098,51 @@ impl WinState {
                                 pane.notified = true;
                             }
                         }
-                        BadgeState::Done => {
+                        State::Done => {
                             pane.needs_since = None;
+                            pane.done_since = Some(now);
                             if !pane.notified && !is_visible {
                                 toast::send("yagura", &self.lang.done(&title));
                             }
                             pane.notified = true;
                         }
-                        BadgeState::Working => {}
-                        BadgeState::Idle => {
+                        State::Working => {
+                            // Without an answer it had only paused.
+                            if pane.needs_since.is_none() || pane.working_since.is_none() {
+                                pane.working_since = Some(now);
+                                pane.activity.clear();
+                            }
+                        }
+                        State::Idle => {
                             pane.needs_since = None;
                             pane.notified = false;
                         }
                     }
                     pane.state = new_state;
                 }
+                pane.read_agent();
+                pane.looked_at |= is_visible && pane.state == State::NeedsInput;
                 // Looking at a finished pane acknowledges it.
-                if pane.state == BadgeState::Done && is_visible {
+                if pane.state == State::Done && is_visible {
                     pane.agent_seen = false;
                     pane.notified = false;
-                    pane.state = BadgeState::Idle;
-                    changed = true;
+                    pane.state = State::Idle;
                 }
             }
-            // A program starting or exiting renames its tab without any OSC
-            // title event, and by the time the poller has noticed, the output
-            // that came with it has long been drawn.
-            let title = self.tabs[i].display_title();
-            if title != self.tabs[i].last_title {
-                self.tabs[i].last_title = title;
-                changed = true;
-            }
         }
+        self.follow_projects();
         self.update_dock_badge();
-        // The window title follows the foreground program, which can change
-        // without any OSC title event (e.g. launching htop).
-        if let Some(tab) = self.tabs.get(self.active) {
-            let title = tab.display_title();
-            if title != self.last_window_title {
-                self.last_window_title = title;
-                self.window.set_title(&self.last_window_title);
-            }
+        true
+    }
+
+    /// The window title follows the program in the foreground, which can change
+    /// without any OSC title event (e.g. launching htop).
+    fn update_window_title(&mut self) {
+        let title = self.tabs[self.active].display_title();
+        if title != self.last_window_title {
+            self.last_window_title = title;
+            self.window.set_title(&self.last_window_title);
         }
-        changed
     }
 
     /// Mirror the number of input-waiting panes onto the Dock icon.
@@ -1016,7 +1151,7 @@ impl WinState {
             .tabs
             .iter()
             .flat_map(|t| t.panes.iter())
-            .filter(|p| p.state == BadgeState::NeedsInput)
+            .filter(|p| p.state == State::NeedsInput)
             .count();
         if count != self.dock_badge {
             self.dock_badge = count;
@@ -1029,10 +1164,21 @@ impl WinState {
         // Output means something may have started or exited, which the process
         // pollers only report a moment later.
         const SETTLE: Duration = Duration::from_secs(1);
-        self.tabs.iter().flat_map(|t| t.panes.iter()).any(|p| {
-            matches!(p.state, BadgeState::Working | BadgeState::NeedsInput)
+        let mut panes = self.tabs.iter().flat_map(|t| t.panes.iter());
+        panes.any(|p| {
+            matches!(p.state, State::Working | State::NeedsInput)
+                || p.seen.elsewhere.is_some()
                 || p.outputs.back().is_some_and(|at| at.elapsed() < SETTLE)
-        })
+        }) || self.tabs.iter().any(|t| t.new_project().is_some())
+    }
+
+    /// When the time next to a tab with a finished agent changes. Nothing else
+    /// wakes yagura up for it, as `needs_ticks` does for the others.
+    fn minute_due(&self) -> Option<Instant> {
+        let done = self.tabs.iter().flat_map(|tab| &tab.panes).filter_map(|pane| {
+            pane.done_since.filter(|_| pane.state == State::Done)
+        });
+        done.map(|since| since + Duration::from_secs(60 * (since.elapsed().as_secs() / 60 + 1))).min()
     }
 
     /// Session of the focused pane in the active tab.
@@ -1147,8 +1293,11 @@ impl WinState {
         self.switcher_refresh();
     }
 
-    fn find_tab(&mut self) {
-        self.switcher = Some(SwitcherState::new(SwitcherMode::Tabs));
+    /// Open the list of tabs, with only those in it that match `query`.
+    fn find_tab(&mut self, query: &str) {
+        let mut switcher = SwitcherState::new(SwitcherMode::Tabs);
+        switcher.query = query.into();
+        self.switcher = Some(switcher);
         self.search = None;
         self.switcher_refresh();
     }
@@ -1166,13 +1315,14 @@ impl WinState {
     }
 
     fn new_tab(&mut self, proxy: &EventLoopProxy<UserEvent>, profile: Arc<Profile>) {
+        self.settle();
         let tab_id = self.next_id;
         let pane_id = self.next_id + 1;
         self.next_id += 2;
         match self.spawn_session(proxy, pane_id, self.content_rect(), &profile) {
             Ok(session) => {
-                self.tabs.push(Tab::new(tab_id, Pane::new(pane_id, session, profile)));
-                self.select_tab(self.tabs.len() - 1);
+                let pane = Pane::new(pane_id, session, profile, &mut self.project_colors);
+                self.add_tab(Tab::new(tab_id, pane));
             }
             // Without a console this is the only trace of a profile that
             // would not start (e.g. a junction in its path; see yagura.iss).
@@ -1188,7 +1338,7 @@ impl WinState {
     fn split_active(&mut self, dir: SplitDir, proxy: &EventLoopProxy<UserEvent>) {
         self.unzoom();
         // Don't create panes too small to be useful.
-        let rect = self.active_pane_rect();
+        let rect = self.active_part();
         let fits = match dir {
             SplitDir::SideBySide => rect.w / 2.0 >= self.gfx.cell_w * 20.0,
             SplitDir::Stacked => rect.h / 2.0 >= self.gfx.cell_h * 6.0,
@@ -1211,9 +1361,10 @@ impl WinState {
         };
         match self.spawn_session(proxy, pane_id, half, &profile) {
             Ok(session) => {
+                let pane = Pane::new(pane_id, session, profile, &mut self.project_colors);
                 let tab = &mut self.tabs[self.active];
                 tab.layout.split(tab.active_pane, pane_id, dir);
-                tab.panes.push(Pane::new(pane_id, session, profile));
+                tab.panes.push(pane);
                 tab.focus_pane(pane_id);
                 self.resize_sessions();
                 self.last_ime_pos = None;
@@ -1285,6 +1436,7 @@ impl WinState {
         let room = Room {
             area: self.content_rect(),
             cell: (self.gfx.cell_w, self.gfx.cell_h),
+            extra: self.frames().extra(),
         };
         let tab = &mut self.tabs[self.active];
         tab.zoomed = false;
@@ -1299,15 +1451,38 @@ impl WinState {
         self.after_pane_focus();
     }
 
-    /// Move the focused pane to a new tab at the end of the list.
+    /// A new tab starts in the directory of the pane that has the focus. So that
+    /// one counts as being there too, or else it would come after the new one.
+    fn settle(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let pane = tab.focused_mut();
+        pane.look(&mut self.project_colors);
+        if let Some((_, _, from)) = &mut pane.seen.elsewhere {
+            *from = Instant::now();
+            pane.look(&mut self.project_colors);
+            self.follow_projects();
+        }
+    }
+
+    /// Put a new tab where it belongs, and select it.
+    fn add_tab(&mut self, tab: Tab) {
+        let at = order::place_of_new(&self.projects(), &&tab.project);
+        if !self.tabs.is_empty() && at <= self.active {
+            self.active += 1;
+        }
+        self.tabs.insert(at, tab);
+        self.picture.forget_tabs();
+        self.select_tab(at);
+    }
+
+    /// Move the focused pane to a new tab.
     fn break_pane(&mut self) {
         let tab = &mut self.tabs[self.active];
         let Some(pane) = tab.take_pane(tab.active_pane) else {
             return;
         };
-        self.tabs.push(Tab::new(self.next_id, pane));
         self.next_id += 1;
-        self.select_tab(self.tabs.len() - 1);
+        self.add_tab(Tab::new(self.next_id - 1, pane));
         self.panes_moved();
     }
 
@@ -1337,14 +1512,6 @@ impl WinState {
         }
     }
 
-    /// Whether there is a line of text at the bottom, over the panes. The prefix
-    /// only needs one without the sidebar, which has a list of keys to change.
-    fn has_bottom_bar(&self) -> bool {
-        self.renaming.is_some()
-            || self.search.is_some()
-            || (self.prefix.waiting() && !self.sidebar_on)
-    }
-
     /// Something is open that takes the keys, or a word is being composed.
     fn keys_are_taken(&self) -> bool {
         self.pending_close.is_some()
@@ -1368,7 +1535,7 @@ impl WinState {
         if let Some(top) = self.key_list {
             // The last row is the prefix itself.
             let len = self.lang.prefix_keys().len() + 1;
-            let last = len.saturating_sub(self.gfx.switcher_room());
+            let last = len.saturating_sub(self.list_room());
             self.key_list = Some(top.saturating_add_signed(rows).min(last));
             self.window.request_redraw();
         }
@@ -1387,8 +1554,7 @@ impl WinState {
 
     fn after_pane_focus(&mut self) {
         self.last_ime_pos = None;
-        self.window
-            .set_title(&self.tabs[self.active].display_title());
+        self.update_window_title();
         self.window.request_redraw();
     }
 
@@ -1405,8 +1571,7 @@ impl WinState {
         self.resize_sessions();
         self.last_ime_pos = None;
         if tab_index == self.active {
-            self.window
-                .set_title(&self.tabs[self.active].display_title());
+            self.update_window_title();
         }
         self.window.request_redraw();
         false
@@ -1417,14 +1582,16 @@ impl WinState {
         if index >= self.tabs.len() {
             return self.tabs.is_empty();
         }
+        let next = order::place_after_close(&self.projects(), index);
         let tab = self.tabs.remove(index);
+        self.picture.forget_tabs();
         for pane in &tab.panes {
             pane.session.shutdown();
         }
         self.update_dock_badge();
         // Tab indices cached in the switcher are stale now; just dismiss it.
         self.switcher = None;
-        self.drag_tab = None;
+        self.drag = None;
         self.renaming.take_if(|renaming| renaming.tab == tab.id);
         self.recent_tabs.forget(tab.id);
         if self.tabs.is_empty() {
@@ -1432,13 +1599,11 @@ impl WinState {
         }
         if index < self.active {
             self.active -= 1;
-        }
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
+        } else if index == self.active {
+            self.active = next;
         }
         self.recent_tabs.forget(self.tabs[self.active].id);
-        self.window
-            .set_title(&self.tabs[self.active].display_title());
+        self.update_window_title();
         self.window.request_redraw();
         false
     }
@@ -1470,7 +1635,7 @@ impl WinState {
                 self.recent_tabs.moved(self.tabs[self.active].id, self.tabs[index].id);
             }
             self.active = index;
-            self.window.set_title(&self.tabs[index].display_title());
+            self.update_window_title();
             self.window.request_redraw();
         }
     }
@@ -1481,58 +1646,54 @@ impl WinState {
         self.select_tab((self.active as isize + delta).rem_euclid(n) as usize);
     }
 
-    /// Move a tab to a new position, keeping the selection on the same tab.
-    fn move_tab(&mut self, from: usize, to: usize) {
-        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
-            return;
-        }
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        if self.active == from {
-            self.active = to;
-        } else if from < self.active && self.active <= to {
-            self.active -= 1;
-        } else if to <= self.active && self.active < from {
-            self.active += 1;
-        }
+    /// The projects of the tabs, for `order`.
+    fn projects(&self) -> Vec<&Project> {
+        self.tabs.iter().map(|tab| &tab.project).collect()
+    }
+
+    /// Put the tabs in another order, given as the places they have now. The same
+    /// one stays selected.
+    fn reorder(&mut self, order: &[usize]) {
+        self.active = order.iter().position(|&i| i == self.active).unwrap_or(0);
+        let mut tabs: Vec<Option<Tab>> = self.tabs.drain(..).map(Some).collect();
+        self.tabs = order.iter().filter_map(|&i| tabs[i].take()).collect();
+        self.picture.forget_tabs();
         self.window.request_redraw();
     }
 
-    /// Live-reorder the dragged tab into the slot under the cursor. In the
-    /// sidebar this stays within the tab's own project group: rows are
-    /// regrouped by project root on redraw, so a cross-group position in
-    /// `tabs` would not render at the drop point.
-    fn drag_tab_over(&mut self, x: f64, y: f64) {
-        let Some(from) = self.drag_tab else { return };
-        if from >= self.tabs.len() {
-            self.drag_tab = None;
+    /// Move the tabs whose shells have gone to another project.
+    fn follow_projects(&mut self) {
+        // Nothing moves under the user's hands: not in the list of tabs, nor what
+        // is being dragged.
+        if self.switcher.is_some() || self.drag.is_some() {
             return;
         }
-        let to = if self.sidebar_on {
-            if x >= self.gfx.sidebar_w() as f64 {
-                return;
-            }
-            let Some(to) = self
-                .sidebar_row_at(y)
-                .and_then(|row| match self.sidebar_hits.get(row) {
-                    Some(SidebarHit::Tab(index)) => Some(*index),
-                    _ => None,
-                })
-            else {
-                return;
-            };
-            if self.tabs[from].project() != self.tabs[to].project() {
-                return;
-            }
-            to
-        } else {
-            let width = self.window.inner_size().width as f32;
-            let tab_w = self.gfx.tab_width(self.tabs.len(), width) as f64;
-            ((x / tab_w) as usize).min(self.tabs.len() - 1)
-        };
-        if to != from {
-            self.move_tab(from, to);
-            self.drag_tab = Some(to);
+        while let Some(from) = self.tabs.iter().position(|tab| tab.new_project().is_some()) {
+            let project = self.tabs[from].new_project().cloned().expect("it was just there");
+            let to = order::place_after_change(&self.projects(), from, &&project);
+            self.tabs[from].project = project;
+            let mut order: Vec<usize> = (0..self.tabs.len()).collect();
+            order.remove(from);
+            order.insert(to, from);
+            self.reorder(&order);
+        }
+    }
+
+    /// Bring what the user drags to where the mouse is.
+    fn drag_to_mouse(&mut self) {
+        let (Some(drag), (x, y)) = (&mut self.drag, self.mouse_pos) else { return };
+        let some_way = self.gfx.cell_h as f64 / 4.0;
+        drag.from.take_if(|from| (x - from.0).hypot(y - from.1) > some_way);
+        let Some(tab) = self.tabs.iter().position(|tab| tab.id == drag.tab) else { return };
+        if drag.from.is_some() {
+            return;
+        }
+        let dragged = if drag.project { Dragged::Project(tab) } else { Dragged::Tab(tab) };
+        let at = if self.sidebar_on { y } else { x } as f32;
+        let places = &self.picture.places;
+        let order = order::drag(&self.projects(), dragged, at, &places.tabs, &places.projects);
+        if let Some(order) = order {
+            self.reorder(&order);
         }
     }
 
@@ -1548,12 +1709,11 @@ impl WinState {
             SwitcherMode::Tabs => {
                 let mut haystacks = Vec::with_capacity(self.tabs.len());
                 for i in 0..self.tabs.len() {
-                    let project = self.tabs[i].project().name();
                     let tab = &self.tabs[i];
                     haystacks.push(format!(
                         "{} {} {}",
-                        project,
-                        tab.display_title(),
+                        tab.project.name(),
+                        tab.search_text(),
                         lang::state_words(tab.state())
                     ));
                 }
@@ -1641,16 +1801,17 @@ impl WinState {
     /// Recompute pixel metrics for a new window scale factor, keeping the
     /// sidebar at the same logical width.
     fn rescale(&mut self, scale: f32) {
-        let sidebar_w = self.gfx.sidebar_w() * scale / self.gfx.scale();
-        self.gfx
-            .set_font(&self.config.font.family, self.config.font.size, scale);
-        self.gfx.set_sidebar_w(sidebar_w);
+        let before = self.gfx.scale();
+        self.sidebar_px = self.sidebar_px.map(|w| w * scale / before);
+        self.gfx.set_font(&self.config.font.family, self.config.font.size, scale);
         self.resize_sessions();
         self.window.request_redraw();
     }
 
-    /// Nobody sees a config change in a window that cannot be seen itself.
-    fn set_visible(&self, visible: bool) {
+    /// Nobody sees a config change in a window that cannot be seen itself, and
+    /// what turns only does so for a user who is there: it takes a frame each time.
+    fn set_visible(&mut self, visible: bool) {
+        self.gfx.set_turning(visible && self.focused);
         if let Some(watcher) = &self.config_watcher {
             watcher.set_visible(visible);
         }
@@ -1671,10 +1832,13 @@ impl WinState {
 
     fn apply_config(&mut self, config: Config) {
         self.palette = config.palette();
+        self.theme = Theme::new(&self.palette);
         let scale = self.window.scale_factor() as f32;
-        // Unless someone dragged it, the sidebar is as wide as the font asks for.
-        let automatic = self.config.ui.sidebar_width.is_some()
-            || self.gfx.sidebar_w() == self.gfx.automatic_sidebar_w();
+        // A width in the file, or one that is no longer there, counts for more
+        // than what the user has dragged it to.
+        if config.ui.sidebar_width.is_some() || self.config.ui.sidebar_width.is_some() {
+            self.sidebar_px = None;
+        }
         self.gfx
             .set_font(&config.font.family, config.font.size, scale);
         #[cfg(target_os = "macos")]
@@ -1686,11 +1850,6 @@ impl WinState {
                 } else {
                     OptionAsAlt::None
                 });
-        }
-        if let Some(w) = config.ui.sidebar_width {
-            self.gfx.set_sidebar_w(w * scale);
-        } else if automatic {
-            self.gfx.set_sidebar_w(self.gfx.automatic_sidebar_w());
         }
         self.sidebar_on = config.ui.tab_list == "sidebar";
         if config.terminal.scrollback != self.config.terminal.scrollback {
@@ -1804,15 +1963,42 @@ fn unreadable(path: &std::path::Path, err: &std::io::Error) -> Loaded {
     loaded
 }
 
+/// The lines on the program's screen, wherever the user has scrolled to. One that
+/// was too long for the pane is put together again.
+fn screen_lines<T>(term: &Term<T>) -> Vec<String> {
+    let grid = term.grid();
+    let spacer = Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN;
+    let mut lines = Vec::with_capacity(grid.screen_lines());
+    let mut goes_on = false;
+    for row in 0..grid.screen_lines() {
+        if !goes_on {
+            lines.push(String::new());
+        }
+        let cells = (0..grid.columns()).map(|col| &grid[Line(row as i32)][Column(col)]);
+        let shown = cells.filter(|cell| !cell.flags.intersects(spacer)).map(|cell| cell.c);
+        lines.last_mut().expect("one was pushed for the first row").extend(shown);
+        let last = &grid[Line(row as i32)][grid.last_column()];
+        goes_on = last.flags.contains(Flags::WRAPLINE);
+    }
+    lines
+}
+
+/// What is in a pane, for the text in `rect`. The cursor and what was found have
+/// the color of the project.
 fn build_pane_view(
-    term: &Screen,
-    damper: &mut CursorDamper,
+    pane: &mut Pane,
     rect: Rect,
     active: bool,
-    state: BadgeState,
     palette: &Palette,
+    tint: &Tint,
     search_match: Option<Match>,
 ) -> PaneView {
+    let damper = &mut pane.cursor;
+    let term = pane.copy.as_ref().map_or(&*pane.session.term, |copy| &copy.term);
+    let (cursor_color, cursor_ink): (Rgb, Rgb) = match palette.cursor {
+        Some(color) => (color, palette.bg),
+        None => (tint.color, tint.ink),
+    };
     let term = term.lock();
     let content = term.renderable_content();
     let display_offset = content.display_offset;
@@ -1858,7 +2044,7 @@ fn build_pane_view(
 
         let is_cursor = cursor == Some((col, row));
         if is_cursor {
-            fg = palette.bg;
+            fg = cursor_ink;
         }
 
         let selected = selection.is_some_and(|range| range.contains(indexed.point));
@@ -1869,8 +2055,8 @@ fn build_pane_view(
         if !(selected && copying)
             && search_match.as_ref().is_some_and(|m| m.contains(&indexed.point))
         {
-            bg = palette.search_match_bg;
-            fg = palette.bg;
+            bg = tint.color;
+            fg = tint.ink;
         }
 
         let ch = if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
@@ -1882,7 +2068,7 @@ fn build_pane_view(
         if flags.contains(Flags::WIDE_CHAR_SPACER)
             && cursor.is_some_and(|(x, y)| (x + 1, y) == (col, row))
         {
-            bg = palette.cursor;
+            bg = cursor_color;
         }
         let bg = if bg != palette.bg { Some(bg) } else { None };
 
@@ -1904,29 +2090,8 @@ fn build_pane_view(
         origin: (rect.x, rect.y),
         size: (rect.w, rect.h),
         cells,
-        cursor,
-        active,
-        state,
-        number: None,
+        cursor: cursor.map(|at| (at, cursor_color)),
     }
-}
-
-/// Write over the top right corner of a pane, as tmux does with the position in
-/// copy mode.
-fn write_corner(view: &mut PaneView, cols: usize, text: &str, palette: &Palette) {
-    let Some(left) = cols.checked_sub(text.len()) else {
-        return;
-    };
-    view.cells.retain(|cell| cell.row != 0 || cell.col < left);
-    view.cells.extend(text.chars().enumerate().map(|(i, ch)| CellDraw {
-        col: left + i,
-        row: 0,
-        ch,
-        fg: palette.bg,
-        bg: Some(palette.search_match_bg),
-        bold: false,
-        italic: false,
-    }));
 }
 
 fn key_bytes(
@@ -2300,7 +2465,7 @@ fn do_action(ws: &mut WinState, action: Action, proxy: &EventLoopProxy<UserEvent
             }
         }
         Action::GoToTab(index) => ws.select_tab(index),
-        Action::FindTab => ws.find_tab(),
+        Action::FindTab => ws.find_tab(""),
         Action::RenameTab => {
             let tab = &ws.tabs[ws.active];
             ws.renaming = Some(Renaming { tab: tab.id, text: tab.display_title() });
@@ -2410,7 +2575,7 @@ fn popup_press(ws: &mut WinState, event: &KeyEvent) -> bool {
         }
         ws.window.request_redraw();
     } else if ws.key_list.is_some() {
-        let page = ws.gfx.switcher_room() as isize;
+        let page = ws.list_room() as isize;
         match &event.logical_key {
             Key::Named(NamedKey::ArrowUp) => ws.scroll_key_list(-1),
             Key::Named(NamedKey::ArrowDown) => ws.scroll_key_list(1),
@@ -2499,7 +2664,7 @@ impl ApplicationHandler<UserEvent> for App {
 
         let attrs = Window::default_attributes()
             .with_title("yagura")
-            .with_inner_size(LogicalSize::new(1100.0, 750.0));
+            .with_inner_size(LogicalSize::new(view::WINDOW.0, view::WINDOW.1));
         // Option acts as Meta (ESC prefix), like other terminals; without this
         // Option+b would compose "∫" instead of moving by word.
         #[cfg(target_os = "macos")]
@@ -2521,34 +2686,35 @@ impl ApplicationHandler<UserEvent> for App {
             let scale = event_loop.primary_monitor().map_or(1.0, |m| m.scale_factor());
             let icon = |pt: f64| {
                 let px = (pt * scale).round() as u32;
-                Icon::from_resource(1, Some(PhysicalSize::new(px, px))).ok()
+                Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(px, px))).ok()
             };
             attrs.with_window_icon(icon(16.0)).with_taskbar_icon(icon(32.0))
         };
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         window.set_ime_allowed(true);
 
-        let mut gfx = gfx::block_on(Gfx::new(
+        let gfx = gfx::block_on(Gfx::new(
             window.clone(),
             event_loop,
             &config.font.family,
             config.font.size,
         ))
         .unwrap_or_else(|err| panic!("gfx init: {}", error::chain(&*err)));
-        if let Some(w) = config.ui.sidebar_width {
-            gfx.set_sidebar_w(w * window.scale_factor() as f32);
-        }
         let sidebar_on = config.ui.tab_list == "sidebar";
         let lang = Lang::new(&config.ui.language, gfx.os_locale());
         #[cfg(target_os = "macos")]
         translate_menu(lang);
         let prefix = Prefix::new(config.keys.prefix);
         let mut ws = WinState {
-            window,
+            window: Screenful { window, stale: Cell::new(true) },
             gfx,
             config,
             lang,
+            theme: Theme::new(&palette),
             palette,
+            project_colors: ProjectColors::load(),
+            words: None,
+            picture: Picture::default(),
             search: None,
             switcher: None,
             pending_close: None,
@@ -2565,7 +2731,8 @@ impl ApplicationHandler<UserEvent> for App {
             next_id: 0,
             focused: true,
             sidebar_on,
-            sidebar_hits: Vec::new(),
+            sidebar_px: None,
+            scroll: sidebar::Scroll::default(),
             resizing_sidebar: false,
             resizing_split: None,
             cursor_icon: CursorIcon::Default,
@@ -2580,7 +2747,7 @@ impl ApplicationHandler<UserEvent> for App {
             dragging: false,
             mouse_capture: None,
             mouse_last_cell: None,
-            drag_tab: None,
+            drag: None,
             last_ime_pos: None,
             frames: 0,
             frame_accum_ms: 0.0,
@@ -2624,20 +2791,17 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             TermEvent::Title(title) => {
-                let tab = &mut ws.tabs[index];
-                if let Some(pane) = tab.pane_mut(pane_id) {
+                if let Some(pane) = ws.tabs[index].pane_mut(pane_id) {
                     pane.osc_title.set(usable_title(&title), Instant::now());
                 }
-                if index == ws.active && tab.active_pane == pane_id {
-                    ws.window.set_title(&ws.tabs[index].display_title());
-                }
-                ws.window.request_redraw();
+                // Agents send one after the other just to turn a wheel in it.
+                ws.redraw_if_changed();
             }
             TermEvent::ResetTitle => {
                 if let Some(pane) = ws.tabs[index].pane_mut(pane_id) {
                     pane.osc_title.set(None, Instant::now());
                 }
-                ws.window.request_redraw();
+                ws.redraw_if_changed();
             }
             TermEvent::Bell => {
                 // A bell from an agent almost always means it wants attention:
@@ -2646,9 +2810,8 @@ impl ApplicationHandler<UserEvent> for App {
                     pane.outputs.clear();
                     pane.responded_at = None;
                 }
-                if ws.evaluate_states(true) {
-                    ws.window.request_redraw();
-                }
+                ws.evaluate_states(true);
+                ws.redraw_if_changed();
             }
             TermEvent::MouseCursorDirty => {
                 if let Some(pane) = ws.tabs[index].pane_mut(pane_id) {
@@ -2734,6 +2897,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 } else {
                     ws.stop_waiting();
+                    ws.gfx.set_turning(false);
                 }
                 ws.window.request_redraw();
             }
@@ -2855,7 +3019,7 @@ impl ApplicationHandler<UserEvent> for App {
                                     ws.switcher = None;
                                     ws.window.request_redraw();
                                 } else {
-                                    ws.find_tab();
+                                    ws.find_tab("");
                                 }
                                 return;
                             }
@@ -2865,13 +3029,13 @@ impl ApplicationHandler<UserEvent> for App {
                                     let i = (ws.active + k) % n;
                                     if matches!(
                                         ws.tabs[i].state(),
-                                        BadgeState::NeedsInput | BadgeState::Done
+                                        State::NeedsInput | State::Done
                                     ) {
                                         // Focus the pane that wants attention.
                                         if let Some(p) = ws.tabs[i].panes.iter().find(|p| {
                                             matches!(
                                                 p.state,
-                                                BadgeState::NeedsInput | BadgeState::Done
+                                                State::NeedsInput | State::Done
                                             )
                                         }) {
                                             let id = p.id;
@@ -2935,8 +3099,9 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if ws.switcher.is_some() {
+                    let rows = ws.switcher_rows();
                     let step = |sw: &mut SwitcherState, delta: i32| {
-                        let len = sw.hits.len().min(SWITCHER_ROWS);
+                        let len = rows;
                         if len > 0 {
                             sw.selected =
                                 (sw.selected as i32 + delta).rem_euclid(len as i32) as usize;
@@ -3150,23 +3315,24 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 ws.mouse_pos = (position.x, position.y);
                 if ws.resizing_sidebar {
-                    ws.gfx.set_sidebar_w(position.x as f32);
+                    ws.sidebar_px = Some(position.x as f32);
                     ws.window.request_redraw();
                 } else if let Some(div) = ws.resizing_split.clone() {
                     // Ratio from the mouse position within the split region,
                     // keeping both sides at a usable minimum size.
+                    let extra = ws.frames().extra();
                     let (pos, start, size, min_px) = match div.dir {
                         SplitDir::SideBySide => (
                             position.x as f32,
                             div.region.x,
                             div.region.w,
-                            ws.gfx.cell_w * MIN_PANE.0,
+                            ws.gfx.cell_w * MIN_PANE.0 + extra.0,
                         ),
                         SplitDir::Stacked => (
                             position.y as f32,
                             div.region.y,
                             div.region.h,
-                            ws.gfx.cell_h * MIN_PANE.1,
+                            ws.gfx.cell_h * MIN_PANE.1 + extra.1,
                         ),
                     };
                     let lo = (min_px / size).min(0.5);
@@ -3176,8 +3342,8 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     ws.resize_sessions();
                     ws.window.request_redraw();
-                } else if ws.drag_tab.is_some() {
-                    ws.drag_tab_over(position.x, position.y);
+                } else if ws.drag.is_some() {
+                    ws.drag_to_mouse();
                     if ws.cursor_icon != CursorIcon::Grabbing {
                         ws.cursor_icon = CursorIcon::Grabbing;
                         ws.window.set_cursor(CursorIcon::Grabbing);
@@ -3185,7 +3351,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if ws.mouse_capture.is_some() {
                     ws.mouse_motion();
                 } else if ws.dragging {
-                    let rect = ws.active_pane_rect();
+                    let rect = ws.active_text();
                     let (point, side) = grid_point(
                         ws.shown(),
                         ws.gfx.cell_w,
@@ -3202,16 +3368,19 @@ impl ApplicationHandler<UserEvent> for App {
                     ws.window.request_redraw();
                 } else {
                     ws.mouse_motion();
-                    let on_edge =
-                        ws.sidebar_on && (position.x - ws.gfx.sidebar_w() as f64).abs() <= 5.0;
-                    let icon = if on_edge {
-                        CursorIcon::ColResize
-                    } else {
-                        match ws.divider_at(position.x, position.y).map(|d| d.dir) {
+                    let modal = ws.switcher.is_some() || ws.pending_close.is_some();
+                    let icon = match ws.picture.hit(position.x, position.y) {
+                        _ if !modal && ws.on_sidebar_edge(position.x) => CursorIcon::ColResize,
+                        Some(Hit::Nothing | Hit::Popup | Hit::Tab(_) | Hit::Project(_)) => {
+                            CursorIcon::Default
+                        }
+                        Some(_) => CursorIcon::Pointer,
+                        None if modal => CursorIcon::Default,
+                        None => match ws.divider_at(position.x, position.y).map(|d| d.dir) {
                             Some(SplitDir::SideBySide) => CursorIcon::ColResize,
                             Some(SplitDir::Stacked) => CursorIcon::RowResize,
                             None => CursorIcon::Default,
-                        }
+                        },
                     };
                     if icon != ws.cursor_icon {
                         ws.cursor_icon = icon;
@@ -3233,19 +3402,14 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => match state {
                 ElementState::Pressed => {
-                    // As it was drawn, for the click on the notice above it.
-                    let bar = ws.has_bottom_bar();
                     ws.stop_waiting();
                     let (x, y) = ws.mouse_pos;
+                    let hit = ws.picture.hit(x, y);
                     if ws.pending_close.is_some() {
-                        if let Some(approve) = ws.gfx.confirm_action_at(x, y) {
-                            if approve {
-                                let target = ws.pending_close.take().unwrap().target;
-                                if ws.finish_close(target) {
-                                    event_loop.exit();
-                                }
-                            } else {
-                                ws.pending_close = None;
+                        if let Some(Hit::Confirm(approve)) = hit {
+                            let target = ws.pending_close.take().unwrap().target;
+                            if approve && ws.finish_close(target) {
+                                event_loop.exit();
                             }
                             ws.window.request_redraw();
                         }
@@ -3254,59 +3418,46 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(sw) = &ws.switcher {
                         // Click on a result row selects it; anywhere else
                         // (except the query row) dismisses the switcher.
-                        let rows = sw.hits.len().min(SWITCHER_ROWS);
-                        let (px, py, pw, ph) = ws.gfx.switcher_rect(rows);
-                        let row_h = ws.gfx.row_h() as f64;
-                        let inside = x >= px as f64
-                            && x < (px + pw) as f64
-                            && y >= py as f64
-                            && y < (py + ph) as f64;
-                        let target = if inside {
-                            let k = ((y - py as f64 - OVERLAY_PAD as f64) / row_h) as usize;
-                            (1..=rows)
-                                .contains(&k)
-                                .then(|| sw.hits.get(k - 1).copied())
-                                .flatten()
-                        } else {
-                            None
-                        };
-                        if !inside || target.is_some() {
-                            match target {
-                                Some(row) => ws.switcher_commit(row, &self.proxy),
-                                None => ws.switcher = None,
+                        match hit {
+                            Some(Hit::Choice(row)) => {
+                                if let Some(&target) = sw.hits.get(row) {
+                                    ws.switcher_commit(target, &self.proxy);
+                                }
                             }
-                            ws.window.request_redraw();
+                            Some(Hit::Popup) => {}
+                            _ => ws.switcher = None,
                         }
-                        return;
-                    }
-                    if ws.gfx.notice_close_at(ws.notice.len(), ws.sidebar_on, bar, x, y) {
-                        ws.notice.clear();
-                        ws.resize_sessions();
                         ws.window.request_redraw();
                         return;
                     }
-                    let (ox, oy) = ws.gfx.content_origin(ws.sidebar_on);
-                    if ws.sidebar_on && (x - ws.gfx.sidebar_w() as f64).abs() <= 5.0 {
+                    if ws.on_sidebar_edge(x) {
                         ws.resizing_sidebar = true;
-                    } else if ws.sidebar_on && x < ox as f64 {
-                        match ws.sidebar_row_at(y).and_then(|row| ws.sidebar_hits.get(row)) {
-                            Some(SidebarHit::Tab(index)) => {
-                                let index = *index;
+                    } else if let Some(hit) = hit {
+                        match hit {
+                            Hit::Tab(index) => {
                                 ws.select_tab(index);
-                                ws.drag_tab = Some(index);
+                                let tab = ws.tabs[ws.active].id;
+                                ws.drag = Some(Drag { tab, project: false, from: Some((x, y)) });
                             }
-                            Some(SidebarHit::NewTab) => ws.pick_shell(&self.proxy),
-                            _ => {}
-                        }
-                    } else if !ws.sidebar_on && y < oy as f64 {
-                        let width = ws.window.inner_size().width as f32;
-                        let tab_w = ws.gfx.tab_width(ws.tabs.len(), width) as f64;
-                        let index = (x / tab_w) as usize;
-                        if index < ws.tabs.len() {
-                            ws.select_tab(index);
-                            ws.drag_tab = Some(index);
-                        } else if ws.new_tab_button_at(x) {
-                            ws.pick_shell(&self.proxy);
+                            Hit::Project(index) => {
+                                ws.drag = ws.tabs.get(index).map(|tab| Drag {
+                                    tab: tab.id,
+                                    project: true,
+                                    from: Some((x, y)),
+                                });
+                            }
+                            Hit::NewTab => ws.pick_shell(&self.proxy),
+                            Hit::Waiting { tab, pane } => {
+                                ws.select_tab(tab);
+                                ws.focus_pane(pane);
+                            }
+                            Hit::MoreWaiting => ws.find_tab(ws.lang.waiting_query()),
+                            Hit::CloseNotice => {
+                                ws.notice.clear();
+                                ws.resize_sessions();
+                                ws.window.request_redraw();
+                            }
+                            Hit::Nothing | Hit::Popup | Hit::Choice(_) | Hit::Confirm(_) => {}
                         }
                     } else if let Some(div) = ws.divider_at(x, y) {
                         ws.resizing_split = Some(div);
@@ -3335,7 +3486,7 @@ impl ApplicationHandler<UserEvent> for App {
                     ws.mouse_release(0);
                     ws.dragging = false;
                     ws.resizing_split = None;
-                    if ws.drag_tab.take().is_some() && ws.cursor_icon == CursorIcon::Grabbing {
+                    if ws.drag.take().is_some() && ws.cursor_icon == CursorIcon::Grabbing {
                         ws.cursor_icon = CursorIcon::Default;
                         ws.window.set_cursor(CursorIcon::Default);
                     }
@@ -3358,19 +3509,9 @@ impl ApplicationHandler<UserEvent> for App {
                 // Middle click on a tab closes it (with a confirm dialog when
                 // something other than a bare shell is running).
                 let (x, y) = ws.mouse_pos;
-                let (ox, oy) = ws.gfx.content_origin(ws.sidebar_on);
-                let target = if ws.sidebar_on && x < ox as f64 {
-                    match ws.sidebar_row_at(y).and_then(|row| ws.sidebar_hits.get(row)) {
-                        Some(SidebarHit::Tab(index)) => Some(*index),
-                        _ => None,
-                    }
-                } else if !ws.sidebar_on && y < oy as f64 {
-                    let width = ws.window.inner_size().width as f32;
-                    let tab_w = ws.gfx.tab_width(ws.tabs.len(), width) as f64;
-                    let index = (x / tab_w) as usize;
-                    (index < ws.tabs.len()).then_some(index)
-                } else {
-                    None
+                let target = match ws.picture.hit(x, y) {
+                    Some(Hit::Tab(index)) => Some(index),
+                    _ => None,
                 };
                 if let Some(index) = target {
                     if close_tab_guarded(ws, index) {
@@ -3404,6 +3545,16 @@ impl ApplicationHandler<UserEvent> for App {
                 if phase == TouchPhase::Started {
                     ws.wheel_carry = 0.0;
                 }
+                let over_sidebar = ws.sidebar_on && ws.mouse_pos.0 < ws.sidebar_w() as f64;
+                if over_sidebar && ws.key_list.is_none() && ws.switcher.is_none() {
+                    let notch = ws.gfx.cell_h * 3.0;
+                    ws.scroll.by(match delta {
+                        MouseScrollDelta::LineDelta(_, y) => -y * notch,
+                        MouseScrollDelta::PixelDelta(p) => -p.y as f32,
+                    });
+                    ws.window.request_redraw();
+                    return;
+                }
                 let lines = wheel_lines(&mut ws.wheel_carry, delta, ws.gfx.cell_h as f64);
                 if ws.key_list.is_some() {
                     ws.scroll_key_list(-lines as isize);
@@ -3413,7 +3564,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let (x, y) = ws.mouse_pos;
                     let (pane_id, rect) = ws
                         .pane_at(x, y)
-                        .unwrap_or_else(|| (ws.tabs[ws.active].active_pane, ws.active_pane_rect()));
+                        .unwrap_or_else(|| (ws.tabs[ws.active].active_pane, ws.active_text()));
                     let tab = &ws.tabs[ws.active];
                     let pane = tab.pane(pane_id).unwrap_or(tab.focused());
                     let session = &pane.session;
@@ -3425,11 +3576,7 @@ impl ApplicationHandler<UserEvent> for App {
                         // The app owns the wheel (Claude Code scrolls its own
                         // transcript with these): report wheel button events
                         // at the cell under the cursor.
-                        let (cols, rows) = ws.dims_of(rect);
-                        let col = (((x - rect.x as f64) / ws.gfx.cell_w as f64).max(0.0) as usize)
-                            .min(cols - 1);
-                        let row = (((y - rect.y as f64) / ws.gfx.cell_h as f64).max(0.0) as usize)
-                            .min(rows - 1);
+                        let (col, row) = ws.cell_in(rect, x, y);
                         let button = if lines > 0 { 64 } else { 65 };
                         for _ in 0..n {
                             session.write(mouse_report(mode, button, true, col, row));
@@ -3455,289 +3602,19 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
+                // Nothing new, and only something that turns or a window that
+                // was behind another one.
+                if !ws.window.stale.get() && ws.gfx.render_again() {
+                    return;
+                }
                 let t0 = Instant::now();
                 ws.evaluate_states(false);
-                let search_active = ws.search.is_some();
-                let switcher_active = ws.switcher.is_some();
-                let confirm_active = ws.pending_close.is_some();
-                let bar_active = search_active || ws.renaming.is_some();
-                let term_preedit = if bar_active || switcher_active || confirm_active {
-                    None
-                } else {
-                    ws.preedit.clone()
-                };
-                let focused_match = ws.search.as_ref().and_then(|s| s.focused.clone());
-
-                let label_of = |i: usize, tab: &Tab, active: usize| -> TabLabel {
-                    let state = tab.state();
-                    let mut title = format!("{}  {}", i + 1, tab.display_title());
-                    if tab.panes.len() > 1 {
-                        title.push_str(&format!(" ⊞{}", tab.panes.len()));
-                        // As in the status line of tmux.
-                        title.push_str(if tab.zoomed { "Z" } else { "" });
-                    }
-                    if state == BadgeState::NeedsInput {
-                        if let Some(since) = tab.needs_since() {
-                            let mins = since.elapsed().as_secs() / 60;
-                            if mins >= 1 {
-                                title.push_str(&format!(" ({mins}m)"));
-                            }
-                        }
-                    }
-                    TabLabel {
-                        title,
-                        active: i == active,
-                        state,
-                    }
-                };
-
-                // Sidebar rows, grouped by project (git root, else cwd, on
-                // the filesystem the tab's shell sees).
-                let sidebar = if ws.sidebar_on {
-                    let mut groups: Vec<(&Project, Vec<usize>)> = Vec::new();
-                    for i in 0..ws.tabs.len() {
-                        let project = ws.tabs[i].project();
-                        match groups.iter_mut().find(|(p, _)| *p == project) {
-                            Some((_, list)) => list.push(i),
-                            None => groups.push((project, vec![i])),
-                        }
-                    }
-                    let headers = group_headers(
-                        &groups
-                            .iter()
-                            .map(|(project, list)| {
-                                (*project, ws.tabs[list[0]].focused().profile.name.as_str())
-                            })
-                            .collect::<Vec<_>>(),
-                    );
-                    let mut rows = Vec::new();
-                    let mut hits = Vec::new();
-                    for ((_, list), header) in groups.into_iter().zip(headers) {
-                        rows.push(BarRow::Header(header));
-                        hits.push(SidebarHit::None);
-                        for i in list {
-                            rows.push(BarRow::Tab(label_of(i, &ws.tabs[i], ws.active)));
-                            hits.push(SidebarHit::Tab(i));
-                        }
-                    }
-                    // The narrowest sidebar only has room for the words.
-                    let caret = ws.gfx.sidebar_w() >= ws.gfx.cell_w * 13.0;
-                    rows.push(BarRow::NewTab(new_tab_label(Some(ws.lang.new_tab()), caret)));
-                    hits.push(SidebarHit::NewTab);
-                    ws.sidebar_hits = hits;
-                    Some(rows)
-                } else {
-                    ws.sidebar_hits.clear();
-                    None
-                };
-
-                // Switcher rows: "{n}  {project} · {title}" with live badges.
-                let switcher_view = if ws.switcher.is_some() {
-                    let (hits, selected, query, mode, shells) = {
-                        let sw = ws.switcher.as_ref().unwrap();
-                        (
-                            sw.hits
-                                .iter()
-                                .take(SWITCHER_ROWS)
-                                .copied()
-                                .collect::<Vec<_>>(),
-                            sw.selected,
-                            format!(
-                                "{}❯ {}{}█",
-                                match sw.mode {
-                                    SwitcherMode::Tabs => String::new(),
-                                    SwitcherMode::Shells => format!("{} ", ws.lang.shell()),
-                                },
-                                sw.query,
-                                ws.preedit.as_deref().unwrap_or_default()
-                            ),
-                            sw.mode,
-                            sw.shells.clone(),
-                        )
-                    };
-                    let mut rows = Vec::with_capacity(hits.len());
-                    for (k, &i) in hits.iter().enumerate() {
-                        if mode == SwitcherMode::Shells {
-                            rows.push(TabLabel {
-                                title: format!("{}  {}", i + 1, shells[i].name),
-                                active: k == selected,
-                                state: BadgeState::Idle,
-                            });
-                            continue;
-                        }
-                        let project = ws.tabs[i].project().name();
-                        let tab = &ws.tabs[i];
-                        let state = tab.state();
-                        let mut title = format!("{}  {} · {}", i + 1, project, tab.display_title());
-                        if state == BadgeState::NeedsInput {
-                            if let Some(since) = tab.needs_since() {
-                                let mins = since.elapsed().as_secs() / 60;
-                                if mins >= 1 {
-                                    title.push_str(&format!(" ({mins}m)"));
-                                }
-                            }
-                        }
-                        rows.push(TabLabel {
-                            title,
-                            active: k == selected,
-                            state,
-                        });
-                    }
-                    Some(SwitcherView { query, rows })
-                } else if let Some(top) = ws.key_list {
-                    let prefix = ws.prefix.chord.map(|c| c.to_string()).unwrap_or_default();
-                    let send = ws.lang.send_prefix(&prefix);
-                    let mut keys = ws.lang.prefix_keys();
-                    keys.push((&prefix, &send));
-                    let room = ws.gfx.switcher_room();
-                    let more = if keys.len() > room { "   ↑↓" } else { "" };
-                    let rows = keys.iter().skip(top).take(room);
-                    Some(SwitcherView {
-                        query: ws.lang.prefix_keys_title(&prefix) + more,
-                        rows: rows
-                            .map(|(key, does)| {
-                                // What is not ASCII here is two cells wide.
-                                let wide = key.chars().filter(|c| !c.is_ascii()).count();
-                                let width = 11 - wide;
-                                TabLabel {
-                                    title: format!("{key:<width$} {does}"),
-                                    active: false,
-                                    state: BadgeState::Idle,
-                                }
-                            })
-                            .collect(),
-                    })
-                } else {
-                    None
-                };
-
-                // Context-sensitive keybinding cheatsheet (sidebar bottom).
-                let cheatsheet = ws.cheatsheet_lines();
-
-                // Per-pane content of the active tab.
-                let (pane_rects, layout_divs) = ws.active_layout();
-                let leaves = ws.tabs[ws.active].layout.leaves();
-                let number_of = |id: u64| {
-                    let index = leaves.iter().position(|&leaf| leaf == id)?;
-                    PANE_NUMBERS.chars().nth(index)
-                };
-                let mut pane_views = Vec::with_capacity(pane_rects.len());
-                for (id, rect) in &pane_rects {
-                    let dims = ws.dims_of(*rect);
-                    let tab = &mut ws.tabs[ws.active];
-                    let is_focused = *id == tab.active_pane;
-                    let Some(pane) = tab.pane_mut(*id) else { continue };
-                    let found = pane.copy.as_ref().and_then(|copy| copy.found.clone());
-                    let m = focused_match.clone().filter(|_| is_focused).or(found);
-                    let term = pane.copy.as_ref().map_or(&*pane.session.term, |copy| &copy.term);
-                    let mut view = build_pane_view(
-                        term,
-                        &mut pane.cursor,
-                        *rect,
-                        is_focused,
-                        pane.state,
-                        &ws.palette,
-                        m,
-                    );
-                    view.number = ws.numbers_until.and_then(|_| number_of(*id));
-                    if let Some(copy) = &pane.copy {
-                        let (cols, _) = dims;
-                        write_corner(&mut view, cols, &copy.position(), &ws.palette);
-                    }
-                    pane_views.push(view);
-                }
-
-                let bar = |label: &str, text: &str| {
-                    let preedit = ws.preedit.as_deref().unwrap_or_default();
-                    Some(format!("{label} {text}{preedit}█"))
-                };
-                let bottom_bar = if let Some(renaming) = &ws.renaming {
-                    bar(ws.lang.tab_name(), &renaming.text)
-                } else if let Some(search) = &ws.search {
-                    let label = match search.toward {
-                        Some(toward) => ws.lang.search_toward(toward == Direction::Right),
-                        None => ws.lang.search(),
-                    };
-                    bar(label, &search.query)
-                } else {
-                    let chord = ws.prefix.chord.filter(|_| ws.has_bottom_bar());
-                    chord.map(|chord| ws.lang.prefix_bar(&chord.to_string()))
-                };
-
-                let snap = Snapshot {
-                    panes: pane_views,
-                    dividers: layout_divs
-                        .iter()
-                        .map(|d| [d.rect.x, d.rect.y, d.rect.w, d.rect.h])
-                        .collect(),
-                    preedit: term_preedit,
-                    tabs: ws
-                        .tabs
-                        .iter()
-                        .enumerate()
-                        .map(|(i, t)| label_of(i, t, ws.active))
-                        .collect(),
-                    // The button at the top is too small for words.
-                    new_tab: (!ws.sidebar_on).then(|| new_tab_label(None, true)),
-                    palette: ws.palette.clone(),
-                    search: bottom_bar,
-                    sidebar,
-                    cheatsheet,
-                    notice: (!ws.notice.is_empty()).then(|| NoticeView {
-                        lines: ws.notice.iter().map(|message| ws.lang.message(message)).collect(),
-                        severe: ws.notice.iter().any(Message::severe),
-                    }),
-                    switcher: switcher_view,
-                    confirm: ws.pending_close.as_ref().map(|confirm| ConfirmView {
-                        message: ws.lang.confirm_close(
-                            &confirm.running,
-                            match confirm.target {
-                                CloseTarget::Tab(_) => Closing::Tab(&confirm.title),
-                                CloseTarget::Pane(_) => Closing::Pane(&confirm.title),
-                                CloseTarget::Window => Closing::Window,
-                            },
-                        ),
-                        cancel: ws.lang.cancel_button(),
-                        close: ws.lang.close_button(),
-                    }),
-                };
-                if !ws.gfx.render(&snap) {
+                ws.update_window_title();
+                if !ws.redraw() {
                     ws.skipped += 1;
                 }
-                if switcher_active {
-                    let rows = snap.switcher.as_ref().map_or(0, |s| s.rows.len());
-                    let (px, py, _, _) = ws.gfx.switcher_rect(rows);
-                    ws.last_ime_pos = None;
-                    ws.window.set_ime_cursor_area(
-                        PhysicalPosition::new(px as f64, py as f64),
-                        PhysicalSize::new(ws.gfx.cell_w as f64, ws.gfx.row_h() as f64),
-                    );
-                } else if bar_active {
-                    let h = ws.window.inner_size().height as f64;
-                    ws.last_ime_pos = None;
-                    ws.window.set_ime_cursor_area(
-                        PhysicalPosition::new(0.0, h - ws.gfx.bar_h as f64),
-                        PhysicalSize::new(ws.gfx.cell_w as f64, ws.gfx.bar_h as f64),
-                    );
-                } else {
-                    let anchor = snap
-                        .panes
-                        .iter()
-                        .find(|p| p.active)
-                        .and_then(|p| p.cursor.map(|c| (p.origin, c)));
-                    if let Some(((px, py), (col, row))) = anchor {
-                        if Some((col, row)) != ws.last_ime_pos {
-                            ws.last_ime_pos = Some((col, row));
-                            ws.window.set_ime_cursor_area(
-                                PhysicalPosition::new(
-                                    px as f64 + col as f64 * ws.gfx.cell_w as f64,
-                                    py as f64 + row as f64 * ws.gfx.cell_h as f64,
-                                ),
-                                PhysicalSize::new(ws.gfx.cell_w as f64, ws.gfx.cell_h as f64),
-                            );
-                        }
-                    }
-                }
+                // Now that it is known where everything has gone.
+                ws.drag_to_mouse();
 
                 let dt = t0.elapsed().as_secs_f32() * 1000.0;
                 ws.frame_accum_ms += dt;
@@ -3772,7 +3649,7 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         if ws.evaluate_states(false) {
-            ws.window.request_redraw();
+            ws.redraw_if_changed();
         }
         let now = Instant::now();
         if ws.numbers_until.is_some_and(|until| until <= now) {
@@ -3795,6 +3672,10 @@ impl ApplicationHandler<UserEvent> for App {
         {
             ws.window.request_redraw();
         }
+        let turn_due = ws.gfx.turn_due();
+        if turn_due.is_some_and(|due| due <= now) {
+            ws.window.request_turn();
+        }
         // Agent states depend on wall-clock silence, so poll while any agent
         // is running, and titles lag the output that comes with a new program;
         // otherwise sleep until the next event.
@@ -3802,8 +3683,10 @@ impl ApplicationHandler<UserEvent> for App {
         // A rebuild already due waits on the redraw requested above, not on a
         // timer that would fire again right away.
         let rebuild_wake = rebuild_due.filter(|due| *due > now);
+        let turn_wake = turn_due.filter(|due| *due > now);
         let key_due = [ws.prefix.deadline(), ws.numbers_until];
-        let due = [tick, cursor_due, rebuild_wake].into_iter().chain(key_due);
+        let due = [tick, cursor_due, rebuild_wake, turn_wake, ws.minute_due()];
+        let due = due.into_iter().chain(key_due);
         match due.flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
@@ -3816,11 +3699,11 @@ mod tests {
     /// Whichever language the window is in: nothing here depends on it.
     #[test]
     fn tabs_are_found_by_their_state_in_every_language() {
-        use super::{BadgeState, fuzzy_score, lang::state_words};
+        use super::{State, fuzzy_score, lang::state_words};
         let states = [
-            (BadgeState::NeedsInput, ["waiting", "needs", "入力待ち", "入力"]),
-            (BadgeState::Working, ["working", "work", "作業中", "作業"]),
-            (BadgeState::Done, ["done", "DONE", "完了", "完"]),
+            (State::NeedsInput, ["waiting", "needs", "入力待ち", "入力"]),
+            (State::Working, ["working", "work", "作業中", "作業"]),
+            (State::Done, ["done", "DONE", "完了", "完"]),
         ];
         for (state, queries) in states {
             for query in queries {
@@ -3830,6 +3713,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_shell_counts_as_elsewhere_once_it_stays_there() {
+        use super::{ARRIVED, Seen, shell::Fs};
+        use std::path::{Path, PathBuf};
+        let start = std::time::Instant::now();
+        let repository = |cwd: &Path| {
+            cwd.ancestors().find(|dir| dir.ends_with("app") || dir.ends_with("site")).map(Into::into)
+        };
+        let mut seen = Seen::new(Fs::Host);
+        let mut go = |cwd: Option<&str>, after: f32| {
+            let changed = seen.is_in(cwd.map(PathBuf::from), start + ARRIVED.mul_f32(after), repository);
+            (changed, seen.project.root.display().to_string(), seen.part.clone())
+        };
+        let app = |part: &str| (None, "/src/app".into(), Some(part.into()));
+        // The first place counts at once, and the parts of a project always do.
+        assert_eq!(go(Some("/src/app"), 0.0), (Some(true), "/src/app".into(), Some("".into())));
+        assert_eq!(go(Some("/src/app/docs"), 0.1), app("docs"));
+        // There and back, twice, which takes longer than it may take once.
+        assert_eq!(go(Some("/src/site"), 0.2), app("docs"));
+        assert_eq!(go(Some("/src/app/docs"), 0.9), app("docs"));
+        assert_eq!(go(Some("/src/site"), 1.0), app("docs"));
+        assert_eq!(go(Some("/src/site/img"), 1.9), app("docs"));
+        // Nobody knows where it is, or it is on its way through.
+        assert_eq!(go(None, 1.95), app("docs"));
+        assert_eq!(go(Some("/tmp"), 1.96), app("docs"));
+        assert_eq!(go(Some("/src/site/img"), 1.97), app("docs"));
+        assert_eq!(go(Some("/src/site/img"), 2.9), app("docs"));
+        let site = (Some(true), "/src/site".into(), Some("img".into()));
+        assert_eq!(go(Some("/src/site/img"), 2.98), site);
+        assert_eq!(go(Some("/tmp"), 3.0).0, None);
+        assert_eq!(go(Some("/tmp"), 4.1), (Some(false), "/tmp".into(), Some("".into())));
+    }
+
+    #[test]
+    fn lines_that_did_not_fit_are_read_as_one() {
+        use alacritty_terminal::{event::VoidListener, vte::ansi::Processor};
+        let size = alacritty_terminal::term::test::TermSize::new(8, 6);
+        let mut term = super::Term::new(Default::default(), &size, VoidListener);
+        let mut input: Processor = Processor::new();
+        input.advance(&mut term, "* Running the tests\r\nab\r\n1234567漢字".as_bytes());
+        let lines = super::screen_lines(&term);
+        let lines: Vec<&str> = lines.iter().map(|line| line.trim_end()).collect();
+        assert_eq!(lines, ["* Running the tests", "ab", "1234567漢字"]);
     }
 
     #[test]

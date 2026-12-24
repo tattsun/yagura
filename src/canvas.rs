@@ -1,0 +1,407 @@
+//! What yagura draws around the terminals: shapes and lines of text, in layers
+//! from back to front, and what a click on them does. Nothing here needs a GPU,
+//! so where things end up can be tested. `gfx` puts it on the screen.
+
+use crate::color::Rgb;
+use crate::order::Span;
+use crate::pane::Rect;
+use crate::theme::to_linear;
+
+/// The lengths in the design are for text this large.
+const DESIGN_FONT_PX: f32 = 13.0;
+
+/// How large things are, in physical pixels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Metrics {
+    pub font_px: f32,
+    /// A character of the terminal.
+    pub cell: (f32, f32),
+    /// Of the window (2 on a Retina display).
+    pub scale: f32,
+}
+
+impl Metrics {
+    /// A length in the design. It follows the size of the text, and with it the
+    /// scale of the window.
+    pub fn px(&self, length: f32) -> f32 {
+        (length * self.font_px / DESIGN_FONT_PX).round()
+    }
+
+    /// The width of a thin line. Lines follow the scale only: next to large text
+    /// they need not be thick.
+    pub fn thin(&self) -> f32 {
+        self.scale.floor().max(1.0)
+    }
+
+    pub fn thick(&self) -> f32 {
+        (self.scale * 1.5).round().max(2.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Size {
+    /// As in the terminal.
+    Normal,
+    /// For what is said about something else.
+    Small,
+    /// The name on the card of an agent that waits.
+    Large,
+    /// The numbers of the panes.
+    Huge,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Font {
+    pub size: Size,
+    pub bold: bool,
+}
+
+impl Font {
+    pub const NORMAL: Self = Self { size: Size::Normal, bold: false };
+    pub const BOLD: Self = Self { size: Size::Normal, bold: true };
+    pub const SMALL: Self = Self { size: Size::Small, bold: false };
+    pub const SMALL_BOLD: Self = Self { size: Size::Small, bold: true };
+    pub const LARGE: Self = Self { size: Size::Large, bold: true };
+    pub const HUGE: Self = Self { size: Size::Huge, bold: true };
+
+    pub fn px(self, font_px: f32) -> f32 {
+        font_px
+            * match self.size {
+                Size::Normal => 1.0,
+                Size::Small => 0.94,
+                Size::Large => 1.08,
+                Size::Huge => 3.0,
+            }
+    }
+}
+
+/// Which end of a text is left out if there is no room for all of it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Cut {
+    End,
+    Start,
+}
+
+/// A line of text.
+#[derive(Clone, Debug)]
+pub struct Label {
+    pub text: String,
+    pub font: Font,
+    pub color: Rgb,
+    pub x: f32,
+    /// The middle of the line.
+    pub middle: f32,
+    /// What does not fit into this is cut off and replaced by "…".
+    pub width: f32,
+    pub cut: Cut,
+    /// Nothing is drawn outside.
+    pub clip: Option<Rect>,
+}
+
+/// One shape: x, y, width and height, the color with its opacity, and the form:
+/// the radius of the corners, what it is, and two numbers that depend on that
+/// (see the shader in `gfx`).
+pub type Shape = [f32; 12];
+
+/// What a shape is, as the shader knows it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// A rectangle, with round corners if there is a radius.
+    Box = 0,
+    Check = 1,
+    /// A quarter of a circle, for the corner of a frame.
+    Corner = 2,
+    /// The light around a card.
+    Glow = 3,
+    /// A ring with one part brighter, which turns.
+    Ring = 4,
+}
+
+#[derive(Default)]
+pub struct Layer {
+    pub shapes: Vec<Shape>,
+    pub labels: Vec<Label>,
+}
+
+/// What a click does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    /// Nothing, but it is not for what is behind this either.
+    Nothing,
+    /// The same, in what is open over the panes.
+    Popup,
+    Tab(usize),
+    /// The name of the project whose first tab this is.
+    Project(usize),
+    NewTab,
+    /// Go to the pane of an agent that waits.
+    Waiting { tab: usize, pane: u64 },
+    /// The others that wait, for which there was no room.
+    MoreWaiting,
+    CloseNotice,
+    /// A row of the popup.
+    Choice(usize),
+    /// Answer the question whether to close something.
+    Confirm(bool),
+}
+
+/// Tells how wide a text is.
+pub trait Measure {
+    fn width(&mut self, text: &str, font: Font) -> f32;
+}
+
+/// Where the tabs are along their list, with those that have been scrolled out of
+/// it, for dragging them. A project begins with its name, if that is there.
+#[derive(Default)]
+pub struct Places {
+    pub tabs: Vec<Span>,
+    pub projects: Vec<Span>,
+}
+
+impl Places {
+    pub fn project(&mut self, start: f32) {
+        self.projects.push((start, start));
+    }
+
+    /// The next tab of the project before.
+    pub fn tab(&mut self, start: f32, end: f32) {
+        self.tabs.push((start, end));
+        if let Some(project) = self.projects.last_mut() {
+            project.1 = end;
+        }
+    }
+}
+
+/// Everything that is drawn around the terminals.
+#[derive(Default)]
+pub struct Picture {
+    /// The terminals are drawn with the first one.
+    pub layers: Vec<Layer>,
+    /// The last one that has the point is on top.
+    pub hits: Vec<(Rect, Hit)>,
+    pub places: Places,
+    /// Where text is typed, for the window of the input method.
+    pub caret: Option<Rect>,
+    /// Something in it turns.
+    pub turns: bool,
+}
+
+impl Picture {
+    pub fn hit(&self, x: f64, y: f64) -> Option<Hit> {
+        self.hits.iter().rev().find(|(rect, _)| rect.contains(x, y)).map(|(_, hit)| *hit)
+    }
+
+    /// The tabs are not where they were, and a click before the next frame must
+    /// not find the wrong one.
+    pub fn forget_tabs(&mut self) {
+        self.hits.retain(|(_, hit)| !matches!(hit, Hit::Tab(_) | Hit::Project(_)));
+        self.places = Places::default();
+    }
+}
+
+pub struct Canvas<'a> {
+    pub m: Metrics,
+    pub picture: Picture,
+    measure: &'a mut dyn Measure,
+    /// Labels, clicks and what turns are cut off outside. Shapes are not: draw
+    /// over what sticks out.
+    pub clip: Option<Rect>,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(m: Metrics, measure: &'a mut dyn Measure) -> Self {
+        let picture = Picture { layers: vec![Layer::default()], ..Picture::default() };
+        Self { m, picture, measure, clip: None }
+    }
+
+    /// Everything from here on is in front of what there is.
+    pub fn next_layer(&mut self) {
+        self.picture.layers.push(Layer::default());
+    }
+
+    fn layer(&mut self) -> &mut Layer {
+        self.picture.layers.last_mut().expect("there is always a layer")
+    }
+
+    pub fn px(&self, length: f32) -> f32 {
+        self.m.px(length)
+    }
+
+    pub fn width(&mut self, text: &str, font: Font) -> f32 {
+        self.measure.width(text, font)
+    }
+
+    fn shape(&mut self, rect: Rect, color: Rgb, opacity: f32, kind: Kind, form: [f32; 3]) {
+        let [r, g, b] = color.map(to_linear);
+        let [radius, one, other] = form;
+        let Rect { x, y, w, h } = rect;
+        self.layer()
+            .shapes
+            .push([x, y, w, h, r, g, b, opacity, radius, kind as u8 as f32, one, other]);
+    }
+
+    pub fn fill(&mut self, rect: Rect, color: Rgb) {
+        self.round(rect, color, 0.0);
+    }
+
+    pub fn round(&mut self, rect: Rect, color: Rgb, radius: f32) {
+        self.shape(rect, color, 1.0, Kind::Box, [radius, 0.0, 0.0]);
+    }
+
+    /// Light or a shadow around a rectangle, `reach` wide.
+    pub fn glow(&mut self, rect: Rect, color: Rgb, opacity: f32, reach: f32) {
+        let around = Rect {
+            x: rect.x - reach,
+            y: rect.y - reach,
+            w: rect.w + reach * 2.0,
+            h: rect.h + reach * 2.0,
+        };
+        self.shape(around, color, opacity, Kind::Glow, [0.0, reach, 0.0]);
+    }
+
+    /// A line around the inside of a rectangle. In pieces, because one shape
+    /// would have the GPU look at every pixel inside of it too.
+    pub fn frame(&mut self, rect: Rect, color: Rgb, line: f32, radius: f32) {
+        let Rect { x, y, w, h } = rect;
+        let r = radius.min(w / 2.0).min(h / 2.0).round();
+        let (right, bottom) = (x + w, y + h);
+        for (x, y, w, h) in [
+            (x + r, y, w - 2.0 * r, line),
+            (x + r, bottom - line, w - 2.0 * r, line),
+            (x, y + r, line, h - 2.0 * r),
+            (right - line, y + r, line, h - 2.0 * r),
+        ] {
+            if w > 0.0 && h > 0.0 {
+                self.fill(Rect { x, y, w, h }, color);
+            }
+        }
+        // Each turned towards its circle's middle: left or right, up or down.
+        for (x, y, toward_x, toward_y) in [
+            (x, y, 1.0, 1.0),
+            (right - r, y, -1.0, 1.0),
+            (x, bottom - r, 1.0, -1.0),
+            (right - r, bottom - r, -1.0, -1.0),
+        ] {
+            if r > 0.0 {
+                let corner = Rect { x, y, w: r, h: r };
+                self.shape(corner, color, 1.0, Kind::Corner, [line, toward_x, toward_y]);
+            }
+        }
+    }
+
+    /// Shapes in a square around the middle `x`, `y`.
+    fn mark(&mut self, x: f32, y: f32, size: f32, color: Rgb, kind: Kind, form: [f32; 3]) {
+        let square = |size: f32| Rect {
+            x: (x - size / 2.0).round(),
+            y: (y - size / 2.0).round(),
+            w: size,
+            h: size,
+        };
+        self.shape(square(size), color, 1.0, kind, form);
+    }
+
+    pub fn dot(&mut self, x: f32, y: f32, color: Rgb) {
+        let size = self.px(9.0);
+        self.mark(x, y, size, color, Kind::Box, [size / 2.0, 0.0, 0.0]);
+    }
+
+    pub fn check(&mut self, x: f32, y: f32, color: Rgb) {
+        let size = self.px(13.0);
+        self.mark(x, y, size, color, Kind::Check, [0.0; 3]);
+    }
+
+    pub fn ring(&mut self, x: f32, y: f32, color: Rgb) {
+        let (size, line) = (self.px(11.0), self.px(2.0).max(1.5));
+        self.mark(x, y, size, color, Kind::Ring, [0.0, line, 0.0]);
+        let shown = self.clip.is_none_or(|clip| clip.contains(x.into(), y.into()));
+        self.picture.turns |= shown;
+    }
+
+    /// Writes a line of text no wider than `width`, with its middle at `middle`.
+    pub fn text(&mut self, text: &str, font: Font, color: Rgb, x: f32, middle: f32, width: f32) {
+        self.text_cut(text, font, color, x, middle, width, Cut::End);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_cut(
+        &mut self,
+        text: &str,
+        font: Font,
+        color: Rgb,
+        x: f32,
+        middle: f32,
+        width: f32,
+        cut: Cut,
+    ) {
+        // Not even room for a character: a lone "…" says nothing.
+        if text.is_empty() || width < self.m.cell.0 {
+            return;
+        }
+        let clip = self.clip;
+        let text = text.to_string();
+        self.layer().labels.push(Label { text, font, color, x, middle, width, cut, clip });
+    }
+
+    pub fn click(&mut self, rect: Rect, hit: Hit) {
+        let rect = match self.clip {
+            Some(clip) => rect.within(clip),
+            None => rect,
+        };
+        if rect.w > 0.0 && rect.h > 0.0 {
+            self.picture.hits.push((rect, hit));
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// As in most fonts for terminals: what is not ASCII is twice as wide.
+    pub struct Monospace(pub f32);
+
+    impl Measure for Monospace {
+        fn width(&mut self, text: &str, font: Font) -> f32 {
+            let cells: usize = text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+            cells as f32 * font.px(self.0) * 0.6
+        }
+    }
+
+    /// Text 15 points large, as it is without settings.
+    pub fn metrics(scale: f32) -> Metrics {
+        let font_px = 15.0 * scale;
+        Metrics { font_px, cell: ((font_px * 0.6).round(), (font_px * 1.35).round()), scale }
+    }
+
+    #[test]
+    fn what_is_on_top_gets_the_click() {
+        let mut measure = Monospace(15.0);
+        let mut canvas = Canvas::new(metrics(1.0), &mut measure);
+        let all = Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 };
+        let half = Rect { h: 50.0, ..all };
+        canvas.click(all, Hit::Tab(0));
+        canvas.clip = Some(half);
+        canvas.click(Rect { y: 40.0, h: 20.0, ..all }, Hit::Tab(1));
+        canvas.click(Rect { y: 60.0, h: 20.0, ..all }, Hit::Tab(2));
+        let picture = canvas.picture;
+        assert_eq!(picture.hit(5.0, 5.0), Some(Hit::Tab(0)));
+        assert_eq!(picture.hit(5.0, 45.0), Some(Hit::Tab(1)));
+        assert_eq!(picture.hit(5.0, 55.0), Some(Hit::Tab(0)), "outside the clip");
+        assert_eq!(picture.hit(5.0, 65.0), Some(Hit::Tab(0)));
+        assert_eq!(picture.hit(100.0, 5.0), None);
+    }
+
+    #[test]
+    fn a_frame_stays_inside_its_rectangle() {
+        for (w, h) in [(300.0, 200.0), (10.0, 6.0), (3.0, 3.0)] {
+            let mut measure = Monospace(15.0);
+            let mut canvas = Canvas::new(metrics(1.0), &mut measure);
+            let rect = Rect { x: 10.0, y: 20.0, w, h };
+            canvas.frame(rect, [0; 3], 2.0, 8.0);
+            for [x, y, w, h, ..] in &canvas.picture.layers[0].shapes {
+                assert!(*x >= rect.x && *y >= rect.y, "{w} by {h} at {x}, {y}");
+                assert!(x + w <= rect.x + rect.w && y + h <= rect.y + rect.h);
+            }
+        }
+    }
+}
