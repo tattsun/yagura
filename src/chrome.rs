@@ -6,7 +6,7 @@ use crate::agent::State;
 use crate::canvas::{Canvas, Cut, Font, Hit};
 use crate::color::Rgb;
 use crate::pane::Rect;
-use crate::sidebar::{TabRow, draw_state};
+use crate::sidebar::{Group, TabRow, draw_state};
 use crate::theme::{Theme, Tint};
 
 const RADIUS: f32 = 7.0;
@@ -115,7 +115,7 @@ fn draw_input(text: &str, x: f32, middle: f32, right: f32, ink: Rgb, c: &mut Can
 
 /// The tabs in a row at the top.
 pub struct TopTabs<'a> {
-    pub tabs: &'a [(usize, &'a TabRow)],
+    pub groups: &'a [Group],
     pub new_tab: &'a str,
 }
 
@@ -126,10 +126,20 @@ impl TopTabs<'_> {
         let gap = c.px(4.0);
         let button_w = c.width(self.new_tab, Font::NORMAL) + c.px(24.0);
         let room = bar.w - button_w - gap;
-        let each = (room / self.tabs.len().max(1) as f32).min(c.px(190.0));
+        let count: usize = self.groups.iter().map(|group| group.tabs.len()).sum();
+        let each = (room / count.max(1) as f32).min(c.px(190.0));
         let middle = bar.y + bar.h / 2.0;
-        for (i, (color, tab)) in self.tabs.iter().enumerate() {
-            let x = bar.x + gap + i as f32 * each;
+        let start = |i: usize| bar.x + gap + i as f32 * each;
+        let mut tabs = Vec::with_capacity(count);
+        for group in self.groups {
+            c.picture.places.project(start(tabs.len()));
+            for tab in &group.tabs {
+                let x = start(tabs.len());
+                c.picture.places.tab(x, x + each);
+                tabs.push((x, group.color, tab));
+            }
+        }
+        for (x, color, tab) in tabs {
             c.click(Rect { x, w: each, ..bar }, Hit::Tab(tab.index));
             let pill = Rect {
                 x: x.round(),
@@ -137,9 +147,9 @@ impl TopTabs<'_> {
                 w: (each - gap).round().max(1.0),
                 h: bar.h - c.px(8.0),
             };
-            self.draw_tab(pill, middle, tab, theme.project(*color), theme, c);
+            self.draw_tab(pill, middle, tab, theme.project(color), theme, c);
         }
-        let x = bar.x + gap + self.tabs.len() as f32 * each;
+        let x = start(count);
         let button = Rect { x, w: button_w, ..bar };
         c.click(button, Hit::NewTab);
         let left = x + c.px(12.0);
@@ -567,10 +577,15 @@ mod tests {
         let states = [State::Idle, State::Working, State::NeedsInput, State::Done];
         for count in [1, 6, 45] {
             let rows: Vec<TabRow> = (0..count).map(|i| row(i, states[i % 4])).collect();
-            let tabs: Vec<_> = rows.iter().map(|row| (row.index % 3, row)).collect();
+            let groups = rows.chunks(count.div_ceil(3)).enumerate().map(|(color, tabs)| Group {
+                name: "harbor".into(),
+                color,
+                tabs: tabs.to_vec(),
+            });
+            let groups: Vec<_> = groups.collect();
             for (w, _) in SIZES {
                 let picture = draw(w, BAR, 1.0, |bar, theme, c| {
-                    TopTabs { tabs: &tabs, new_tab: "+" }.draw(bar, theme, c);
+                    TopTabs { groups: &groups, new_tab: "+" }.draw(bar, theme, c);
                 });
                 let hits = picture.hits.iter().filter(|(rect, hit)| {
                     assert!(rect.x + rect.w <= w.max(110.0), "{hit:?} in {w}");
@@ -579,6 +594,8 @@ mod tests {
                 if w >= 150.0 {
                     check(&picture, w, 1.0);
                     assert_eq!(hits.count(), count);
+                    assert_eq!(picture.places.tabs.len(), count);
+                    assert_eq!(picture.places.projects.len(), groups.len());
                     assert!(picture.hits.iter().any(|(_, hit)| *hit == Hit::NewTab));
                 }
             }

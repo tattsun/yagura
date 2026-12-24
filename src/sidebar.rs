@@ -224,7 +224,19 @@ impl Sidebar {
         let visible = |y: f32, h: f32| top + y + h > list.y && top + y < list.y + list.h;
 
         c.clip = Some(list);
+        // As drawn, with the tabs in between.
+        let mut starts = headings.iter().map(|(_, y)| top + y).peekable();
+        for (_, _, y, h) in &rows {
+            if let Some(start) = starts.next_if(|start| *start < top + y) {
+                c.picture.places.project(start);
+            }
+            c.picture.places.tab(top + y, top + y + h);
+        }
         for (group, y) in headings.into_iter().filter(|(_, y)| visible(*y, heading_h)) {
+            let all = Rect { x: list.x, y: top + y, w: list.w, h: heading_h };
+            if let Some(first) = group.tabs.first() {
+                c.click(all, Hit::Project(first.index));
+            }
             let middle = top + y + c.px(spacing.above_heading + LINE / 2.0);
             let left = list.x + columns.outer + c.px(14.0).min(columns.inner);
             let right = list.x + list.w - columns.outer - c.px(2.0);
@@ -507,7 +519,7 @@ mod tests {
         let groups = ["lantern", "harbor", "tidewater"].iter().enumerate().map(|(g, name)| Group {
             name: name.to_string(),
             color: g,
-            tabs: (0..tabs).filter(|i| i % 3 == g).map(|i| tab(i, "zsh")).collect(),
+            tabs: (tabs * g / 3..tabs * (g + 1) / 3).map(|i| tab(i, "zsh")).collect(),
         });
         let waiting = (0..waiting).map(|i| Waiting {
             tab: i,
@@ -605,7 +617,7 @@ mod tests {
             rows(&picture).iter().map(|(index, _)| *index).collect::<Vec<_>>()
         };
         let before = order(&view);
-        assert_eq!(before, [0, 3, 6, 1, 4, 7, 2, 5, 8]);
+        assert_eq!(before, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
         view.groups[2].tabs[1].state = State::Working;
         view.groups[2].tabs[1].activity = "Running the tests".into();
         view.waiting = sidebar(9, 3).waiting;

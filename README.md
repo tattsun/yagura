@@ -155,9 +155,14 @@ Good to know:
   one.
 - **Ctrl+C and Ctrl+V** (Windows, Linux) go to the program as usual when there is
   nothing selected, or no text to paste.
-- **Mouse**: drag tabs to reorder them, click one with the middle button to close
-  it, and drag the edge of the sidebar or the line between two panes. In a
-  program that uses the mouse itself, hold <kbd>Shift</kbd> to select text.
+- **Numbers of tabs**: tabs are counted from the top of the sidebar, or from the left
+  if they are at the top, and all keys go by that order. The tabs of a project are
+  next to each other, with new ones at the end. If you `cd` to another project, the
+  tab moves there after a moment. Nothing else changes the order but you.
+- **Mouse**: drag a tab to another place in its project. Drag it further, or drag the
+  name of the project, and the whole project moves. Click a tab with the middle
+  button to close it, and drag the edge of the sidebar or the line between two panes.
+  In a program that uses the mouse itself, hold <kbd>Shift</kbd> to select text.
 - These keys cannot be changed.
 
 ### Keys of tmux
@@ -169,7 +174,7 @@ these. The sidebar shows the most important ones while yagura waits for it.
 |---|---|
 | `c` | New tab |
 | `n` / `p` / `l` | Next tab / previous tab / the tab you were in before |
-| `1` – `9`, `0` | Go to the tab with that number; `0` is the tenth |
+| `1` – `9`, `0` | Go to the tab with that number, as you see it in the list; `0` is the tenth |
 | `w` or `f` | Find a tab |
 | `,` | Rename the tab. An empty name brings back the automatic one |
 | `&` | Close the tab |

@@ -8,7 +8,7 @@ use alacritty_terminal::index::Direction;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use super::{
-    CloseTarget, PANE_NUMBERS, Pane, Project, SWITCHER_ROWS, SearchState, SwitcherMode, Tab, WinState,
+    CloseTarget, PANE_NUMBERS, Pane, SWITCHER_ROWS, SearchState, SwitcherMode, Tab, WinState,
     build_pane_view, group_headers, new_tab_label,
 };
 use crate::agent::{self, State};
@@ -116,13 +116,9 @@ impl Pane {
 
     /// The name of its tab under the name of the project.
     fn row_name(&self) -> String {
-        let place = || {
-            // Which part of the project, if it is not all of it.
-            let part = self.seen.cwd.as_ref()?.strip_prefix(&self.seen.project.root).ok()?;
-            Some(title::sanitize(&part.to_string_lossy())).filter(|part| !part.is_empty())
-        };
-        let at_prompt = self.seen.program.is_none();
-        self.topic().or_else(|| place().filter(|_| at_prompt)).unwrap_or_else(|| self.program())
+        let part = self.seen.part.as_ref().filter(|_| self.seen.program.is_none());
+        let place = || Some(title::sanitize(part?)).filter(|part| !part.is_empty());
+        self.topic().or_else(place).unwrap_or_else(|| self.program())
     }
 
     /// Since when it has been in the state it is in.
@@ -223,11 +219,6 @@ impl WinState {
         List::room(self.gfx.size().1, &self.gfx.metrics())
     }
 
-    /// The color of the project of a tab.
-    fn color_of(&self, tab: &Tab) -> usize {
-        tab.focused().seen.color
-    }
-
     /// The agents that wait, but not the one in the focused pane, because that is
     /// where the user is already. First those that the user has not seen yet, and
     /// of these the one that has waited the longest.
@@ -270,36 +261,24 @@ impl WinState {
     }
 
     /// The tabs by project (Git root, else the directory, on the file system the
-    /// tab's shell sees).
+    /// tab's shell sees). See `order` for why each has only one group.
     fn groups(&self, in_card: Option<u64>) -> Vec<Group> {
-        let mut groups: Vec<(&Project, Vec<usize>)> = Vec::new();
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let project = tab.project();
-            match groups.iter_mut().find(|(p, _)| *p == project) {
-                Some((_, list)) => list.push(i),
-                None => groups.push((project, vec![i])),
-            }
-        }
-        let first = |list: &[usize]| self.tabs[list[0]].focused();
-        let headers = group_headers(
-            &groups
-                .iter()
-                .map(|(project, list)| (*project, first(list).profile.name.as_str()))
-                .collect::<Vec<_>>(),
-        );
-        let groups = groups.iter().zip(headers);
+        let groups: Vec<&[Tab]> = self.tabs.chunk_by(|a, b| a.project == b.project).collect();
+        let first = groups.iter().map(|tabs| &tabs[0]);
+        let named = first.map(|tab| (&tab.project, tab.focused().profile.name.as_str()));
+        let headers = group_headers(&named.collect::<Vec<_>>());
+        let mut index = 0;
+        let mut row = |tab: &Tab| {
+            let name = if self.sidebar_on { tab.row_name() } else { tab.top_name() };
+            index += 1;
+            self.tab_row(index - 1, name, in_card)
+        };
+        let groups = groups.into_iter().zip(headers);
         groups
-            .map(|((_, list), name)| Group {
+            .map(|(tabs, name)| Group {
                 name,
-                color: first(list).seen.color,
-                tabs: list
-                    .iter()
-                    .map(|&i| {
-                        let tab = &self.tabs[i];
-                        let name = if self.sidebar_on { tab.row_name() } else { tab.top_name() };
-                        self.tab_row(i, name, in_card)
-                    })
-                    .collect(),
+                color: tabs[0].color(),
+                tabs: tabs.iter().map(&mut row).collect(),
             })
             .collect()
     }
@@ -424,9 +403,9 @@ impl WinState {
                 ListRow {
                     key,
                     text: tab.row_name(),
-                    detail: tab.project().name(),
+                    detail: tab.project.name(),
                     state: tab.state(),
-                    color: Some(self.color_of(tab)),
+                    color: Some(tab.color()),
                     selected,
                 }
             };
@@ -512,7 +491,7 @@ impl WinState {
         let areas = self.areas();
         let frames = Frames::of(areas.main, &self.gfx.metrics());
         let words = self.words();
-        let color = self.color_of(&self.tabs[self.active]);
+        let color = self.tabs[self.active].focused().seen.color;
         let tint = self.theme.project(color);
         let focused_match = self.search.as_ref().and_then(|search| search.focused.clone());
 
@@ -579,13 +558,7 @@ impl Words {
             self.sidebar.draw(area, theme, scroll, &mut c);
         }
         if let Some(bar) = areas.top {
-            let groups = &self.sidebar.groups;
-            let mut tabs: Vec<_> = groups
-                .iter()
-                .flat_map(|group| group.tabs.iter().map(|tab| (group.color, tab)))
-                .collect();
-            tabs.sort_by_key(|(_, tab)| tab.index);
-            TopTabs { tabs: &tabs, new_tab: "+" }.draw(bar, theme, &mut c);
+            TopTabs { groups: &self.sidebar.groups, new_tab: "+" }.draw(bar, theme, &mut c);
         }
         self.status.draw(areas.status, tint, &mut c, theme);
         if let (Some(notice), Some(strip)) = (&self.notice, areas.notice) {

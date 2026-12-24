@@ -17,6 +17,7 @@ mod error;
 mod frames;
 mod gfx;
 mod lang;
+mod order;
 mod pane;
 mod prefix;
 mod procinfo;
@@ -48,7 +49,7 @@ mod wsl;
 mod resource;
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,7 @@ use config_watch::{ConfigWatcher, Outcome, Watch};
 use copy_mode::{Command, CopyMode};
 use gfx::{CellDraw, Gfx, PaneView};
 use lang::Lang;
+use order::Dragged;
 use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
 use prefix::{Action, Prefix, Press};
 use project_colors::ProjectColors;
@@ -184,7 +186,7 @@ fn ask_to_close(ws: &mut WinState, target: CloseTarget, running: Vec<String>, ti
     ws.search = None;
     ws.switcher = None;
     ws.dragging = false;
-    ws.drag_tab = None;
+    ws.drag = None;
     ws.resizing_sidebar = false;
     ws.resizing_split = None;
     ws.preedit = None;
@@ -268,6 +270,59 @@ struct Seen {
     project: Project,
     /// The color of the project.
     color: usize,
+    /// Which part of the project the shell is in.
+    part: Option<String>,
+    /// Another project that it has gone to, whether that is a Git repository, and
+    /// from when on that counts.
+    elsewhere: Option<(Project, bool, Instant)>,
+}
+
+/// How long a shell has to be in another project before it counts. A script, or
+/// `cd` there and back, must not have a tab jump around in the list.
+const ARRIVED: Duration = Duration::from_millis(1500);
+
+impl Seen {
+    fn new(fs: shell::Fs) -> Self {
+        let project = Project { root: PathBuf::from("-"), fs };
+        let (program, shell, cwd, part) = (None, None, None, None);
+        Self { program, shell, cwd, project, color: 0, part, elsewhere: None }
+    }
+
+    /// It is in this directory now. `repository` finds the Git repository of one.
+    /// Returns whether the project has changed, and is a repository.
+    fn is_in(
+        &mut self,
+        cwd: Option<PathBuf>,
+        now: Instant,
+        repository: impl Fn(&Path) -> Option<PathBuf>,
+    ) -> Option<bool> {
+        // Of a program that cannot be asked, nothing new is known.
+        if let Some(place) = cwd.as_deref().filter(|_| cwd != self.cwd) {
+            // The project is the root of the Git repository, or else the
+            // directory itself.
+            let root = repository(place);
+            let is_repository = root.is_some();
+            let root = root.unwrap_or_else(|| place.into());
+            let project = Project { root, fs: self.project.fs.clone() };
+            let from = match self.elsewhere.take() {
+                Some((before, _, from)) if before == project => from,
+                _ => now + ARRIVED,
+            };
+            self.elsewhere = (project != self.project).then_some((project, is_repository, from));
+        }
+        self.cwd = cwd;
+        let nowhere = self.project.root == Path::new("-");
+        let arrived = self.elsewhere.take_if(|(_, _, from)| nowhere || now >= *from);
+        let changed = arrived.map(|(project, is_repository, _)| {
+            self.project = project;
+            is_repository
+        });
+        if let (Some(cwd), None) = (&self.cwd, &self.elsewhere) {
+            let part = cwd.strip_prefix(&self.project.root).ok();
+            self.part = part.map(|part| part.to_string_lossy().into_owned());
+        }
+        changed
+    }
 }
 
 /// A program's terminal, or the copy of one in copy mode.
@@ -321,7 +376,7 @@ impl Pane {
         profile: Arc<Profile>,
         colors: &mut ProjectColors,
     ) -> Self {
-        let project = Project { root: PathBuf::from("-"), fs: profile.fs() };
+        let seen = Seen::new(profile.fs());
         let mut pane = Self {
             id,
             session,
@@ -340,7 +395,7 @@ impl Pane {
             read_at: None,
             notified: false,
             responded_at: None,
-            seen: Seen { program: None, shell: None, cwd: None, project, color: 0 },
+            seen,
             cursor: CursorDamper::default(),
             mouse: MouseRequest::default(),
         };
@@ -352,19 +407,14 @@ impl Pane {
     fn look(&mut self, colors: &mut ProjectColors) {
         let pid = self.session.foreground_pid();
         let (program, cwd) = (procinfo::foreground_program(pid), procinfo::cwd_of(pid));
-        if cwd != self.seen.cwd {
-            // The project is the root of the Git repository, or else the
-            // directory itself.
-            let repository = cwd.as_ref().and_then(|cwd| procinfo::git_root(pid, cwd));
-            let found = repository.is_some();
-            let root = repository.or_else(|| cwd.clone()).unwrap_or_else(|| PathBuf::from("-"));
-            self.seen.project.root = root;
-            self.seen.color = self.seen.project.color(colors, found);
+        let repository = |cwd: &Path| procinfo::git_root(pid, cwd);
+        if let Some(is_repository) = self.seen.is_in(cwd, Instant::now(), repository) {
+            self.seen.color = self.seen.project.color(colors, is_repository);
         }
         if program.is_none() && (self.seen.program.is_some() || self.seen.shell.is_none()) {
             self.seen.shell = procinfo::name_of(pid);
         }
-        (self.seen.program, self.seen.cwd) = (program, cwd);
+        self.seen.program = program;
     }
 
     /// Read from its screen what the agent is doing, if that may have changed.
@@ -447,6 +497,9 @@ impl Pane {
 /// A tab: one or more panes in a split layout.
 struct Tab {
     id: TabId,
+    /// Where it is in the list. It stays there for as long as one of its panes is
+    /// in that project, whichever has the focus.
+    project: Project,
     layout: Layout,
     panes: Vec<Pane>,
     /// Id of the focused pane (keyboard input, cursor, IME).
@@ -474,6 +527,7 @@ impl Tab {
     fn new(id: TabId, pane: Pane) -> Self {
         Self {
             id,
+            project: pane.seen.project.clone(),
             layout: Layout::Leaf(pane.id),
             active_pane: pane.id,
             panes: vec![pane],
@@ -548,9 +602,16 @@ impl Tab {
         self.name.clone().unwrap_or_else(|| self.speaker().display_title())
     }
 
-    /// Project of the focused pane, for sidebar grouping.
-    fn project(&self) -> &Project {
-        &self.focused().seen.project
+    /// The project that all of its panes have left for another one, if they have.
+    fn new_project(&self) -> Option<&Project> {
+        let left = self.panes.iter().all(|pane| pane.seen.project != self.project);
+        left.then(|| &self.focused().seen.project)
+    }
+
+    /// The color of its project.
+    fn color(&self) -> usize {
+        let pane = self.panes.iter().find(|pane| pane.seen.project == self.project);
+        pane.unwrap_or(self.focused()).seen.color
     }
 }
 
@@ -681,6 +742,15 @@ impl Screenful {
     }
 }
 
+/// A tab that is being dragged, or all of its project.
+struct Drag {
+    tab: TabId,
+    project: bool,
+    /// Where the button went down, until the mouse has gone some way: a click
+    /// moves nothing.
+    from: Option<(f64, f64)>,
+}
+
 struct WinState {
     window: Screenful,
     gfx: Gfx,
@@ -707,6 +777,7 @@ struct WinState {
     config_watcher: Option<ConfigWatcher>,
     /// What is wrong with the settings file, until it is fixed or dismissed.
     notice: Vec<Message>,
+    /// In the order of the list, see `order`.
     tabs: Vec<Tab>,
     active: usize,
     /// The tabs that were selected before it.
@@ -741,9 +812,8 @@ struct WinState {
     mouse_capture: Option<MouseCapture>,
     /// Last cell a motion report was sent for, to send one per cell change.
     mouse_last_cell: Option<(u64, usize, usize)>,
-    /// Tab being dragged to reorder (index into `tabs`, kept current as the
-    /// live reorder moves it).
-    drag_tab: Option<usize>,
+    /// What the user drags in the list of tabs.
+    drag: Option<Drag>,
     last_ime_pos: Option<Rect>,
     frames: u32,
     frame_accum_ms: f32,
@@ -1060,6 +1130,7 @@ impl WinState {
                 }
             }
         }
+        self.follow_projects();
         self.update_dock_badge();
         true
     }
@@ -1093,10 +1164,12 @@ impl WinState {
         // Output means something may have started or exited, which the process
         // pollers only report a moment later.
         const SETTLE: Duration = Duration::from_secs(1);
-        self.tabs.iter().flat_map(|t| t.panes.iter()).any(|p| {
+        let mut panes = self.tabs.iter().flat_map(|t| t.panes.iter());
+        panes.any(|p| {
             matches!(p.state, State::Working | State::NeedsInput)
+                || p.seen.elsewhere.is_some()
                 || p.outputs.back().is_some_and(|at| at.elapsed() < SETTLE)
-        })
+        }) || self.tabs.iter().any(|t| t.new_project().is_some())
     }
 
     /// When the time next to a tab with a finished agent changes. Nothing else
@@ -1242,14 +1315,14 @@ impl WinState {
     }
 
     fn new_tab(&mut self, proxy: &EventLoopProxy<UserEvent>, profile: Arc<Profile>) {
+        self.settle();
         let tab_id = self.next_id;
         let pane_id = self.next_id + 1;
         self.next_id += 2;
         match self.spawn_session(proxy, pane_id, self.content_rect(), &profile) {
             Ok(session) => {
                 let pane = Pane::new(pane_id, session, profile, &mut self.project_colors);
-                self.tabs.push(Tab::new(tab_id, pane));
-                self.select_tab(self.tabs.len() - 1);
+                self.add_tab(Tab::new(tab_id, pane));
             }
             // Without a console this is the only trace of a profile that
             // would not start (e.g. a junction in its path; see yagura.iss).
@@ -1378,15 +1451,38 @@ impl WinState {
         self.after_pane_focus();
     }
 
-    /// Move the focused pane to a new tab at the end of the list.
+    /// A new tab starts in the directory of the pane that has the focus. So that
+    /// one counts as being there too, or else it would come after the new one.
+    fn settle(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let pane = tab.focused_mut();
+        pane.look(&mut self.project_colors);
+        if let Some((_, _, from)) = &mut pane.seen.elsewhere {
+            *from = Instant::now();
+            pane.look(&mut self.project_colors);
+            self.follow_projects();
+        }
+    }
+
+    /// Put a new tab where it belongs, and select it.
+    fn add_tab(&mut self, tab: Tab) {
+        let at = order::place_of_new(&self.projects(), &&tab.project);
+        if !self.tabs.is_empty() && at <= self.active {
+            self.active += 1;
+        }
+        self.tabs.insert(at, tab);
+        self.picture.forget_tabs();
+        self.select_tab(at);
+    }
+
+    /// Move the focused pane to a new tab.
     fn break_pane(&mut self) {
         let tab = &mut self.tabs[self.active];
         let Some(pane) = tab.take_pane(tab.active_pane) else {
             return;
         };
-        self.tabs.push(Tab::new(self.next_id, pane));
         self.next_id += 1;
-        self.select_tab(self.tabs.len() - 1);
+        self.add_tab(Tab::new(self.next_id - 1, pane));
         self.panes_moved();
     }
 
@@ -1486,14 +1582,16 @@ impl WinState {
         if index >= self.tabs.len() {
             return self.tabs.is_empty();
         }
+        let next = order::place_after_close(&self.projects(), index);
         let tab = self.tabs.remove(index);
+        self.picture.forget_tabs();
         for pane in &tab.panes {
             pane.session.shutdown();
         }
         self.update_dock_badge();
         // Tab indices cached in the switcher are stale now; just dismiss it.
         self.switcher = None;
-        self.drag_tab = None;
+        self.drag = None;
         self.renaming.take_if(|renaming| renaming.tab == tab.id);
         self.recent_tabs.forget(tab.id);
         if self.tabs.is_empty() {
@@ -1501,9 +1599,8 @@ impl WinState {
         }
         if index < self.active {
             self.active -= 1;
-        }
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
+        } else if index == self.active {
+            self.active = next;
         }
         self.recent_tabs.forget(self.tabs[self.active].id);
         self.update_window_title();
@@ -1549,61 +1646,54 @@ impl WinState {
         self.select_tab((self.active as isize + delta).rem_euclid(n) as usize);
     }
 
-    /// Move a tab to a new position, keeping the selection on the same tab.
-    fn move_tab(&mut self, from: usize, to: usize) {
-        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
-            return;
-        }
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        if self.active == from {
-            self.active = to;
-        } else if from < self.active && self.active <= to {
-            self.active -= 1;
-        } else if to <= self.active && self.active < from {
-            self.active += 1;
-        }
+    /// The projects of the tabs, for `order`.
+    fn projects(&self) -> Vec<&Project> {
+        self.tabs.iter().map(|tab| &tab.project).collect()
+    }
+
+    /// Put the tabs in another order, given as the places they have now. The same
+    /// one stays selected.
+    fn reorder(&mut self, order: &[usize]) {
+        self.active = order.iter().position(|&i| i == self.active).unwrap_or(0);
+        let mut tabs: Vec<Option<Tab>> = self.tabs.drain(..).map(Some).collect();
+        self.tabs = order.iter().filter_map(|&i| tabs[i].take()).collect();
+        self.picture.forget_tabs();
         self.window.request_redraw();
     }
 
-    /// Live-reorder the dragged tab into the slot under the cursor. In the
-    /// sidebar this stays within the tab's own project group: rows are
-    /// regrouped by project root on redraw, so a cross-group position in
-    /// `tabs` would not render at the drop point.
-    fn drag_tab_over(&mut self, x: f64, y: f64) {
-        let Some(from) = self.drag_tab else { return };
-        if from >= self.tabs.len() {
-            self.drag_tab = None;
+    /// Move the tabs whose shells have gone to another project.
+    fn follow_projects(&mut self) {
+        // Nothing moves under the user's hands: not in the list of tabs, nor what
+        // is being dragged.
+        if self.switcher.is_some() || self.drag.is_some() {
             return;
         }
-        // Where a tab begins and how long it is, down the sidebar or along the
-        // top.
-        let sidebar = self.sidebar_on;
-        let at = if sidebar { y } else { x } as f32;
-        let place = |rect: &Rect| if sidebar { (rect.y, rect.h) } else { (rect.x, rect.w) };
-        let places: Vec<(usize, (f32, f32))> = self
-            .picture
-            .hits
-            .iter()
-            .filter_map(|(rect, hit)| match hit {
-                Hit::Tab(index) if *index < self.tabs.len() => Some((*index, place(rect))),
-                _ => None,
-            })
-            .collect();
-        let Some((_, (_, own))) = places.iter().find(|(index, _)| *index == from) else { return };
-        let over = places.iter().find(|(_, (start, len))| (*start..start + len).contains(&at));
-        // Past the last tab at the top is still the last place.
-        let over = over.or(places.last().filter(|(_, (start, _))| !sidebar && at > *start));
-        let Some(&(to, (start, len))) = over else { return };
-        if to == from || sidebar && self.tabs[from].project() != self.tabs[to].project() {
+        while let Some(from) = self.tabs.iter().position(|tab| tab.new_project().is_some()) {
+            let project = self.tabs[from].new_project().cloned().expect("it was just there");
+            let to = order::place_after_change(&self.projects(), from, &&project);
+            self.tabs[from].project = project;
+            let mut order: Vec<usize> = (0..self.tabs.len()).collect();
+            order.remove(from);
+            order.insert(to, from);
+            self.reorder(&order);
+        }
+    }
+
+    /// Bring what the user drags to where the mouse is.
+    fn drag_to_mouse(&mut self) {
+        let (Some(drag), (x, y)) = (&mut self.drag, self.mouse_pos) else { return };
+        let some_way = self.gfx.cell_h as f64 / 4.0;
+        drag.from.take_if(|from| (x - from.0).hypot(y - from.1) > some_way);
+        let Some(tab) = self.tabs.iter().position(|tab| tab.id == drag.tab) else { return };
+        if drag.from.is_some() {
             return;
         }
-        // Tabs that have more to tell are higher. The dragged one must end up
-        // under the cursor, or the next move would take it back.
-        let reached = if to > from { at >= start + len - own } else { at < start + own };
-        if reached {
-            self.move_tab(from, to);
-            self.drag_tab = Some(to);
+        let dragged = if drag.project { Dragged::Project(tab) } else { Dragged::Tab(tab) };
+        let at = if self.sidebar_on { y } else { x } as f32;
+        let places = &self.picture.places;
+        let order = order::drag(&self.projects(), dragged, at, &places.tabs, &places.projects);
+        if let Some(order) = order {
+            self.reorder(&order);
         }
     }
 
@@ -1622,7 +1712,7 @@ impl WinState {
                     let tab = &self.tabs[i];
                     haystacks.push(format!(
                         "{} {} {}",
-                        tab.project().name(),
+                        tab.project.name(),
                         tab.search_text(),
                         lang::state_words(tab.state())
                     ));
@@ -2657,7 +2747,7 @@ impl ApplicationHandler<UserEvent> for App {
             dragging: false,
             mouse_capture: None,
             mouse_last_cell: None,
-            drag_tab: None,
+            drag: None,
             last_ime_pos: None,
             frames: 0,
             frame_accum_ms: 0.0,
@@ -3252,8 +3342,8 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     ws.resize_sessions();
                     ws.window.request_redraw();
-                } else if ws.drag_tab.is_some() {
-                    ws.drag_tab_over(position.x, position.y);
+                } else if ws.drag.is_some() {
+                    ws.drag_to_mouse();
                     if ws.cursor_icon != CursorIcon::Grabbing {
                         ws.cursor_icon = CursorIcon::Grabbing;
                         ws.window.set_cursor(CursorIcon::Grabbing);
@@ -3281,7 +3371,9 @@ impl ApplicationHandler<UserEvent> for App {
                     let modal = ws.switcher.is_some() || ws.pending_close.is_some();
                     let icon = match ws.picture.hit(position.x, position.y) {
                         _ if !modal && ws.on_sidebar_edge(position.x) => CursorIcon::ColResize,
-                        Some(Hit::Nothing | Hit::Popup | Hit::Tab(_)) => CursorIcon::Default,
+                        Some(Hit::Nothing | Hit::Popup | Hit::Tab(_) | Hit::Project(_)) => {
+                            CursorIcon::Default
+                        }
                         Some(_) => CursorIcon::Pointer,
                         None if modal => CursorIcon::Default,
                         None => match ws.divider_at(position.x, position.y).map(|d| d.dir) {
@@ -3344,7 +3436,15 @@ impl ApplicationHandler<UserEvent> for App {
                         match hit {
                             Hit::Tab(index) => {
                                 ws.select_tab(index);
-                                ws.drag_tab = Some(index);
+                                let tab = ws.tabs[ws.active].id;
+                                ws.drag = Some(Drag { tab, project: false, from: Some((x, y)) });
+                            }
+                            Hit::Project(index) => {
+                                ws.drag = ws.tabs.get(index).map(|tab| Drag {
+                                    tab: tab.id,
+                                    project: true,
+                                    from: Some((x, y)),
+                                });
                             }
                             Hit::NewTab => ws.pick_shell(&self.proxy),
                             Hit::Waiting { tab, pane } => {
@@ -3386,7 +3486,7 @@ impl ApplicationHandler<UserEvent> for App {
                     ws.mouse_release(0);
                     ws.dragging = false;
                     ws.resizing_split = None;
-                    if ws.drag_tab.take().is_some() && ws.cursor_icon == CursorIcon::Grabbing {
+                    if ws.drag.take().is_some() && ws.cursor_icon == CursorIcon::Grabbing {
                         ws.cursor_icon = CursorIcon::Default;
                         ws.window.set_cursor(CursorIcon::Default);
                     }
@@ -3513,6 +3613,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if !ws.redraw() {
                     ws.skipped += 1;
                 }
+                // Now that it is known where everything has gone.
+                ws.drag_to_mouse();
 
                 let dt = t0.elapsed().as_secs_f32() * 1000.0;
                 ws.frame_accum_ms += dt;
@@ -3611,6 +3713,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_shell_counts_as_elsewhere_once_it_stays_there() {
+        use super::{ARRIVED, Seen, shell::Fs};
+        use std::path::{Path, PathBuf};
+        let start = std::time::Instant::now();
+        let repository = |cwd: &Path| {
+            cwd.ancestors().find(|dir| dir.ends_with("app") || dir.ends_with("site")).map(Into::into)
+        };
+        let mut seen = Seen::new(Fs::Host);
+        let mut go = |cwd: Option<&str>, after: f32| {
+            let changed = seen.is_in(cwd.map(PathBuf::from), start + ARRIVED.mul_f32(after), repository);
+            (changed, seen.project.root.display().to_string(), seen.part.clone())
+        };
+        let app = |part: &str| (None, "/src/app".into(), Some(part.into()));
+        // The first place counts at once, and the parts of a project always do.
+        assert_eq!(go(Some("/src/app"), 0.0), (Some(true), "/src/app".into(), Some("".into())));
+        assert_eq!(go(Some("/src/app/docs"), 0.1), app("docs"));
+        // There and back, twice, which takes longer than it may take once.
+        assert_eq!(go(Some("/src/site"), 0.2), app("docs"));
+        assert_eq!(go(Some("/src/app/docs"), 0.9), app("docs"));
+        assert_eq!(go(Some("/src/site"), 1.0), app("docs"));
+        assert_eq!(go(Some("/src/site/img"), 1.9), app("docs"));
+        // Nobody knows where it is, or it is on its way through.
+        assert_eq!(go(None, 1.95), app("docs"));
+        assert_eq!(go(Some("/tmp"), 1.96), app("docs"));
+        assert_eq!(go(Some("/src/site/img"), 1.97), app("docs"));
+        assert_eq!(go(Some("/src/site/img"), 2.9), app("docs"));
+        let site = (Some(true), "/src/site".into(), Some("img".into()));
+        assert_eq!(go(Some("/src/site/img"), 2.98), site);
+        assert_eq!(go(Some("/tmp"), 3.0).0, None);
+        assert_eq!(go(Some("/tmp"), 4.1), (Some(false), "/tmp".into(), Some("".into())));
     }
 
     #[test]

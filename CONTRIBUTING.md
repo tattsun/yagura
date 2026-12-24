@@ -98,7 +98,9 @@ macOS; [the README](README.md#keys) has the others.
   name of that program, even where the prompt sets a title (as bash on Ubuntu
   does).
 - **Groups** in the sidebar: tabs in different repositories get different ones, and
-  a repository has the same color after a restart.
+  a repository has the same color after a restart. Open tabs in two repositories in
+  turns: the numbers go from the top to the bottom, and Ctrl+B and `n` does too. `cd`
+  to the other one takes the tab there, and `cd` there and back at once does not.
 - **Many tabs**: with 30 of them, the wheel scrolls the sidebar, the selected tab
   comes into view when you change to it, and dragging still works.
 - **Colors**: with `background = "#fdf6e3"` and `foreground = "#586e75"` under

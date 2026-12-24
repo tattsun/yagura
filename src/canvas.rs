@@ -3,6 +3,7 @@
 //! so where things end up can be tested. `gfx` puts it on the screen.
 
 use crate::color::Rgb;
+use crate::order::Span;
 use crate::pane::Rect;
 use crate::theme::to_linear;
 
@@ -130,6 +131,8 @@ pub enum Hit {
     /// The same, in what is open over the panes.
     Popup,
     Tab(usize),
+    /// The name of the project whose first tab this is.
+    Project(usize),
     NewTab,
     /// Go to the pane of an agent that waits.
     Waiting { tab: usize, pane: u64 },
@@ -147,6 +150,28 @@ pub trait Measure {
     fn width(&mut self, text: &str, font: Font) -> f32;
 }
 
+/// Where the tabs are along their list, with those that have been scrolled out of
+/// it, for dragging them. A project begins with its name, if that is there.
+#[derive(Default)]
+pub struct Places {
+    pub tabs: Vec<Span>,
+    pub projects: Vec<Span>,
+}
+
+impl Places {
+    pub fn project(&mut self, start: f32) {
+        self.projects.push((start, start));
+    }
+
+    /// The next tab of the project before.
+    pub fn tab(&mut self, start: f32, end: f32) {
+        self.tabs.push((start, end));
+        if let Some(project) = self.projects.last_mut() {
+            project.1 = end;
+        }
+    }
+}
+
 /// Everything that is drawn around the terminals.
 #[derive(Default)]
 pub struct Picture {
@@ -154,6 +179,7 @@ pub struct Picture {
     pub layers: Vec<Layer>,
     /// The last one that has the point is on top.
     pub hits: Vec<(Rect, Hit)>,
+    pub places: Places,
     /// Where text is typed, for the window of the input method.
     pub caret: Option<Rect>,
     /// Something in it turns.
@@ -163,6 +189,13 @@ pub struct Picture {
 impl Picture {
     pub fn hit(&self, x: f64, y: f64) -> Option<Hit> {
         self.hits.iter().rev().find(|(rect, _)| rect.contains(x, y)).map(|(_, hit)| *hit)
+    }
+
+    /// The tabs are not where they were, and a click before the next frame must
+    /// not find the wrong one.
+    pub fn forget_tabs(&mut self) {
+        self.hits.retain(|(_, hit)| !matches!(hit, Hit::Tab(_) | Hit::Project(_)));
+        self.places = Places::default();
     }
 }
 
