@@ -1,5 +1,5 @@
-//! GPU rendering: background rects via a small wgpu pipeline, text via
-//! `text`.
+//! GPU rendering: rectangles and other plain shapes via a small wgpu pipeline,
+//! text via `text`.
 
 use std::collections::HashMap;
 use std::pin::pin;
@@ -20,7 +20,7 @@ use crate::diag;
 use crate::error::{Result, chain};
 use crate::text::{TextArea, TextBounds, TextRenderer};
 
-const RECT_WGSL: &str = r#"
+const SHAPE_WGSL: &str = r#"
 struct Globals {
     screen: vec2<f32>,
     _pad: vec2<f32>,
@@ -30,6 +30,10 @@ struct Globals {
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec4<f32>,
+    // In pixels, from the middle of the shape.
+    @location(1) at: vec2<f32>,
+    @location(2) @interpolate(flat) half: vec2<f32>,
+    @location(3) @interpolate(flat) form: vec2<f32>,
 };
 
 @vertex
@@ -37,6 +41,7 @@ fn vs_main(
     @builtin(vertex_index) vi: u32,
     @location(0) rect: vec4<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) form: vec2<f32>,
 ) -> VsOut {
     var corners = array<vec2<f32>, 6>(
         vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
@@ -48,14 +53,66 @@ fn vs_main(
     var out: VsOut;
     out.pos = vec4(ndc, 0.0, 1.0);
     out.color = color;
+    out.at = (c - 0.5) * rect.zw;
+    out.half = rect.zw * 0.5;
+    out.form = form;
     return out;
+}
+
+// How far `p` is from the edge of a box with round corners. Inside, it is less
+// than 0.
+fn from_box(p: vec2<f32>, half: vec2<f32>, radius: f32) -> f32 {
+    let q = abs(p) - half + radius;
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+fn from_line(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let along = clamp(dot(p - a, b - a) / dot(b - a, b - a), 0.0, 1.0);
+    return length(p - a - (b - a) * along);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return in.color;
+    let radius = in.form.x;
+    let kind = in.form.y;
+    // Most of them by far: the background of characters.
+    if kind == 0.0 && radius == 0.0 {
+        return in.color;
+    }
+    var outside: f32;
+    if kind == 1.0 {
+        // A check mark, drawn with a pen in a square of 13 by 13.
+        let unit = in.half.x / 6.5;
+        let p = in.at / unit;
+        let low = vec2(-1.5, 3.5);
+        let pen = min(from_line(p, vec2(-4.5, 0.5), low), from_line(p, low, vec2(4.5, -3.5)));
+        outside = (pen - 1.0) * unit;
+    } else {
+        outside = from_box(in.at, in.half, radius);
+    }
+    // A pixel that the edge goes through is covered in part.
+    return vec4(in.color.rgb, in.color.a * clamp(0.5 - outside, 0.0, 1.0));
 }
 "#;
+
+/// One shape to draw: x, y, width and height in pixels, the colour with its
+/// opacity, the radius of the corners, and what it is (see the shader).
+type Shape = [f32; 10];
+
+const SHAPE_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
+    array_stride: size_of::<Shape>() as u64,
+    step_mode: wgpu::VertexStepMode::Instance,
+    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2],
+};
+
+fn shape(x: f32, y: f32, w: f32, h: f32, color: [u8; 3], radius: f32, kind: f32) -> Shape {
+    let [r, g, b] = color.map(srgb_to_linear);
+    [x, y, w, h, r, g, b, 1.0, radius, kind]
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32, color: [u8; 3]) -> Shape {
+    shape(x, y, w, h, color, 0.0, 0.0)
+}
 
 pub struct CellDraw {
     pub col: usize,
@@ -89,35 +146,20 @@ pub enum BarRow {
     NewTab(String),
 }
 
-fn badge_for(state: BadgeState, palette: &Palette) -> Option<(char, [u8; 3])> {
-    match state {
-        BadgeState::Idle => None,
-        BadgeState::Working => Some(('●', palette.ansi[4])),
-        BadgeState::NeedsInput => Some(('●', palette.ansi[3])),
-        BadgeState::Done => Some(('✓', palette.ansi[2])),
-    }
-}
-
-fn badge_area<'a>(
-    buffers: &'a HashMap<CellKey, Buffer>,
-    ch: char,
-    left: f32,
-    top: f32,
-    color: [u8; 3],
-    bounds: TextBounds,
-) -> Option<TextArea<'a>> {
-    let key = CellKey {
-        ch,
-        bold: false,
-        italic: false,
+/// The mark of a state, in the middle of a character cell at `left` and `top`.
+/// It is a shape and not a character, because fonts disagree on the size of `●`
+/// and `✓`, and many lack them.
+fn mark(state: BadgeState, palette: &Palette, left: f32, top: f32, cell: (f32, f32)) -> Option<Shape> {
+    let (color, size, kind) = match state {
+        BadgeState::Idle => return None,
+        BadgeState::Working => (palette.ansi[4], 0.5, 0.0),
+        BadgeState::NeedsInput => (palette.ansi[3], 0.5, 0.0),
+        BadgeState::Done => (palette.ansi[2], 0.7, 1.0),
     };
-    buffers.get(&key).map(|buf| TextArea {
-        buffer: buf,
-        left,
-        top,
-        bounds,
-        color,
-    })
+    let size = (cell.1 * size).round();
+    let x = (left + (cell.0 - size) / 2.0).round();
+    let y = (top + (cell.1 - size) / 2.0).round();
+    Some(shape(x, y, size, size, color, size / 2.0, kind))
 }
 
 /// The fuzzy tab switcher popup: a query line plus the matching tabs
@@ -241,11 +283,11 @@ struct Gpu {
     /// What wgpu's device-lost callback reported, if it has fired.
     lost_reason: Arc<Mutex<Option<String>>>,
 
-    rect_pipeline: wgpu::RenderPipeline,
+    shape_pipeline: wgpu::RenderPipeline,
     globals_buf: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
-    rect_buf: wgpu::Buffer,
-    rect_capacity: u64,
+    shape_buf: wgpu::Buffer,
+    shape_capacity: u64,
 
     text: TextRenderer,
 }
@@ -386,10 +428,10 @@ impl Gpu {
         config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&device, &config);
 
-        // Background-rect pipeline.
+        // Pipeline for the shapes.
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rects"),
-            source: wgpu::ShaderSource::Wgsl(RECT_WGSL.into()),
+            label: Some("shapes"),
+            source: wgpu::ShaderSource::Wgsl(SHAPE_WGSL.into()),
         });
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
@@ -423,18 +465,14 @@ impl Gpu {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rects"),
+        let shape_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shapes"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 32,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-                })],
+                buffers: &[Some(SHAPE_LAYOUT)],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -453,10 +491,10 @@ impl Gpu {
             cache: None,
         });
         let text = TextRenderer::new(&device, format, &bgl);
-        let rect_capacity = 4096 * 32;
-        let rect_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rect instances"),
-            size: rect_capacity,
+        let shape_capacity = 4096 * SHAPE_LAYOUT.array_stride;
+        let shape_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shapes"),
+            size: shape_capacity,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -468,11 +506,11 @@ impl Gpu {
             device,
             queue,
             lost_reason,
-            rect_pipeline,
+            shape_pipeline,
             globals_buf,
             globals_bind,
-            rect_buf,
-            rect_capacity,
+            shape_buf,
+            shape_capacity,
             text,
         })
     }
@@ -925,19 +963,8 @@ impl Gfx {
         let screen_h = self.height as f32;
 
         // Background rects: cell backgrounds, then cursor, then preedit backdrop.
-        let mut instances: Vec<f32> = Vec::new();
-        let push_rect = |instances: &mut Vec<f32>, x: f32, y: f32, w: f32, h: f32, c: [u8; 3]| {
-            instances.extend_from_slice(&[
-                x,
-                y,
-                w,
-                h,
-                srgb_to_linear(c[0]),
-                srgb_to_linear(c[1]),
-                srgb_to_linear(c[2]),
-                1.0,
-            ]);
-        };
+        let mut shapes: Vec<Shape> = Vec::new();
+        let push_rect = |shapes: &mut Vec<Shape>, x, y, w, h, c| shapes.push(rect(x, y, w, h, c));
         // Space reserved at the sidebar bottom for the keybinding cheatsheet.
         let title_pad = (self.cell_w * 0.8).round();
         let sidebar_bottom = match (&snap.sidebar, &snap.cheatsheet) {
@@ -958,7 +985,7 @@ impl Gfx {
             let sw = self.sidebar_w();
             let row_h = self.row_h();
             push_rect(
-                &mut instances,
+                &mut shapes,
                 0.0,
                 0.0,
                 sw,
@@ -969,7 +996,7 @@ impl Gfx {
                 if let BarRow::Tab(label) = row {
                     if label.active {
                         push_rect(
-                            &mut instances,
+                            &mut shapes,
                             0.0,
                             i as f32 * row_h,
                             sw,
@@ -981,7 +1008,7 @@ impl Gfx {
             }
             if sidebar_bottom < screen_h {
                 push_rect(
-                    &mut instances,
+                    &mut shapes,
                     0.0,
                     sidebar_bottom,
                     sw,
@@ -989,7 +1016,7 @@ impl Gfx {
                     snap.palette.tab_bar_bg,
                 );
                 push_rect(
-                    &mut instances,
+                    &mut shapes,
                     0.0,
                     sidebar_bottom,
                     sw,
@@ -999,7 +1026,7 @@ impl Gfx {
             }
         } else {
             push_rect(
-                &mut instances,
+                &mut shapes,
                 0.0,
                 0.0,
                 screen_w,
@@ -1009,7 +1036,7 @@ impl Gfx {
             for (i, tab) in snap.tabs.iter().enumerate() {
                 if tab.active {
                     push_rect(
-                        &mut instances,
+                        &mut shapes,
                         i as f32 * tab_w,
                         0.0,
                         tab_w,
@@ -1033,7 +1060,7 @@ impl Gfx {
             for cell in &pane.cells {
                 if let Some(bg) = cell.bg {
                     push_rect(
-                        &mut instances,
+                        &mut shapes,
                         px + cell.col as f32 * self.cell_w,
                         py + cell.row as f32 * self.cell_h,
                         self.cell_w,
@@ -1044,7 +1071,7 @@ impl Gfx {
             }
             if let Some((col, row)) = pane.cursor {
                 push_rect(
-                    &mut instances,
+                    &mut shapes,
                     px + col as f32 * self.cell_w,
                     py + row as f32 * self.cell_h,
                     self.cell_w,
@@ -1054,7 +1081,7 @@ impl Gfx {
             }
         }
         for d in &snap.dividers {
-            push_rect(&mut instances, d[0], d[1], d[2], d[3], snap.palette.ansi[8]);
+            push_rect(&mut shapes, d[0], d[1], d[2], d[3], snap.palette.ansi[8]);
         }
         // Focused-pane border, only worth drawing in a split view.
         if snap.panes.len() > 1 {
@@ -1062,10 +1089,10 @@ impl Gfx {
                 let (px, py) = p.origin;
                 let (pw, ph) = p.size;
                 let c = snap.palette.cursor;
-                push_rect(&mut instances, px, py, pw, 1.0, c);
-                push_rect(&mut instances, px, py + ph - 1.0, pw, 1.0, c);
-                push_rect(&mut instances, px, py, 1.0, ph, c);
-                push_rect(&mut instances, px + pw - 1.0, py, 1.0, ph, c);
+                push_rect(&mut shapes, px, py, pw, 1.0, c);
+                push_rect(&mut shapes, px, py + ph - 1.0, pw, 1.0, c);
+                push_rect(&mut shapes, px, py, 1.0, ph, c);
+                push_rect(&mut shapes, px + pw - 1.0, py, 1.0, ph, c);
             }
         }
 
@@ -1087,7 +1114,7 @@ impl Gfx {
                 .and_then(|run| run.glyphs.last().map(|g| g.x + g.w))
                 .unwrap_or(0.0);
             push_rect(
-                &mut instances,
+                &mut shapes,
                 px + col as f32 * self.cell_w,
                 py + row as f32 * self.cell_h,
                 width.max(self.cell_w),
@@ -1106,8 +1133,8 @@ impl Gfx {
         let mut notice_bufs = Vec::new();
         if let Some(notice) = snap.notice.as_ref().filter(|_| notice_h > 0.0) {
             let w = (screen_w - notice_left).max(0.0);
-            push_rect(&mut instances, notice_left, notice_top, w, notice_h, snap.palette.tab_bar_bg);
-            push_rect(&mut instances, notice_left, notice_top, w, 1.0, snap.palette.ansi[8]);
+            push_rect(&mut shapes, notice_left, notice_top, w, notice_h, snap.palette.tab_bar_bg);
+            push_rect(&mut shapes, notice_left, notice_top, w, 1.0, snap.palette.ansi[8]);
             for line in &notice.lines {
                 let mut buf = self.make_line_buffer(line);
                 buf.set_wrap(Wrap::None);
@@ -1121,14 +1148,14 @@ impl Gfx {
         }
 
         // Overlay rects draw after the terminal text so popups cover it.
-        let mut overlay: Vec<f32> = Vec::new();
+        let mut overlay: Vec<Shape> = Vec::new();
         // Pane state badges at each pane's top-right corner — only in a split
         // view (the tab badge covers the single-pane case) and only while no
         // popup could sit on top of them.
         let pane_badges = snap.panes.len() > 1 && snap.switcher.is_none() && snap.confirm.is_none();
         if pane_badges {
             for p in &snap.panes {
-                if badge_for(p.state, &snap.palette).is_some() {
+                if p.state != BadgeState::Idle {
                     let w = (self.cell_w * 2.2).round();
                     push_rect(
                         &mut overlay,
@@ -1232,10 +1259,6 @@ impl Gfx {
             );
         }
 
-        let base_rects = (instances.len() / 8) as u32;
-        instances.extend_from_slice(&overlay);
-        let num_rects = (instances.len() / 8) as u32;
-
         // Text: one cached shaped buffer per unique (char, bold, italic).
         for pane in &snap.panes {
             for cell in &pane.cells {
@@ -1277,9 +1300,6 @@ impl Gfx {
                 }
             }
         }
-        // Badge glyphs.
-        self.ensure_cell_buffer('●', false, false);
-        self.ensure_cell_buffer('✓', false, false);
 
         let bounds = TextBounds {
             left: 0,
@@ -1290,6 +1310,7 @@ impl Gfx {
         let cell_count: usize = snap.panes.iter().map(|p| p.cells.len()).sum();
         let mut areas: Vec<TextArea> = Vec::with_capacity(cell_count + snap.tabs.len() + 8);
         let title_top = ((self.bar_h - self.cell_h) / 2.0).round();
+        let cell = (self.cell_w, self.cell_h);
         if let Some(rows) = &snap.sidebar {
             let sw = self.sidebar_w();
             let row_h = self.row_h();
@@ -1324,18 +1345,7 @@ impl Gfx {
                     }
                     BarRow::Tab(label) => {
                         let mut text_left = title_pad + self.cell_w * 0.8;
-                        if let Some((ch, color)) = badge_for(label.state, &snap.palette) {
-                            if let Some(area) = badge_area(
-                                &self.cell_buffers,
-                                ch,
-                                text_left,
-                                text_top,
-                                color,
-                                row_bounds,
-                            ) {
-                                areas.push(area);
-                            }
-                        }
+                        shapes.extend(mark(label.state, &snap.palette, text_left, text_top, cell));
                         text_left += self.cell_w * 1.6;
                         let buf = self.title_buffers.get(&label.title).unwrap();
                         let fg = if label.active {
@@ -1363,16 +1373,10 @@ impl Gfx {
                     bottom: self.bar_h as i32,
                 };
                 let mut text_left = x + title_pad;
-                if let Some((ch, color)) = badge_for(tab.state, &snap.palette) {
-                    if let Some(area) = badge_area(
-                        &self.cell_buffers,
-                        ch,
-                        text_left,
-                        title_top,
-                        color,
-                        tab_bounds,
-                    ) {
-                        areas.push(area);
+                if let Some(mark) = mark(tab.state, &snap.palette, text_left, title_top, cell) {
+                    // Many tabs leave no room for it.
+                    if text_left + self.cell_w <= tab_bounds.right as f32 {
+                        shapes.push(mark);
                     }
                     text_left += self.cell_w * 1.6;
                 }
@@ -1494,14 +1498,8 @@ impl Gfx {
         let mut overlay_areas: Vec<TextArea> = Vec::new();
         if pane_badges {
             for p in &snap.panes {
-                if let Some((ch, color)) = badge_for(p.state, &snap.palette) {
-                    let left = p.origin.0 + p.size.0 - (self.cell_w * 1.6).round();
-                    if let Some(area) =
-                        badge_area(&self.cell_buffers, ch, left, p.origin.1, color, bounds)
-                    {
-                        overlay_areas.push(area);
-                    }
-                }
+                let left = p.origin.0 + p.size.0 - (self.cell_w * 1.6).round();
+                overlay.extend(mark(p.state, &snap.palette, left, p.origin.1, cell));
             }
         }
         for (buffer, left, top, color) in &numbers {
@@ -1538,18 +1536,7 @@ impl Gfx {
                 let y = py + OVERLAY_PAD + row_h * (k as f32 + 1.0);
                 let text_top = (y + (row_h - self.cell_h) / 2.0).round();
                 let mut text_left = px + text_pad + self.cell_w * 0.4;
-                if let Some((ch, color)) = badge_for(row.state, &snap.palette) {
-                    if let Some(area) = badge_area(
-                        &self.cell_buffers,
-                        ch,
-                        text_left,
-                        text_top,
-                        color,
-                        panel_bounds(y),
-                    ) {
-                        overlay_areas.push(area);
-                    }
-                }
+                overlay.extend(mark(row.state, &snap.palette, text_left, text_top, cell));
                 text_left += self.cell_w * 1.6;
                 let buf = self.title_buffers.get(&row.title).unwrap();
                 let fg = if row.active {
@@ -1590,24 +1577,28 @@ impl Gfx {
             }
         }
 
+        let base_shapes = shapes.len() as u32;
+        shapes.extend_from_slice(&overlay);
+        let all_shapes = shapes.len() as u32;
+
         let gpu = self.gpu.as_mut().expect("acquire_frame returned a frame");
         gpu.queue.write_buffer(
             &gpu.globals_buf,
             0,
             bytemuck::cast_slice(&[screen_w, screen_h, 0.0, 0.0]),
         );
-        let rect_bytes: &[u8] = bytemuck::cast_slice(&instances);
-        if rect_bytes.len() as u64 > gpu.rect_capacity {
-            gpu.rect_capacity = (rect_bytes.len() as u64).next_power_of_two();
-            gpu.rect_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rect instances"),
-                size: gpu.rect_capacity,
+        let shape_bytes: &[u8] = bytemuck::cast_slice(&shapes);
+        if shape_bytes.len() as u64 > gpu.shape_capacity {
+            gpu.shape_capacity = (shape_bytes.len() as u64).next_power_of_two();
+            gpu.shape_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("shapes"),
+                size: gpu.shape_capacity,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
         }
-        if !instances.is_empty() {
-            gpu.queue.write_buffer(&gpu.rect_buf, 0, rect_bytes);
+        if !shapes.is_empty() {
+            gpu.queue.write_buffer(&gpu.shape_buf, 0, shape_bytes);
         }
 
         gpu.text.prepare(
@@ -1648,16 +1639,16 @@ impl Gfx {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &gpu.globals_bind, &[]);
-            if base_rects > 0 {
-                pass.set_pipeline(&gpu.rect_pipeline);
-                pass.set_vertex_buffer(0, gpu.rect_buf.slice(..));
-                pass.draw(0..6, 0..base_rects);
+            if base_shapes > 0 {
+                pass.set_pipeline(&gpu.shape_pipeline);
+                pass.set_vertex_buffer(0, gpu.shape_buf.slice(..));
+                pass.draw(0..6, 0..base_shapes);
             }
             gpu.text.render(&mut pass, 0);
-            if num_rects > base_rects {
-                pass.set_pipeline(&gpu.rect_pipeline);
-                pass.set_vertex_buffer(0, gpu.rect_buf.slice(..));
-                pass.draw(0..6, base_rects..num_rects);
+            if all_shapes > base_shapes {
+                pass.set_pipeline(&gpu.shape_pipeline);
+                pass.set_vertex_buffer(0, gpu.shape_buf.slice(..));
+                pass.draw(0..6, base_shapes..all_shapes);
             }
             gpu.text.render(&mut pass, 1);
         }
