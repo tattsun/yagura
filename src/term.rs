@@ -55,6 +55,7 @@ impl Dimensions for GridSize {
 
 pub struct TermSession {
     pub term: Arc<FairMutex<Term<EventProxy>>>,
+    pub listener: EventProxy,
     notifier: Notifier,
     /// PID of the spawned child (on macOS this is the `login` wrapper).
     #[cfg(unix)]
@@ -223,12 +224,13 @@ impl TermSession {
             }
         };
 
-        let event_loop = PtyEventLoop::new(term.clone(), listener, pty, false, false)?;
+        let event_loop = PtyEventLoop::new(term.clone(), listener.clone(), pty, false, false)?;
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
 
         Ok(Self {
             term,
+            listener,
             notifier,
             #[cfg(unix)]
             shell_pid,
@@ -252,10 +254,6 @@ impl TermSession {
         };
         let _ = self.notifier.0.send(Msg::Resize(window_size));
         self.term.lock().resize(GridSize { cols, rows });
-    }
-
-    pub fn scroll(&self, delta: i32) {
-        self.term.lock().scroll_display(Scroll::Delta(delta));
     }
 
     /// Every keystroke calls this; it leaves the view alone unless it is

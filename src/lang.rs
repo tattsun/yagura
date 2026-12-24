@@ -94,6 +94,19 @@ impl Lang {
         }
     }
 
+    /// In front of the new name of a tab while it is typed.
+    pub fn tab_name(self) -> &'static str {
+        self.pick("Name of the tab:", "タブの名前:")
+    }
+
+    /// The same for what to search for in copy mode.
+    pub fn search_toward(self, down: bool) -> &'static str {
+        match down {
+            true => self.pick("Search down:", "下へ検索:"),
+            false => self.pick("Search up:", "上へ検索:"),
+        }
+    }
+
     /// The two answers to that question, with their keys.
     pub fn cancel_button(self) -> &'static str {
         self.pick("Esc  Cancel", "Esc  キャンセル")
@@ -143,6 +156,99 @@ impl Lang {
         hints.into_iter().filter(|(shown, _)| *shown).map(|(_, hint)| hint).collect()
     }
 
+    /// The same after the prefix, for as long as yagura waits for a key: what
+    /// it can be. `split` as above.
+    pub fn prefix_hints(self, split: bool) -> Vec<&'static str> {
+        let hints = [
+            (true, self.pick("Now press a key:", "続けて押すキー:")),
+            (true, self.pick("? All keys  esc Cancel", "? 全部のキー  esc やめる")),
+            (true, self.pick("c New tab  & Close tab", "c 新規タブ  & タブを閉じる")),
+            (true, self.pick("n p Next, previous tab", "n p 次、前のタブ")),
+            (true, self.pick("1-9 Go to tab  l Last", "1-9 番号のタブ  l 直前")),
+            (true, self.pick("w Find tab  , Rename", "w タブ検索  , 名前の変更")),
+            (true, self.pick("% Split  \" Split down", "% 左右分割  \" 上下分割")),
+            (split, self.pick("Arrow Go to pane  o Next", "矢印 ペイン移動  o 次")),
+            (split, self.pick("z Zoom  x Close pane", "z 最大化  x 閉じる")),
+            (split, self.pick("^Arrow Resize  E Even", "^矢印 大きさ  E 均等")),
+            (split, self.pick("{ } Swap  Space Arrange", "{ } 入れ替え  Space 並べ方")),
+            (split, self.pick("! To new tab  q Numbers", "! 別のタブに  q 番号")),
+            (true, self.pick("[ Copy mode  ] Paste", "[ コピーモード  ] 貼り付け")),
+        ];
+        hints.into_iter().filter(|(shown, _)| *shown).map(|(_, hint)| hint).collect()
+    }
+
+    /// The same in one line, for a window without a sidebar.
+    pub fn prefix_bar(self, prefix: &str) -> String {
+        let keys = self.pick("press a key    ? All keys    esc Cancel", "続けてキーを押す    ? 全部のキー    esc やめる");
+        format!("{prefix} …  {keys}")
+    }
+
+    /// While the panes show their numbers.
+    pub fn number_hints(self) -> Vec<&'static str> {
+        vec![self.pick("1-9 Go to pane", "1-9 番号のペインへ"), self.pick("esc Close", "esc 閉じる")]
+    }
+
+    /// While the renaming of a tab is under way.
+    pub fn rename_hints(self) -> Vec<&'static str> {
+        vec![
+            self.pick("⏎ Rename  esc Cancel", "⏎ 決定  esc やめる"),
+            self.pick("^U Clear", "^U 消す"),
+            self.pick("Empty: automatic name", "空にすると自動の名前"),
+        ]
+    }
+
+    /// While the list of `prefix_keys` is open.
+    pub fn list_hints(self) -> Vec<&'static str> {
+        vec![self.pick("↑↓ Scroll   esc Close", "↑↓ スクロール   esc 閉じる")]
+    }
+
+    /// The title of that list.
+    pub fn prefix_keys_title(self, prefix: &str) -> String {
+        self.pick(format!("Keys after {prefix}"), format!("{prefix} に続けて押すキー"))
+    }
+
+    /// All keys after the prefix and what they do. Two keys have a space
+    /// between them.
+    pub fn prefix_keys(self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("c", self.pick("New tab", "新しいタブ")),
+            ("n p", self.pick("Next, previous tab", "次のタブ、前のタブ")),
+            ("l", self.pick("The tab you were in before", "直前のタブ")),
+            ("1-9 0", self.pick("Go to tab 1 to 9, 10", "1〜9番目、10番目のタブ")),
+            ("w f", self.pick("Find a tab", "タブを探す")),
+            (",", self.pick("Rename the tab", "タブの名前を変える")),
+            ("&", self.pick("Close the tab", "タブを閉じる")),
+            ("%", self.pick("Split side by side", "左右に分割")),
+            ("\"", self.pick("Split stacked", "上下に分割")),
+            (self.pick("Arrow", "矢印"), self.pick("Go to the pane in that direction", "その方向のペインへ")),
+            ("o", self.pick("Next pane", "次のペイン")),
+            (";", self.pick("The pane you were in before", "直前のペイン")),
+            ("q", self.pick("Number the panes, to go to one", "番号を出してペインを選ぶ")),
+            ("x", self.pick("Close the pane", "ペインを閉じる")),
+            ("z", self.pick("Zoom the pane, and back", "ペインの最大化と、その取り消し")),
+            ("{ }", self.pick("Swap with the previous, next pane", "前のペイン、次のペインと入れ替え")),
+            ("!", self.pick("Move the pane to a tab of its own", "ペインを独立したタブに")),
+            (self.pick("Ctrl+Arrow", "Ctrl+矢印"), self.pick("Move an edge of the pane", "ペインの境界を動かす")),
+            (self.pick("Alt+Arrow", "Alt+矢印"), self.pick("The same, by 5", "境界を5ずつ動かす")),
+            ("Space", self.pick("Next of the five layouts:", "次の並べ方。並べ方は次の5つ:")),
+            ("Alt+1", self.pick("- side by side", "・左右に並べる")),
+            ("Alt+2", self.pick("- stacked", "・上下に並べる")),
+            ("Alt+3", self.pick("- a large one at the top", "・大きいペインを上に")),
+            ("Alt+4", self.pick("- a large one on the left", "・大きいペインを左に")),
+            ("Alt+5", self.pick("- tiled", "・タイル状")),
+            ("E", self.pick("Make the panes the same size", "ペインの大きさをそろえる")),
+            ("Ctrl+o", self.pick("Rotate the panes", "ペインの位置を順に送る")),
+            ("[", self.pick("Copy mode: select and copy text", "コピーモード(文字を選んでコピー)")),
+            ("]", self.pick("Paste", "貼り付け")),
+            ("?", self.pick("This list", "この一覧")),
+        ]
+    }
+
+    /// The last line of it: `prefix` twice.
+    pub fn send_prefix(self, prefix: &str) -> String {
+        self.pick(format!("Send {prefix} to the program"), format!("{prefix} をプログラムに送る"))
+    }
+
     /// The same while the list of tabs or shells is open.
     pub fn switcher_hints(self) -> Vec<&'static str> {
         vec![
@@ -157,6 +263,25 @@ impl Lang {
             self.pick("⏎ Previous   ⇧⏎ Next", "⏎ 上へ   ⇧⏎ 下へ"),
             self.pick("esc Close", "esc 閉じる"),
         ]
+    }
+
+    /// The same in copy mode.
+    pub fn copy_hints(self) -> Vec<&'static str> {
+        vec![
+            self.pick("Copy mode  esc Leave", "コピーモード  esc 終了"),
+            self.pick("Space Select  ⏎ Copy", "Space 選択  ⏎ コピー"),
+            self.pick("h j k l Move  w b Words", "h j k l 移動  w b 単語"),
+            self.pick("0 $ Ends of the line", "0 $ 行頭、行末"),
+            self.pick("^U ^D Half a page", "^U ^D 半ページ"),
+            self.pick("g G Top, bottom", "g G 先頭、末尾"),
+            self.pick("/ ? Search down, up", "/ ? 下へ、上へ検索"),
+            self.pick("n N Next, previous", "n N 次、前の一致"),
+        ]
+    }
+
+    /// The same while typing what to search for in copy mode.
+    pub fn copy_search_hints(self) -> Vec<&'static str> {
+        vec![self.pick("⏎ Search  esc Cancel", "⏎ 検索  esc やめる")]
     }
 
     /// One line about the settings file. In a narrow window its end is cut off,
@@ -193,6 +318,13 @@ impl Lang {
                 self.pick(
                     format!("cannot read color {text}; write it like {example}"),
                     format!("{text}は色として読めません(例: {example})"),
+                )
+            }
+            What::Key(text) => {
+                let [text, example, none] = [text, "C-b", "none"].map(|text| self.quoted(text));
+                self.pick(
+                    format!("{text} is not a key; write it like {example}, or {none}"),
+                    format!("{text}というキーはありません(例: {example}、使わないなら{none})"),
                 )
             }
             What::Value { value, known } => {
@@ -384,7 +516,17 @@ mod tests {
     #[test]
     fn english_key_hints_fit_the_sidebar() {
         let en = Lang::En;
-        let mut lines = [en.switcher_hints(), en.search_hints()].concat();
+        let mut lines = [
+            en.switcher_hints(),
+            en.search_hints(),
+            en.prefix_hints(true),
+            en.number_hints(),
+            en.rename_hints(),
+            en.list_hints(),
+            en.copy_hints(),
+            en.copy_search_hints(),
+        ]
+        .concat();
         for macos in [true, false] {
             lines.extend(en.key_hints(macos, true, true));
         }
@@ -405,6 +547,28 @@ mod tests {
                 assert_eq!((all.len(), few.len()), (7, 4));
                 assert!(few.iter().all(|hint| all.contains(hint)));
             }
+        }
+    }
+
+    /// The list of keys names every key there is, and no other.
+    #[test]
+    fn the_list_of_keys_is_complete() {
+        use crate::prefix::Press;
+        let listed: Vec<&str> =
+            Lang::En.prefix_keys().iter().flat_map(|(keys, _)| keys.split(' ')).collect();
+        // Of the capital letters, only E.
+        assert!(listed.contains(&"E"));
+        for c in (' '..='~').filter(|c| !c.is_ascii_uppercase()).map(String::from) {
+            let name = match c.as_str() {
+                " " => "Space",
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => "1-9",
+                c => c,
+            };
+            assert_eq!(listed.contains(&name), Press::of_text(&c).is_bound(), "{c}");
+        }
+        for lang in [Lang::En, Lang::Ja] {
+            let (all, few) = (lang.prefix_hints(true), lang.prefix_hints(false));
+            assert_eq!((all.len(), few.len()), (13, 8));
         }
     }
 
@@ -461,6 +625,7 @@ mod tests {
             for what in [
                 What::Setting(text.clone()),
                 What::Color(text.clone()),
+                What::Key(text.clone()),
                 What::Value { value: text, known: &["sidebar", "top"] },
             ] {
                 let line = lang.message(&Message::Unknown { line: 7, what });

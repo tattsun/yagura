@@ -28,6 +28,7 @@ you, and which one is done.
   When an agent you are not looking at starts to wait or exits, you get a
   notification (macOS and Windows).
 - **Panes.** Split a tab side by side or stacked, and split the panes again.
+- **[The keys of tmux](#keys-of-tmux)** for tabs and panes, next to keys of its own.
 - **On Windows, WSL and native shells together.** One tab can run Ubuntu, the
   next one PowerShell.
 - **Search** in the scrollback with regular expressions, and in the open tabs.
@@ -152,7 +153,85 @@ Good to know:
 - **Mouse**: drag tabs to reorder them, click one with the middle button to close
   it, and drag the edge of the sidebar or the line between two panes. In a
   program that uses the mouse itself, hold <kbd>Shift</kbd> to select text.
-- The keys cannot be changed.
+- These keys cannot be changed.
+
+### Keys of tmux
+
+If your fingers know tmux, press <kbd>Ctrl+B</kbd>, let it go, and then press one of
+these. The sidebar shows the most important ones while yagura waits for it.
+
+| After Ctrl+B | |
+|---|---|
+| `c` | New tab |
+| `n` / `p` / `l` | Next tab / previous tab / the tab you were in before |
+| `1` – `9`, `0` | Go to the tab with that number; `0` is the tenth |
+| `w` or `f` | Find a tab |
+| `,` | Rename the tab. An empty name brings back the automatic one |
+| `&` | Close the tab |
+| `%` / `"` | Split side by side / stacked |
+| An arrow | Go to the pane in that direction, around the edge if there is none |
+| `o` / `;` | Next pane / the pane you were in before |
+| `q` | Show the numbers of the panes for a second; type one to go there |
+| `x` | Close the pane |
+| `z` | Give the pane the whole tab, and back |
+| `{` / `}` | Swap the pane with the previous / next one |
+| `!` | Move the pane to a tab of its own |
+| Ctrl / Alt and an arrow | Move an edge of the pane by 1 / 5 characters |
+| `Space`, or Alt+1 – Alt+5 | The next layout, or one of the five: side by side, stacked, a large pane at the top, a large pane on the left, tiled |
+| `E` | Make the panes next to each other the same size |
+| Ctrl+O | Rotate the panes |
+| `[` | [Copy mode](#copy-mode): select and copy text with the keyboard |
+| `]` | Paste |
+| `?` | List all of these keys |
+| Ctrl+B | Send Ctrl+B to the program |
+
+- Programs that use <kbd>Ctrl+B</kbd> themselves now need it twice. Another key, or
+  none at all, can take its place: see
+  [`prefix`](docs/configuration.md#keys).
+- After an arrow, with Ctrl or Alt or without, you can press the next one without
+  <kbd>Ctrl+B</kbd> for half a second.
+- <kbd>Esc</kbd> and keys that are not in the table end the wait, and the program
+  does not get them.
+- On macOS, <kbd>Ctrl</kbd> with an arrow belongs to Mission Control. Use
+  <kbd>Option</kbd>, or turn the shortcut off in the system settings under
+  Keyboard.
+
+What is not like in tmux:
+
+- The windows of tmux are tabs here, and have the numbers you see, from 1. Panes
+  are counted from 1 as well, and the tenth is `0`.
+- There are no sessions. `d` and the other keys for them do nothing, and neither do
+  the rest of tmux's keys that are not in the table, such as `:` and `t`.
+- `x` and `&` only ask when a program is running.
+- After you close a tab, you are in the one next to it.
+- `!` does nothing if the tab has only one pane.
+- A pane that you make smaller keeps at least 8 columns and 3 rows.
+- `Space` goes through five layouts; the two mirrored ones of newer versions do not
+  exist.
+- Copy mode always has the keys of vi, and not all of them. `v` starts a selection
+  like `Space`, `y` copies like <kbd>Enter</kbd>, and <kbd>Esc</kbd> leaves.
+
+### Copy mode
+
+<kbd>Ctrl+B</kbd> `[` stops the picture in a pane, so that you can go through it and
+copy from it. The program goes on meanwhile. The numbers in the corner say how many
+lines you have scrolled up, and how many there are.
+
+| In copy mode | |
+|---|---|
+| Arrows, or `h` `j` `k` `l` | Move |
+| `w` / `b` | Next word / start of this or the previous word |
+| `0` / `$` | Start / end of the line |
+| Page Up, Page Down / Ctrl+U, Ctrl+D | A page / half a page up, down |
+| `g` / `G` | Start of the history / end |
+| `Space` or `v` | Start selecting |
+| Enter or `y` | Copy to the clipboard, and leave |
+| `/` / `?` | Search down / up, with regular expressions |
+| `n` / `N` | Next match / the one in the other direction |
+| `q`, Esc or Ctrl+C | Leave |
+
+You can select with the mouse as well, and use the prefix, for example to go to
+another pane and come back.
 
 ## Known limits
 
@@ -163,7 +242,8 @@ Good to know:
 - The cursor is always a block that does not blink, whatever a program asks for.
 - Links cannot be clicked, and a double click does not select a word.
 - Linux: no notifications. Copy and paste go through X11, so a Wayland session
-  needs XWayland for them.
+  needs XWayland for them. With X11, the prefix of [the keys of
+  tmux](#keys-of-tmux) and copy mode can turn off Japanese input.
 - Windows:
   - The taskbar does not show how many agents are waiting; the Dock on macOS does.
   - Notifications appear as coming from "Windows PowerShell".

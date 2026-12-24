@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::color::Palette;
 use crate::lang::Lang;
+use crate::prefix;
 use crate::toml::{self, FromToml, Item, Problem, Unknown, What};
 
 #[derive(Debug, Clone, Default)]
@@ -16,6 +17,7 @@ pub struct Config {
     pub clipboard: ClipboardCfg,
     pub colors: Colors,
     pub ui: UiCfg,
+    pub keys: KeysCfg,
     pub agents: AgentsCfg,
     pub shell: ShellCfg,
     pub wsl: WslCfg,
@@ -91,6 +93,12 @@ impl Default for UiCfg {
     fn default() -> Self {
         Self { tab_list: "sidebar".into(), sidebar_width: None, language: "auto".into() }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KeysCfg {
+    /// The key before the keys of tmux.
+    pub prefix: prefix::Setting,
 }
 
 #[derive(Debug, Clone)]
@@ -214,7 +222,7 @@ macro_rules! from_table {
     };
 }
 
-from_table!(Config { font, terminal, clipboard, colors, ui, agents, shell, wsl });
+from_table!(Config { font, terminal, clipboard, colors, ui, keys, agents, shell, wsl });
 // Drawing text of size 0 is a panic, and one of `1` is what an editor that saves
 // by itself has written on the way to `18`.
 from_table!(Font { family, size in (4.0..=200.0) });
@@ -226,6 +234,7 @@ from_table!(UiCfg {
     sidebar_width,
     language of (Lang::SETTINGS),
 });
+from_table!(KeysCfg { prefix });
 from_table!(AgentsCfg { names, quiet_ms });
 from_table!(ShellCfg { profiles });
 from_table!(ProfileCfg { name, program, args, distro, sync_cwd } requires program);
@@ -353,6 +362,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefix::Setting;
 
     impl Config {
         fn parse(text: &str) -> Result<Config, String> {
@@ -446,6 +456,7 @@ mod tests {
             ("clipboard", ClipboardCfg::KEYS),
             ("colors", Colors::KEYS),
             ("ui", UiCfg::KEYS),
+            ("keys", KeysCfg::KEYS),
             ("agents", AgentsCfg::KEYS),
             ("shell.profiles", ProfileCfg::KEYS),
             ("wsl", WslCfg::KEYS),
@@ -512,6 +523,24 @@ mod tests {
     }
 
     #[test]
+    fn the_prefix_can_be_changed_and_turned_off() {
+        let prefix = |text: &str| {
+            let Setting(chord) = Config::parse(text).unwrap().keys.prefix;
+            chord.map(|chord| chord.to_string())
+        };
+        assert_eq!(prefix("").as_deref(), Some("C-b"));
+        assert_eq!(prefix("[keys]\nprefix = \"C-Space\"").as_deref(), Some("C-Space"));
+        assert_eq!(prefix("[keys]\nprefix = \"none\""), None);
+
+        let unreadable = "[keys]\nprefix = \"ctrl-a\"";
+        assert_eq!(prefix(unreadable).as_deref(), Some("C-b"));
+        assert_eq!(
+            told(&Config::check(unreadable.as_bytes())),
+            ["yagura.toml:2: `ctrl-a` is not a key; write it like `C-b`, or `none`"]
+        );
+    }
+
+    #[test]
     fn unknown_keys_are_named_and_change_nothing() {
         let text = "x = 1\n[font]\nweight = { a = [1] }\nsize = 18\n\
                     [y.z]\na = 1\n[[shell.profiles]]\nprogram = 'cmd'\nnmae = 'x'\n";
@@ -558,7 +587,10 @@ mod tests {
         let found: Vec<(usize, &str)> = unknown
             .iter()
             .map(|Unknown { at, what }| match what {
-                What::Setting(it) | What::Color(it) | What::Value { value: it, .. } => {
+                What::Setting(it)
+                | What::Color(it)
+                | What::Key(it)
+                | What::Value { value: it, .. } => {
                     (toml::line_of(text.as_bytes(), *at), &**it)
                 }
             })

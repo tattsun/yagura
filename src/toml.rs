@@ -78,6 +78,8 @@ pub enum What {
     /// A key that is no setting, with the tables it is in: `font.siez`.
     Setting(String),
     Color(String),
+    /// That should name a key of the keyboard (see `prefix::Chord`).
+    Key(String),
     /// Of a setting that only has the `known` ones.
     Value { value: String, known: &'static [&'static str] },
 }

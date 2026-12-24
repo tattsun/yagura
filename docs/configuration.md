@@ -32,8 +32,8 @@ it has the path of the file each time yagura reads it.
     the defaults.
   - A setting that does not exist, because of a typing error for example, is
     ignored, and the others apply. So is a color that cannot be read, or a value of
-    `tab_list` or `language` that is not in the tables below: the default applies
-    instead.
+    `tab_list`, `language` or `prefix` that is not as in the tables below: the
+    default applies instead.
 - The file has to be UTF-8 text.
 - Dates and times are the only part of TOML that is not supported. No setting
   uses them.
@@ -110,6 +110,12 @@ palette = [
 | `tab_list` | string | `"sidebar"` | Where the tabs are: `"sidebar"` (on the left, grouped by project) or `"top"`. A key switches between the two until the file changes next. |
 | `sidebar_width` | number | automatic | Width of the sidebar in logical pixels, kept between 10 and 60 characters. You can also drag its edge; the width you drag to is not saved. |
 | `language` | string | `"auto"` | The language of yagura's own text: `"en"` for English, `"ja"` for Japanese, or `"auto"`: Japanese if your system is in Japanese, otherwise English. |
+
+## `[keys]`
+
+| Setting | Type | Default | Meaning |
+|---|---|---|---|
+| `prefix` | string | `"C-b"` | The key before [the keys of tmux](../README.md#keys-of-tmux), written as in tmux: `C-` is Ctrl, `M-` is Alt (Option on macOS), and then a character or `Space`. For example `"C-a"` or `"C-Space"`. `"none"` turns these keys off, so that every key goes to the program as if they were not there. |
 
 ## `[agents]`
 
