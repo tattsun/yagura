@@ -261,7 +261,27 @@ impl Lang {
         }
     }
 
-    /// The same for one that is still in the list, or a project.
+    /// The same for a pane of the same tab.
+    pub fn move_to(self, side: Toward) -> &'static str {
+        match side {
+            Toward::Left => self.pick("move it to the left", "左へ移動"),
+            Toward::Right => self.pick("move it to the right", "右へ移動"),
+            Toward::Up => self.pick("move it above", "上へ移動"),
+            Toward::Down => self.pick("move it below", "下へ移動"),
+        }
+    }
+
+    /// The same if that is where the pane is already.
+    pub fn stay(self) -> &'static str {
+        self.pick("leave it there", "いまのまま")
+    }
+
+    /// The same for a pane over the list of tabs.
+    pub fn make_tab(self) -> &'static str {
+        self.pick("make it a tab", "独立したタブに")
+    }
+
+    /// The same for a tab that is still in the list, or a project.
     pub fn put_here(self) -> &'static str {
         self.pick("put it here", "ここに移動")
     }

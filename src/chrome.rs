@@ -175,6 +175,7 @@ impl TopTabs<'_> {
         let middle = bar.y + bar.h / 2.0;
         let start = |i: usize| bar.x + gap + i as f32 * each;
         let mut tabs = Vec::with_capacity(count);
+        c.picture.places.shown = (bar.x, bar.x + bar.w);
         for group in self.groups {
             c.picture.places.project(start(tabs.len()));
             for tab in &group.tabs {

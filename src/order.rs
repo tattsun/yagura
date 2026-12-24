@@ -104,6 +104,48 @@ fn shift<T>(things: &mut [T], from: usize, at: f32, spans: &[Span]) {
     }
 }
 
+/// Where a tab of `project` can go that is let go at `at`: to the nearest gap
+/// between two tabs of it. If it has none yet, that is between two projects.
+/// None if it is not known where they are.
+pub fn place_near<P: PartialEq>(
+    tabs: &[P],
+    project: &P,
+    at: f32,
+    tab_spans: &[Span],
+    project_spans: &[Span],
+) -> Option<usize> {
+    if tab_spans.len() != tabs.len() {
+        return None;
+    }
+    let first_of_project = |i: usize| i == 0 || tabs[i] != tabs[i - 1];
+    let mut gaps: Vec<(usize, f32)> = Vec::new();
+    if let Some(first) = tabs.iter().position(|p| p == project) {
+        let end = place_of_new(tabs, project);
+        gaps.extend((first..end).map(|i| (i, tab_spans[i].0)));
+        gaps.push((end, tab_spans[end - 1].1));
+    } else {
+        let firsts = (0..tabs.len()).filter(|&i| first_of_project(i));
+        gaps.extend(firsts.zip(project_spans).map(|(i, span)| (i, span.0)));
+        gaps.extend(project_spans.last().map(|span| (tabs.len(), span.1)));
+    }
+    let nearest = gaps.into_iter().min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs()));
+    nearest.map(|(place, _)| place)
+}
+
+/// Whether the tabs of every project are still next to each other with a tab of
+/// `project` at that place.
+pub fn belongs<P: PartialEq>(tabs: &[P], place: usize, project: &P) -> bool {
+    let before = place.checked_sub(1).and_then(|before| tabs.get(before));
+    let next = tabs.get(place);
+    if place > tabs.len() {
+        false
+    } else if tabs.contains(project) {
+        before == Some(project) || next == Some(project)
+    } else {
+        before.is_none() || before != next
+    }
+}
+
 /// The order that brings the tabs back to where they were before, as the places
 /// they have now. Tabs are given by their ids. Some may be gone by now.
 pub fn put_back(now: &[u64], before: &[u64]) -> Vec<usize> {
@@ -262,6 +304,38 @@ mod tests {
                 assert_eq!(seen.len(), 4, "{what:?} to {to}: {there}");
             }
         }
+    }
+
+    #[test]
+    fn a_pane_becomes_a_tab_where_it_is_let_go() {
+        let tabs = list("A1 A3 B1 B2 C1");
+        let heights = [30.0, 30.0, 30.0, 50.0, 30.0];
+        // A: 0 to 90, its tabs from 30 and 60. B: to 200, from 120 and 150. C: to 260.
+        let (of_tabs, of_projects) = spans(&tabs, &heights);
+        let near = |project: &str, at: f32| {
+            let tabs = projects(&tabs);
+            let place = place_near(&tabs, &project, at, &of_tabs, &of_projects).unwrap();
+            assert!(belongs(&tabs, place, &project), "{project} at {place}");
+            place
+        };
+        assert_eq!([0.0, 44.0, 46.0, 74.0, 76.0, 900.0].map(|at| near("A", at)), [0, 0, 1, 1, 2, 2]);
+        assert_eq!([-50.0, 134.0, 136.0, 174.0, 176.0].map(|at| near("B", at)), [2, 2, 3, 3, 4]);
+        // The first of its project goes between the others.
+        assert_eq!([-9.0, 44.0, 46.0, 144.0, 146.0, 231.0].map(|at| near("D", at)), [0, 0, 2, 2, 4, 5]);
+        assert_eq!(place_near(&projects(&tabs), &"A", 0.0, &[], &[]), None);
+        assert_eq!(place_near(&[], &"A", 0.0, &[], &[]), None);
+    }
+
+    #[test]
+    fn no_place_is_in_another_project() {
+        let tabs = list("A1 A2 B1 C1 C2");
+        let places = |project: &str| -> Vec<usize> {
+            (0..7).filter(|&place| belongs(&projects(&tabs), place, &project)).collect()
+        };
+        assert_eq!(places("A"), [0, 1, 2]);
+        assert_eq!(places("B"), [2, 3]);
+        assert_eq!(places("C"), [3, 4, 5]);
+        assert_eq!(places("D"), [0, 2, 3, 5]);
     }
 
     #[test]

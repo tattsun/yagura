@@ -87,6 +87,9 @@ macOS; [the README](README.md#keys) has the others.
 - **Dragging**, with the tabs in the sidebar and at the top. What runs goes on, and
   can still be scrolled back.
   - A tab onto each side of a pane, and into a tab with a zoomed pane.
+  - A pane by its name onto each side of another one, to the place it has already, and
+    onto the tabs. A click on the name only selects the pane, and the line between two
+    panes can be dragged right above a name.
   - Esc, letting go well outside of the window and going to another app leave everything
     as it was, the order of the tabs too. So does a place where a pane would be too
     small.

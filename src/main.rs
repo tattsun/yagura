@@ -804,8 +804,10 @@ struct WinState {
     mouse_capture: Option<MouseCapture>,
     /// Last cell a motion report was sent for, to send one per cell change.
     mouse_last_cell: Option<(u64, usize, usize)>,
-    /// What the user drags from the list of tabs.
+    /// What the user drags with the mouse.
     drag: Option<Drag>,
+    /// The pane whose name the mouse is on.
+    hovered: Option<u64>,
     last_ime_pos: Option<Rect>,
     frames: u32,
     frame_accum_ms: f32,
@@ -1427,6 +1429,7 @@ impl WinState {
     fn panes_moved(&mut self) {
         // The line that is dragged may be another one now, or none.
         self.resizing_split = None;
+        self.hovered = None;
         self.resize_sessions();
         self.after_pane_focus();
     }
@@ -1449,6 +1452,10 @@ impl WinState {
         // What the list goes back to does not have this one.
         self.abandon_drag();
         let at = order::place_of_new(&self.projects(), &&tab.project);
+        self.insert_tab(at, tab);
+    }
+
+    fn insert_tab(&mut self, at: usize, tab: Tab) {
         if !self.tabs.is_empty() && at <= self.active {
             self.active += 1;
         }
@@ -1457,15 +1464,20 @@ impl WinState {
         self.select_tab(at);
     }
 
-    /// Move the focused pane to a new tab.
-    fn break_pane(&mut self) {
-        let tab = &mut self.tabs[self.active];
-        let Some(pane) = tab.take_pane(tab.active_pane) else {
-            return;
+    /// Move a pane of the active tab to a new one, in that place of the list if it
+    /// may be there. Returns whether there was such a pane, and another one.
+    fn break_pane(&mut self, id: u64, place: Option<usize>) -> bool {
+        let Some(pane) = self.tabs[self.active].take_pane(id) else {
+            return false;
         };
         self.next_id += 1;
-        self.add_tab(Tab::new(self.next_id - 1, pane));
+        let tab = Tab::new(self.next_id - 1, pane);
+        match place.filter(|&at| order::belongs(&self.projects(), at, &&tab.project)) {
+            Some(at) => self.insert_tab(at, tab),
+            None => self.add_tab(tab),
+        }
         self.panes_moved();
+        true
     }
 
     /// Stop waiting for a key after the prefix, or for the number of a pane.
@@ -2457,7 +2469,9 @@ fn do_action(ws: &mut WinState, action: Action, proxy: &EventLoopProxy<UserEvent
                 }
             });
         }
-        Action::BreakPane => ws.break_pane(),
+        Action::BreakPane => {
+            ws.break_pane(ws.tabs[ws.active].active_pane, None);
+        }
         Action::Resize(toward, cells) => ws.change_layout(|tab, room| {
             tab.layout.move_edge(tab.active_pane, toward, cells, room);
         }),
@@ -2715,6 +2729,7 @@ impl ApplicationHandler<UserEvent> for App {
             mouse_capture: None,
             mouse_last_cell: None,
             drag: None,
+            hovered: None,
             last_ime_pos: None,
             frames: 0,
             frame_accum_ms: 0.0,
@@ -3349,8 +3364,13 @@ impl ApplicationHandler<UserEvent> for App {
                 } else {
                     ws.mouse_motion();
                     let modal = ws.switcher.is_some() || ws.pending_close.is_some();
-                    let icon = match ws.picture.hit(position.x, position.y) {
+                    let hit = ws.picture.hit(position.x, position.y);
+                    let icon = match hit {
                         _ if !modal && ws.on_sidebar_edge(position.x) => CursorIcon::ColResize,
+                        Some(Hit::PaneName(_)) if modal || ws.key_list.is_some() => {
+                            CursorIcon::Default
+                        }
+                        Some(Hit::PaneName(_)) => CursorIcon::Grab,
                         Some(Hit::Nothing | Hit::Popup | Hit::Tab(_) | Hit::Project(_)) => {
                             CursorIcon::Default
                         }
@@ -3363,8 +3383,13 @@ impl ApplicationHandler<UserEvent> for App {
                         },
                     };
                     ws.set_cursor(icon);
+                    ws.hover(match hit {
+                        Some(Hit::PaneName(id)) if icon == CursorIcon::Grab => Some(id),
+                        _ => None,
+                    });
                 }
             }
+            WindowEvent::CursorLeft { .. } => ws.hover(None),
             // While something is dragged, the other buttons do nothing.
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. }
                 if ws.carrying() && button != MouseButton::Left => {}
@@ -3426,6 +3451,7 @@ impl ApplicationHandler<UserEvent> for App {
                                     ws.grab(Held::Project(id));
                                 }
                             }
+                            Hit::PaneName(id) => ws.grab(Held::Pane(id)),
                             Hit::NewTab => ws.pick_shell(&self.proxy),
                             Hit::Waiting { tab, pane } => {
                                 ws.select_tab(tab);

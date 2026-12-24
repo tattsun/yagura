@@ -226,6 +226,30 @@ impl Layout {
         }
     }
 
+    /// The layout after a pane has gone to that side of another one. None if one
+    /// of them is not there.
+    pub fn moved(&self, id: u64, at: u64, side: Toward) -> Option<Layout> {
+        let mut layout = self.clone();
+        let pane = layout.break_out(id)?;
+        layout.insert(at, pane, side).then_some(layout)
+    }
+
+    /// Whether every pane is in the same place, whatever the sizes: the parts of
+    /// each split are the same, in the same order.
+    pub fn same_places(&self, other: &Layout) -> bool {
+        match (self, other) {
+            (Layout::Leaf(one), Layout::Leaf(other)) => one == other,
+            (Layout::Split { dir, .. }, Layout::Split { dir: also, .. }) if dir == also => {
+                let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+                self.parts(*dir, 0.0, &mut ours);
+                other.parts(*dir, 0.0, &mut theirs);
+                let mut pairs = ours.iter().zip(&theirs);
+                ours.len() == theirs.len() && pairs.all(|((a, _), (b, _))| a.same_places(b))
+            }
+            _ => false,
+        }
+    }
+
     /// Remove a leaf, collapsing its parent split. The last remaining leaf
     /// cannot be removed (returns false) — dropping the tab is the caller's
     /// job then.
@@ -704,6 +728,53 @@ mod tests {
             assert_eq!((part(1).w, part(3).h), (499.0, 299.0));
             assert!(!l.insert(99, Layout::Leaf(9), side));
         }
+    }
+
+    #[test]
+    fn a_pane_goes_to_another_place() {
+        use Toward::*;
+        // 1 | 2 | 3 side by side, and 4 below 3.
+        let l = three_and_one();
+        let to = |id, at, side| {
+            let moved = l.moved(id, at, side).unwrap();
+            (grid(&moved), moved.same_places(&l))
+        };
+        assert_eq!(
+            to(1, 4, Down),
+            (vec![(2, 0, 0, 100, 60), (3, 100, 0, 100, 30), (4, 100, 30, 100, 15), (1, 100, 45, 100, 15)], false)
+        );
+        assert_eq!(
+            to(3, 1, Up),
+            (vec![(3, 0, 0, 100, 30), (1, 0, 30, 100, 30), (2, 100, 0, 50, 60), (4, 150, 0, 50, 60)], false)
+        );
+        // To where it is already, also if that is on the other side of a split.
+        for (id, at, side) in [(1, 2, Left), (2, 1, Right), (4, 3, Down), (3, 4, Up)] {
+            assert!(to(id, at, side).1, "{id} to {at}, {side:?}");
+        }
+        for (id, at, side) in [(1, 2, Right), (2, 1, Left), (4, 3, Up), (2, 3, Left), (1, 2, Up)] {
+            assert!(!to(id, at, side).1, "{id} to {at}, {side:?}");
+        }
+        assert_eq!((l.moved(1, 1, Left), l.moved(9, 1, Left), l.moved(1, 9, Left)), (None, None, None));
+        assert_eq!(Layout::Leaf(1).moved(1, 1, Left), None);
+    }
+
+    /// Splits of the same direction are nested in one way or another.
+    #[test]
+    fn places_are_what_the_user_sees() {
+        let mut one = Layout::Leaf(1);
+        one.split(1, 2, SplitDir::SideBySide);
+        one.split(2, 3, SplitDir::SideBySide);
+        let mut other = Layout::Leaf(1);
+        other.split(1, 3, SplitDir::SideBySide);
+        other.split(1, 2, SplitDir::SideBySide);
+        assert!(one != other && one.same_places(&other));
+        other.swap(1, 3);
+        assert!(!one.same_places(&other));
+        assert!(!one.same_places(&Layout::Leaf(1)));
+        let mut stacked = Layout::Leaf(1);
+        stacked.split(1, 2, SplitDir::Stacked);
+        stacked.split(2, 3, SplitDir::Stacked);
+        assert!(!one.same_places(&stacked));
     }
 
     #[test]

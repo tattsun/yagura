@@ -1,7 +1,9 @@
-//! What the user drags with the mouse: a tab, or a project with all of its tabs.
+//! What the user drags with the mouse: a tab, a project with all of its tabs, or a
+//! pane by its name.
 //!
 //! In the list, tabs and projects trade places right away, see `order`. Over the
-//! panes a tab can be dropped to split one of them.
+//! panes a tab can be dropped to split one of them, and a pane to go next to
+//! another one. A pane in the list becomes a tab of its own.
 //!
 //! A tab is selected when the button goes down, because a click must not feel slow.
 //! But then only its own panes would be there to drop it on, so once it leaves the
@@ -17,13 +19,13 @@ use winit::window::CursorIcon;
 
 use super::WinState;
 use crate::agent::State;
-use crate::canvas::{Canvas, Font};
-use crate::lang::Hints;
+use crate::canvas::{Canvas, Font, Places};
+use crate::lang::{Hints, Lang};
 use crate::order::{self, Dragged};
 use crate::pane::{Layout, Recent, Rect, Room, Toward};
 use crate::sidebar::draw_state;
 use crate::term::TabId;
-use crate::theme::Theme;
+use crate::theme::{Theme, Tint};
 use crate::view::Areas;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,6 +33,7 @@ pub enum Held {
     Tab(TabId),
     /// The project of this tab.
     Project(TabId),
+    Pane(u64),
 }
 
 /// What letting go would do right now.
@@ -38,8 +41,12 @@ pub enum Held {
 pub enum Aim {
     /// It is where it goes already.
     InList,
+    /// A pane becomes a tab, before this one or after it.
+    Tab { next_to: TabId, after: bool },
     /// To that side of a pane.
     Pane { at: u64, side: Toward },
+    /// A pane is there already, on that side of another one or in its own place.
+    Stay { at: Option<(u64, Toward)> },
     /// Everything goes back to where it was. There may be a reason why it cannot
     /// be dropped here, and a side of a pane where it would have gone.
     Nowhere { why: Option<Refusal>, at: Option<(u64, Toward)> },
@@ -80,6 +87,9 @@ struct Before {
     order: Vec<TabId>,
     selected: TabId,
     recent: Recent,
+    /// The same for the panes of that tab.
+    pane: u64,
+    recent_panes: Recent,
 }
 
 /// How far the mouse may stray from the list while something is moved in it, also
@@ -140,20 +150,35 @@ fn half(pane: Rect, side: Toward) -> Rect {
     }
 }
 
-/// The layout of a tab after another one was dropped on that side of a pane, or
-/// what happens instead. This decides what is shown, and then what is done.
+/// What is dropped on a pane.
+enum Load<'a> {
+    /// All panes of another tab.
+    Tab(&'a Layout),
+    /// A pane of the same one.
+    Pane(u64),
+}
+
+/// The layout of a tab after something was dropped on that side of a pane, or what
+/// happens instead. This decides what is shown, and then what is done.
 fn landed(
     layout: &Layout,
-    held: &Layout,
+    held: Load,
     at: u64,
     side: Toward,
     room: &Room,
 ) -> Result<Layout, Aim> {
-    let mut landed = layout.clone();
-    if !landed.insert(at, held.clone(), side) {
-        return Err(NOWHERE);
+    let (landed, mut smaller) = match held {
+        Load::Tab(held) => {
+            let mut landed = layout.clone();
+            (landed.insert(at, held.clone(), side).then_some(landed), held.leaves())
+        }
+        Load::Pane(id) if id == at => return Err(Aim::Stay { at: None }),
+        Load::Pane(id) => (layout.moved(id, at, side), vec![id]),
+    };
+    let landed = landed.ok_or(NOWHERE)?;
+    if landed.same_places(layout) {
+        return Err(Aim::Stay { at: Some((at, side)) });
     }
-    let mut smaller = held.leaves();
     smaller.push(at);
     if !room.fits(&landed, &smaller) {
         return Err(Aim::Nowhere { why: Some(Refusal::NoRoom), at: Some((at, side)) });
@@ -164,15 +189,36 @@ fn landed(
 impl WinState {
     /// The button goes down on something that can be dragged.
     pub fn grab(&mut self, held: Held) {
+        let tab = &self.tabs[self.active];
+        // It may have ended since the last frame.
+        if matches!(held, Held::Pane(id) if tab.pane(id).is_none()) {
+            return;
+        }
         let before = Before {
             order: self.tabs.iter().map(|tab| tab.id).collect(),
-            selected: self.tabs[self.active].id,
+            selected: tab.id,
             recent: self.recent_tabs.clone(),
+            pane: tab.active_pane,
+            recent_panes: tab.recent_panes.clone(),
         };
         let stage = Stage::Pressed(self.mouse_pos.0, self.mouse_pos.1);
-        self.drag = Some(Drag { held, stage, in_list: true, aim: Aim::InList, before });
-        if let Held::Tab(id) = held {
-            self.select_tab_id(id);
+        let (in_list, aim) = match held {
+            Held::Tab(_) | Held::Project(_) => (true, Aim::InList),
+            Held::Pane(_) => (false, Aim::Stay { at: None }),
+        };
+        self.drag = Some(Drag { held, stage, in_list, aim, before });
+        match held {
+            Held::Tab(id) => self.select_tab_id(id),
+            Held::Project(_) => {}
+            Held::Pane(id) => self.focus_pane(id),
+        }
+    }
+
+    /// The mouse is on the name of this pane now.
+    pub fn hover(&mut self, pane: Option<u64>) {
+        if pane != self.hovered {
+            self.hovered = pane;
+            self.window.request_redraw();
         }
     }
 
@@ -211,36 +257,42 @@ impl WinState {
             && (x - from_x).hypot(y - from_y) > some_way
         {
             drag.stage = Stage::Moving;
+            self.hovered = None;
             self.window.request_redraw();
         }
         if drag.stage != Stage::Moving {
             return;
         }
         let (held, was_in_list, last) = (drag.held, drag.in_list, drag.aim);
-        let in_list = self.near_list(was_in_list);
+        let in_list = self.near_list(held, was_in_list);
         if in_list != was_in_list {
             self.drag.as_mut().expect("it was just there").in_list = in_list;
             match held {
                 Held::Tab(id) if in_list => self.select_tab_id(id),
-                _ => self.put_back(),
+                Held::Tab(_) | Held::Project(_) => self.put_back(),
+                Held::Pane(_) => {}
             }
         }
         // The list stays where it is while another tab is selected for a while.
         self.scroll.held = !in_list;
-        let aim = if in_list { Aim::InList } else { self.aim(held, last) };
+        let aim = match held {
+            Held::Pane(id) if in_list => self.aim_in_list(id),
+            _ if in_list => Aim::InList,
+            _ => self.aim(held, last),
+        };
         self.drag.as_mut().expect("it was just there").aim = aim;
         self.arrange_list();
         self.set_cursor(match aim {
             Aim::Nowhere { .. } => CursorIcon::NoDrop,
             _ => CursorIcon::Grabbing,
         });
-        if !in_list {
+        if aim != Aim::InList {
             // The name of what is held goes along with the mouse.
             self.window.request_redraw();
         }
     }
 
-    fn near_list(&self, was: bool) -> bool {
+    fn near_list(&self, held: Held, was: bool) -> bool {
         let (w, h) = self.gfx.size();
         let list = if self.sidebar_on {
             // Below it is the line at the bottom, where a hand easily gets to.
@@ -249,12 +301,37 @@ impl WinState {
             let h = self.areas().top.map_or(0.0, |top| top.h);
             Rect { x: 0.0, y: 0.0, w, h }
         };
-        let stray = if was { self.gfx.metrics().px(STRAY) } else { 0.0 };
+        // For what trades places in it. Outside of the window, a pane goes nowhere.
+        let trades = !matches!(held, Held::Pane(_));
+        let stray = if was && trades { self.gfx.metrics().px(STRAY) } else { 0.0 };
         holds(grown(list, stray), self.mouse())
     }
 
     fn mouse(&self) -> (f32, f32) {
         (self.mouse_pos.0 as f32, self.mouse_pos.1 as f32)
+    }
+
+    /// Where the mouse is along the list.
+    fn along_list(&self) -> f32 {
+        let (x, y) = self.mouse();
+        if self.sidebar_on { y } else { x }
+    }
+
+    /// Where a pane goes that is let go in the list.
+    fn aim_in_list(&self, id: u64) -> Aim {
+        let tab = &self.tabs[self.active];
+        let Some(pane) = tab.pane(id).filter(|_| tab.panes.len() > 1) else { return NOWHERE };
+        let (tabs, project) = (self.projects(), &pane.seen.project);
+        let places = &self.picture.places;
+        let at = self.along_list();
+        match order::place_near(&tabs, &project, at, &places.tabs, &places.projects) {
+            Some(place) => {
+                // Next to one of its own project, if there is one.
+                let after = place > 0 && (tabs[place - 1] == project || !tabs.contains(&project));
+                Aim::Tab { next_to: self.tabs[place - usize::from(after)].id, after }
+            }
+            None => NOWHERE,
+        }
     }
 
     /// What letting go over the panes would do. `last` is what it was before.
@@ -264,16 +341,19 @@ impl WinState {
             return NOWHERE;
         }
         let tab = &self.tabs[self.active];
-        let held = match held {
+        let load = match held {
             Held::Project(_) => return refused(Refusal::Project),
             Held::Tab(id) if id == tab.id => return refused(Refusal::Itself),
-            Held::Tab(id) => self.tabs.iter().find(|tab| tab.id == id),
+            Held::Tab(id) => match self.tab_index(id) {
+                Some(index) => Load::Tab(&self.tabs[index].layout),
+                None => return NOWHERE,
+            },
+            Held::Pane(id) => Load::Pane(id),
         };
-        let Some(held) = held else { return NOWHERE };
         let last = match last {
             Aim::Pane { at, side } => Some((at, side)),
-            Aim::Nowhere { at, .. } => at,
-            Aim::InList => None,
+            Aim::Stay { at } | Aim::Nowhere { at, .. } => at,
+            Aim::InList | Aim::Tab { .. } => None,
         };
         // The edge around the panes belongs to the nearest one.
         let area = self.content_rect();
@@ -286,28 +366,34 @@ impl WinState {
         let Some((at, part)) = under else { return NOWHERE };
         let last = last.filter(|(id, _)| *id == at).map(|(_, side)| side);
         let side = side_of(part, (x, y), last);
-        match landed(&tab.layout, &held.layout, at, side, &self.room()) {
+        match landed(&tab.layout, load, at, side, &self.room()) {
             Ok(_) => Aim::Pane { at, side },
             Err(instead) => instead,
         }
     }
 
     /// Bring what is dragged in the list to where the mouse is, as far as it is
-    /// known where the others are.
+    /// known where the others are. The list may also have moved below the mouse.
     pub fn arrange_list(&mut self) {
         let Some(drag) = self.drag.as_ref().filter(|drag| drag.in_list) else { return };
         // The settings may have put the list somewhere else.
-        if drag.stage != Stage::Moving || !self.near_list(true) {
+        if drag.stage != Stage::Moving || !self.near_list(drag.held, true) {
             return;
         }
-        let (Held::Tab(id) | Held::Project(id)) = drag.held;
-        let Some(tab) = self.tab_index(id) else { return };
         let dragged = match drag.held {
-            Held::Tab(_) => Dragged::Tab(tab),
-            Held::Project(_) => Dragged::Project(tab),
+            Held::Tab(id) => self.tab_index(id).map(Dragged::Tab),
+            Held::Project(id) => self.tab_index(id).map(Dragged::Project),
+            Held::Pane(id) => {
+                let (last, aim) = (drag.aim, self.aim_in_list(id));
+                if last != NOWHERE && aim != last {
+                    self.drag.as_mut().expect("it was just there").aim = aim;
+                    self.window.request_redraw();
+                }
+                None
+            }
         };
-        let (x, y) = self.mouse();
-        let at = if self.sidebar_on { y } else { x };
+        let Some(dragged) = dragged else { return };
+        let at = self.along_list();
         let places = &self.picture.places;
         let order = order::drag(&self.projects(), dragged, at, &places.tabs, &places.projects);
         if let Some(order) = order {
@@ -315,10 +401,11 @@ impl WinState {
         }
     }
 
-    /// Put the tabs back in the order they had, and select the one that was.
+    /// Put the tabs back in the order they had, and select what was.
     fn put_back(&mut self) {
         let Some(Drag { before, .. }) = &self.drag else { return };
         let (selected, mut recent) = (before.selected, before.recent.clone());
+        let (pane, mut recent_panes) = (before.pane, before.recent_panes.clone());
         let now: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
         let order = order::put_back(&now, &before.order);
         if !order.is_sorted() {
@@ -328,6 +415,13 @@ impl WinState {
         recent.keep(&now);
         recent.forget(self.tabs[self.active].id);
         self.recent_tabs = recent;
+        let tab = &mut self.tabs[self.active];
+        if tab.id == selected && tab.pane(pane).is_some() {
+            recent_panes.keep(&tab.layout.leaves());
+            tab.active_pane = pane;
+            tab.recent_panes = recent_panes;
+            self.after_pane_focus();
+        }
         self.window.request_redraw();
     }
 
@@ -335,12 +429,18 @@ impl WinState {
     pub fn cancel_drag(&mut self) {
         if self.carrying() {
             self.put_back();
-            self.scroll.held = false;
-            self.set_cursor(CursorIcon::Default);
+            self.let_go();
         }
         if let Some(drag) = &mut self.drag {
             drag.stage = Stage::Over;
         }
+    }
+
+    fn let_go(&mut self) {
+        self.scroll.held = false;
+        self.hovered = None;
+        self.set_cursor(CursorIcon::Default);
+        self.window.request_redraw();
     }
 
     /// The same if the button may never come up.
@@ -352,11 +452,17 @@ impl WinState {
     /// Things may be somewhere else now, or gone.
     pub fn unaim(&mut self) {
         let Some(drag) = &mut self.drag else { return };
-        let (Held::Tab(id) | Held::Project(id)) = drag.held;
-        if !drag.in_list {
+        if drag.aim != Aim::InList {
             drag.aim = NOWHERE;
         }
-        if self.tab_index(id).is_none() {
+        let there = match drag.held {
+            Held::Tab(id) | Held::Project(id) => self.tab_index(id).is_some(),
+            Held::Pane(id) => {
+                let tab = &self.tabs[self.active];
+                tab.pane(id).is_some() && tab.panes.len() > 1
+            }
+        };
+        if !there {
             self.cancel_drag();
         }
         self.window.request_redraw();
@@ -369,17 +475,35 @@ impl WinState {
             return;
         }
         let done = match self.drag.as_ref().map(|drag| (drag.held, drag.aim)) {
-            Some((_, Aim::InList)) => true,
+            Some((_, Aim::InList | Aim::Stay { .. })) => true,
             Some((Held::Tab(id), Aim::Pane { at, side })) => self.join_tab(id, at, side),
+            Some((Held::Pane(id), Aim::Pane { at, side })) => self.move_pane(id, at, side),
+            Some((Held::Pane(id), Aim::Tab { next_to, after })) => {
+                let place = self.tab_index(next_to).map(|index| index + usize::from(after));
+                self.drag = None;
+                self.break_pane(id, place)
+            }
             _ => false,
         };
         if !done {
             self.cancel_drag();
         }
         self.drag = None;
-        self.scroll.held = false;
-        self.set_cursor(CursorIcon::Default);
-        self.window.request_redraw();
+        self.let_go();
+    }
+
+    /// Move a pane of the selected tab to that side of another one. Returns whether
+    /// that was possible.
+    fn move_pane(&mut self, id: u64, at: u64, side: Toward) -> bool {
+        let layout = &self.tabs[self.active].layout;
+        let Ok(layout) = landed(layout, Load::Pane(id), at, side, &self.room()) else {
+            return false;
+        };
+        self.change_layout(|tab, _| {
+            tab.layout = layout;
+            tab.focus_pane(id);
+        });
+        true
     }
 
     /// Move all panes of a tab into the selected one, to that side of a pane.
@@ -389,7 +513,8 @@ impl WinState {
             return false;
         };
         let layout = &self.tabs[self.active].layout;
-        let Ok(layout) = landed(layout, &self.tabs[from].layout, at, side, &self.room()) else {
+        let held = Load::Tab(&self.tabs[from].layout);
+        let Ok(layout) = landed(layout, held, at, side, &self.room()) else {
             return false;
         };
         let held = self.tabs.remove(from);
@@ -410,10 +535,12 @@ impl WinState {
 
     /// For the line at the bottom.
     pub fn drag_hints(&self) -> Hints {
-        let aim = self.drag.as_ref().map_or(NOWHERE, |drag| drag.aim);
-        self.lang.drag_hints(match aim {
+        let Some(drag) = &self.drag else { return Hints::new() };
+        self.lang.drag_hints(match drag.aim {
             Aim::InList => Ok(self.lang.put_here()),
-            Aim::Pane { side, .. } => Ok(self.lang.split_to(side)),
+            Aim::Tab { .. } => Ok(self.lang.make_tab()),
+            Aim::Pane { side, .. } => Ok(drag.held.to_side(side, self.lang)),
+            Aim::Stay { .. } => Ok(self.lang.stay()),
             Aim::Nowhere { why, .. } => Err(why),
         })
     }
@@ -427,26 +554,36 @@ impl WinState {
                 let held = self.tabs.iter().find(|tab| tab.id == id);
                 held.is_some_and(|tab| tab.project == self.tabs[index].project)
             }
+            Held::Pane(_) => false,
         })
+    }
+
+    /// The same for a pane.
+    pub fn is_pane_gone(&self, id: u64) -> bool {
+        let moving = self.drag.as_ref().filter(|drag| drag.stage == Stage::Moving);
+        moving.is_some_and(|drag| drag.held == Held::Pane(id))
     }
 
     /// What is drawn over everything else for it.
     pub fn carried(&self) -> Option<Carried> {
-        let drag = self.drag.as_ref().filter(|drag| drag.stage == Stage::Moving && !drag.in_list)?;
-        let (Held::Tab(id) | Held::Project(id)) = drag.held;
-        let tab = self.tabs.iter().find(|tab| tab.id == id)?;
-        let (name, state) = match drag.held {
-            Held::Tab(_) => (self.name_in_list(tab), tab.state()),
-            Held::Project(_) => (tab.project.name(), State::Idle),
+        let drag = self.drag.as_ref().filter(|drag| drag.stage == Stage::Moving)?;
+        if drag.aim == Aim::InList {
+            return None;
+        }
+        let tab = |id: TabId| self.tabs.iter().find(|tab| tab.id == id);
+        let pane = |id: u64| self.tabs[self.active].pane(id);
+        let (name, state, color) = match drag.held {
+            Held::Tab(id) => tab(id).map(|tab| (self.name_in_list(tab), tab.state(), tab.color()))?,
+            Held::Project(id) => tab(id).map(|tab| (tab.project.name(), State::Idle, tab.color()))?,
+            Held::Pane(id) => pane(id).map(|pane| (pane.row_name(), pane.state, pane.seen.color))?,
         };
-        let zone = |at: u64, side: Toward, text: &'static str| {
-            let (parts, _) = self.active_layout();
-            let (_, part) = parts.into_iter().find(|(id, _)| *id == at)?;
-            Some((half(self.frames().frame(part), side), text))
-        };
+        let ((parts, _), frames) = (self.active_layout(), self.frames());
+        let part = |id: u64| parts.iter().find(|(other, _)| *other == id).map(|(_, part)| *part);
+        let zone = |at: u64, side, text| Some((half(frames.frame(part(at)?), side), text));
         let zone = match drag.aim {
-            Aim::InList => None,
-            Aim::Pane { at, side } => zone(at, side, self.lang.split_to(side)),
+            Aim::InList | Aim::Tab { .. } | Aim::Stay { at: None } => None,
+            Aim::Pane { at, side } => zone(at, side, drag.held.to_side(side, self.lang)),
+            Aim::Stay { at: Some((at, side)) } => zone(at, side, self.lang.stay()),
             Aim::Nowhere { why, at } => why.and_then(|why| {
                 let text = self.lang.refusal(why);
                 match at {
@@ -455,9 +592,54 @@ impl WinState {
                 }
             }),
         };
-        let fits = !matches!(drag.aim, Aim::Nowhere { .. });
+        let trace = match drag.held {
+            Held::Pane(id) => part(id).map(|part| frames.text(part)),
+            Held::Tab(_) | Held::Project(_) => None,
+        };
+        let gap = match (drag.held, drag.aim) {
+            (Held::Pane(id), Aim::Tab { next_to, after }) => {
+                let own = tab(next_to)?.project == pane(id)?.seen.project;
+                Some(Gap { tab: self.tab_index(next_to)?, after, own })
+            }
+            _ => None,
+        };
+        let fits = matches!(drag.aim, Aim::Pane { .. } | Aim::Tab { .. });
         let nowhere = matches!(drag.aim, Aim::Nowhere { at: None, .. });
-        Some(Carried { at: self.mouse(), name, state, color: tab.color(), zone, fits, nowhere })
+        Some(Carried { at: self.mouse(), name, state, color, trace, zone, gap, fits, nowhere })
+    }
+}
+
+impl Held {
+    /// What dropping it on that side of a pane does.
+    fn to_side(self, side: Toward, lang: Lang) -> &'static str {
+        match self {
+            Held::Pane(_) => lang.move_to(side),
+            Held::Tab(_) | Held::Project(_) => lang.split_to(side),
+        }
+    }
+}
+
+/// A place in the list, next to one of the tabs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Gap {
+    tab: usize,
+    after: bool,
+    /// That tab is of the same project.
+    own: bool,
+}
+
+impl Gap {
+    /// Where it is along the list. If that is not in view, at the end it is behind.
+    fn at(&self, places: &Places) -> Option<f32> {
+        let (start, end) = *places.tabs.get(self.tab)?;
+        let at = match (self.after, self.own) {
+            (true, _) => end,
+            (false, true) => start,
+            // Before the name of the first project.
+            (false, false) => places.projects.first()?.0,
+        };
+        let (from, to) = places.shown;
+        Some(at.min(to).max(from))
     }
 }
 
@@ -470,9 +652,13 @@ pub struct Carried {
     pub state: State,
     /// Of its project.
     pub color: usize,
+    /// The terminal of a pane that is still there until it is let go.
+    pub trace: Option<Rect>,
     /// Where it goes, and what that does or why it does not go there.
     pub zone: Option<(Rect, &'static str)>,
-    /// Whether it can be dropped here.
+    /// The same in the list.
+    pub gap: Option<Gap>,
+    /// Whether letting go changes anything.
     pub fits: bool,
     /// There is no such place at all, whichever pane the mouse is on.
     pub nowhere: bool,
@@ -480,16 +666,22 @@ pub struct Carried {
 
 impl Carried {
     pub fn draw(&self, areas: &Areas, theme: &Theme, c: &mut Canvas) {
+        let tint = theme.project(self.color);
+        c.next_layer();
+        if let Some(terminal) = self.trace {
+            c.veil(terminal, theme.bg, 0.6, 0.0);
+        }
         if let Some((zone, text)) = self.zone {
-            c.next_layer();
-            self.draw_zone(zone, text, theme, c);
+            self.draw_zone(zone, text, tint, theme, c);
+        }
+        if let Some(at) = self.gap.and_then(|gap| gap.at(&c.picture.places)) {
+            draw_gap(at, areas, tint, theme, c);
         }
         c.next_layer();
-        self.draw_name(areas.popups(), theme, c);
+        self.draw_name(areas.popups(), tint, theme, c);
     }
 
-    fn draw_zone(&self, zone: Rect, text: &str, theme: &Theme, c: &mut Canvas) {
-        let tint = theme.project(self.color);
+    fn draw_zone(&self, zone: Rect, text: &str, tint: &Tint, theme: &Theme, c: &mut Canvas) {
         // Inside of the frame of the pane, if it is not too small for that.
         let inset = c.px(8.0).min(zone.w * 0.1).min(zone.h * 0.1).round();
         let zone = grown(zone, -inset);
@@ -522,8 +714,7 @@ impl Carried {
 
     /// The name next to the mouse, where it does not hide what the mouse is on, nor
     /// the line at the bottom.
-    fn draw_name(&self, room: Rect, theme: &Theme, c: &mut Canvas) {
-        let tint = theme.project(self.color);
+    fn draw_name(&self, room: Rect, tint: &Tint, theme: &Theme, c: &mut Canvas) {
         let (padding, h) = (c.px(13.0), c.px(34.0));
         let mark_w = if self.state == State::Idle { 0.0 } else { c.px(21.0) };
         let most = c.px(252.0).min(room.w * 0.6) - 2.0 * padding - mark_w;
@@ -551,6 +742,26 @@ impl Carried {
         draw_state(self.state, left + c.px(5.5), middle, None, tint, theme, c);
         c.text(&self.name, Font::NORMAL, ink, left + mark_w, middle, name_w + 1.0);
     }
+}
+
+/// A line between two tabs, where another one goes.
+fn draw_gap(at: f32, areas: &Areas, tint: &Tint, theme: &Theme, c: &mut Canvas) {
+    let (line, around, end) = (c.px(3.0), c.px(2.0), c.px(6.0));
+    let along = |thick: f32| (at - thick / 2.0).round();
+    let line_at = |thick: f32| match (areas.sidebar, areas.top) {
+        (Some(list), _) => {
+            Rect { x: list.x + end, y: along(thick), w: list.w - 2.0 * end, h: thick }
+        }
+        (None, top) => {
+            let bar = top.unwrap_or(areas.window);
+            let edge = c.m.px(3.0);
+            Rect { x: along(thick).max(bar.x), y: bar.y + edge, w: thick, h: bar.h - 2.0 * edge }
+        }
+    };
+    // The selected tab next to it may have the same color.
+    let (behind, front) = (line_at(line + 2.0 * around), line_at(line));
+    c.fill(behind, theme.sidebar);
+    c.round(front, tint.color, line / 2.0);
 }
 
 #[cfg(test)]
@@ -678,7 +889,7 @@ mod tests {
             let (tab, held) = (dice.layout(1, panes), dice.layout(100, others));
             let room = room(300.0 + dice.below(2200) as f32, 150.0 + dice.below(1300) as f32);
             let (at, side) = (1 + dice.below(panes as usize) as u64, SIDES[dice.below(4)]);
-            match landed(&tab, &held, at, side, &room) {
+            match landed(&tab, Load::Tab(&held), at, side, &room) {
                 Err(instead) => {
                     let at = Some((at, side));
                     assert_eq!(instead, Aim::Nowhere { why: Some(Refusal::NoRoom), at });
@@ -709,7 +920,60 @@ mod tests {
     #[test]
     fn a_pane_that_is_gone_is_no_place() {
         let (tab, held) = (Layout::Leaf(1), Layout::Leaf(2));
-        assert_eq!(landed(&tab, &held, 9, Toward::Left, &room(900.0, 700.0)), Err(NOWHERE));
+        for load in [Load::Tab(&held), Load::Pane(1), Load::Pane(3)] {
+            assert_eq!(landed(&tab, load, 9, Toward::Left, &room(900.0, 700.0)), Err(NOWHERE));
+        }
+    }
+
+    #[test]
+    fn a_pane_goes_anywhere_in_its_tab() {
+        let mut dice = Dice(11);
+        let (mut done, mut stayed, mut refused) = (0, 0, 0);
+        for _ in 0..3000 {
+            let panes = 2 + dice.below(6) as u64;
+            let tab = dice.layout(1, panes);
+            let room = room(300.0 + dice.below(2200) as f32, 150.0 + dice.below(1300) as f32);
+            let mut any = || 1 + dice.below(panes as usize) as u64;
+            let (id, at) = (any(), any());
+            let side = SIDES[dice.below(4)];
+            match landed(&tab, Load::Pane(id), at, side, &room) {
+                Ok(layout) => {
+                    done += 1;
+                    let mut ids = layout.leaves();
+                    ids.sort();
+                    assert!(ids.into_iter().eq(1..=panes));
+                    check_places(&layout, &room);
+                    assert!(id != at && !layout.same_places(&tab));
+                    assert!(room.fits(&layout, &[id, at]));
+                    // It has gone there, and is there now.
+                    let again = landed(&layout, Load::Pane(id), at, side, &room);
+                    assert_eq!(again, Err(Aim::Stay { at: Some((at, side)) }));
+                }
+                Err(Aim::Stay { at: place }) => {
+                    stayed += 1;
+                    assert_eq!(place.is_none(), id == at);
+                }
+                Err(instead) => {
+                    let at = Some((at, side));
+                    assert_eq!(instead, Aim::Nowhere { why: Some(Refusal::NoRoom), at });
+                    refused += 1;
+                }
+            }
+        }
+        assert!(done > 300 && stayed > 300 && refused > 300, "{done}, {stayed}, {refused}");
+    }
+
+    #[test]
+    fn the_line_in_the_list_stays_in_view() {
+        let places = Places {
+            tabs: vec![(30.0, 60.0), (60.0, 90.0), (120.0, 150.0)],
+            projects: vec![(0.0, 90.0), (90.0, 150.0)],
+            shown: (20.0, 100.0),
+        };
+        let at = |tab, after, own| Gap { tab, after, own }.at(&places);
+        assert_eq!((at(0, true, true), at(1, false, true)), (Some(60.0), Some(60.0)));
+        assert_eq!((at(0, false, false), at(2, true, true)), (Some(20.0), Some(100.0)));
+        assert_eq!(at(3, true, true), None);
     }
 
     #[test]
@@ -728,12 +992,15 @@ mod tests {
                                 name: "とても長い名前のタブ and more of it".into(),
                                 state: State::Working,
                                 color: 1,
+                                trace: Some(half(area, Toward::Left)),
                                 zone: Some((half(area, Toward::Right), text)),
+                                gap: Some(Gap { tab: 0, after: true, own: true }),
                                 fits,
                                 nowhere: !fits,
                             };
                             let areas = Areas::of((area.w, area.h), None, 0, &metrics(scale));
                             let picture = draw(w, h, scale, |_, theme, c| {
+                                c.picture.places.tab(0.0, 90.0);
                                 carried.draw(&areas, theme, c);
                             });
                             check(&picture, w.max(80.0), scale);
