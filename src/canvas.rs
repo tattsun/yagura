@@ -6,7 +6,7 @@ use crate::color::Rgb;
 use crate::keys::Rows;
 use crate::order::Span;
 use crate::pane::Rect;
-use crate::theme::to_linear;
+use crate::theme::{mix, to_linear};
 
 /// The lengths in the design are for text this large.
 const DESIGN_FONT_PX: f32 = 13.0;
@@ -209,12 +209,14 @@ pub struct Canvas<'a> {
     /// Labels, clicks and what turns are cut off outside. Shapes are not: draw
     /// over what sticks out.
     pub clip: Option<Rect>,
+    /// Everything is so much closer to this color, as if it were half gone.
+    pub fade: Option<(Rgb, f32)>,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(m: Metrics, measure: &'a mut dyn Measure) -> Self {
         let picture = Picture { layers: vec![Layer::default()], ..Picture::default() };
-        Self { m, picture, measure, clip: None }
+        Self { m, picture, measure, clip: None, fade: None }
     }
 
     /// Everything from here on is in front of what there is.
@@ -234,8 +236,12 @@ impl<'a> Canvas<'a> {
         self.measure.width(text, font)
     }
 
+    fn faded(&self, color: Rgb) -> Rgb {
+        self.fade.map_or(color, |(toward, part)| mix(color, toward, part))
+    }
+
     fn shape(&mut self, rect: Rect, color: Rgb, opacity: f32, kind: Kind, form: [f32; 3]) {
-        let [r, g, b] = color.map(to_linear);
+        let [r, g, b] = self.faded(color).map(to_linear);
         let [radius, one, other] = form;
         let Rect { x, y, w, h } = rect;
         self.layer()
@@ -249,6 +255,11 @@ impl<'a> Canvas<'a> {
 
     pub fn round(&mut self, rect: Rect, color: Rgb, radius: f32) {
         self.shape(rect, color, 1.0, Kind::Box, [radius, 0.0, 0.0]);
+    }
+
+    /// A color that what is behind it shows through.
+    pub fn veil(&mut self, rect: Rect, color: Rgb, opacity: f32, radius: f32) {
+        self.shape(rect, color, opacity, Kind::Box, [radius, 0.0, 0.0]);
     }
 
     /// Light or a shadow around a rectangle, `reach` wide.
@@ -265,6 +276,17 @@ impl<'a> Canvas<'a> {
     /// A line around the inside of a rectangle. In pieces, because one shape
     /// would have the GPU look at every pixel inside of it too.
     pub fn frame(&mut self, rect: Rect, color: Rgb, line: f32, radius: f32) {
+        self.outline(rect, color, line, radius, None);
+    }
+
+    /// The same as a broken line.
+    pub fn dashes(&mut self, rect: Rect, color: Rgb, line: f32, radius: f32) {
+        let dash = (self.px(5.0).max(2.0), self.px(3.0).max(2.0));
+        self.outline(rect, color, line, radius, Some(dash));
+    }
+
+    /// `dash` is how long a piece of the line is, and the gap after it.
+    fn outline(&mut self, rect: Rect, color: Rgb, line: f32, radius: f32, dash: Option<(f32, f32)>) {
         let Rect { x, y, w, h } = rect;
         let r = radius.min(w / 2.0).min(h / 2.0).round();
         let (right, bottom) = (x + w, y + h);
@@ -274,8 +296,26 @@ impl<'a> Canvas<'a> {
             (x, y + r, line, h - 2.0 * r),
             (right - line, y + r, line, h - 2.0 * r),
         ] {
-            if w > 0.0 && h > 0.0 {
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            let Some((dash, gap)) = dash else {
                 self.fill(Rect { x, y, w, h }, color);
+                continue;
+            };
+            // From one corner to the other, with a piece of the line at each.
+            let len = w.max(h);
+            let count = ((len + gap) / (dash + gap)).round().max(1.0);
+            let step = (len + gap) / count;
+            for i in 0..count as usize {
+                let start = (i as f32 * step).round();
+                let end = ((i + 1) as f32 * step - gap).round().min(len);
+                let piece = if w > h {
+                    Rect { x: x + start, y, w: end - start, h }
+                } else {
+                    Rect { x, y: y + start, w, h: end - start }
+                };
+                self.fill(piece, color);
             }
         }
         // Each turned towards its circle's middle: left or right, up or down.
@@ -340,7 +380,7 @@ impl<'a> Canvas<'a> {
         if text.is_empty() || width < self.m.cell.0 {
             return;
         }
-        let clip = self.clip;
+        let (clip, color) = (self.clip, self.faded(color));
         let text = text.to_string();
         self.layer().labels.push(Label { text, font, color, x, middle, width, cut, clip });
     }
@@ -401,6 +441,7 @@ pub mod tests {
             let mut canvas = Canvas::new(metrics(1.0), &mut measure);
             let rect = Rect { x: 10.0, y: 20.0, w, h };
             canvas.frame(rect, [0; 3], 2.0, 8.0);
+            canvas.dashes(rect, [0; 3], 2.0, 8.0);
             for [x, y, w, h, ..] in &canvas.picture.layers[0].shapes {
                 assert!(*x >= rect.x && *y >= rect.y, "{w} by {h} at {x}, {y}");
                 assert!(x + w <= rect.x + rect.w && y + h <= rect.y + rect.h);

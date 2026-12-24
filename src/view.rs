@@ -15,6 +15,7 @@ use crate::agent::{self, State};
 use crate::canvas::{Canvas, Font, Hit, Measure, Metrics, Picture};
 use crate::chrome::{BAR, Input, List, ListRow, Notice, Question, StatusLine, TopTabs, WaitingNote};
 use crate::config::Message;
+use crate::drag::Carried;
 use crate::frames::{self, Framed, Frames};
 use crate::keys::{Guide, Key, KeyList};
 use crate::lang::{Closing, Hints};
@@ -46,7 +47,7 @@ pub struct Areas {
 
 impl Areas {
     /// `notice` is how many lines it has.
-    fn of(size: (f32, f32), sidebar: Option<f32>, notice: usize, m: &Metrics) -> Self {
+    pub fn of(size: (f32, f32), sidebar: Option<f32>, notice: usize, m: &Metrics) -> Self {
         let window = Rect { x: 0.0, y: 0.0, w: size.0, h: size.1 };
         let bar = m.px(BAR).min((size.1 / 4.0).round());
         let status = Rect { y: size.1 - bar, h: bar, ..window };
@@ -76,7 +77,7 @@ impl Areas {
 
     /// For what is open over everything else. The line at the bottom says what
     /// can be done with it.
-    fn popups(&self) -> Rect {
+    pub fn popups(&self) -> Rect {
         Rect { h: self.status.y, ..self.window }
     }
 }
@@ -94,6 +95,7 @@ pub struct Words {
     list: Option<List>,
     key_list: Option<KeyList>,
     question: Option<Question>,
+    carried: Option<Carried>,
     preedit: Option<String>,
 }
 
@@ -266,6 +268,7 @@ impl WinState {
             }),
             activity: pane.activity.clone(),
             selected: index == self.active,
+            gone: self.is_gone(index),
         }
     }
 
@@ -371,7 +374,9 @@ impl WinState {
 
     /// What can be done with what is open right now.
     fn hints(&self) -> Hints {
-        if self.pending_close.is_some() {
+        if self.carrying() {
+            self.drag_hints()
+        } else if self.pending_close.is_some() {
             // The buttons say it.
             Hints::new()
         } else if self.renaming.is_some() {
@@ -509,6 +514,7 @@ impl WinState {
                 cancel: self.lang.cancel_button(),
                 close: self.lang.close_button(),
             }),
+            carried: self.carried(),
             preedit: self.preedit.clone().filter(|_| !elsewhere),
         }
     }
@@ -627,6 +633,9 @@ impl Words {
         if let Some(question) = &self.question {
             c.next_layer();
             question.draw(areas.window, theme, &mut c);
+        }
+        if let Some(carried) = &self.carried {
+            carried.draw(areas, theme, &mut c);
         }
         c.picture
     }

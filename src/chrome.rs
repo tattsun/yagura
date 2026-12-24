@@ -8,7 +8,7 @@ use crate::color::Rgb;
 use crate::keys::{caps_width, draw_caps};
 use crate::lang::Hints;
 use crate::pane::Rect;
-use crate::sidebar::{Group, TabRow, draw_state};
+use crate::sidebar::{Group, TabRow, draw_state, fade};
 use crate::theme::{Theme, Tint};
 
 const RADIUS: f32 = 7.0;
@@ -113,17 +113,20 @@ impl StatusLine {
     }
 }
 
-/// Keys and what they do, in a line that ends at `right`. If they are wider than
-/// `room`, those before the last one are left out first. Returns how much of the
-/// line they take, with a gap before them.
+/// Keys and what they do, in a line that ends at `right`. One without a key is
+/// only something to say. If they are wider than `room`, those before the last one
+/// are left out first. Returns how much of the line they take, with a gap before
+/// them.
 fn draw_hints(hints: &Hints, right: f32, room: f32, middle: f32, tint: &Tint, c: &mut Canvas) -> f32 {
-    let (gap, space) = (c.px(18.0), c.px(6.0));
+    let gap = c.px(18.0);
+    // The width of a key is with the space after it.
     let mut shown: Vec<(&str, f32, &str, f32)> = Vec::new();
     for (key, does) in hints {
-        shown.push((key, c.width(key, Font::BOLD), does, c.width(does, Font::NORMAL)));
+        let key_w = if key.is_empty() { 0.0 } else { c.width(key, Font::BOLD) + c.px(6.0) };
+        shown.push((key, key_w, does, c.width(does, Font::NORMAL)));
     }
     let width = |shown: &[(&str, f32, &str, f32)]| -> f32 {
-        shown.iter().map(|(_, key_w, _, does_w)| key_w + space + does_w + gap).sum()
+        shown.iter().map(|(_, key_w, _, does_w)| key_w + does_w + gap).sum()
     };
     while !shown.is_empty() && width(&shown) - gap > room {
         shown.remove(shown.len().saturating_sub(2));
@@ -132,7 +135,7 @@ fn draw_hints(hints: &Hints, right: f32, room: f32, middle: f32, tint: &Tint, c:
     let mut x = right - taken + gap;
     for (key, key_w, does, does_w) in shown {
         c.text(key, Font::BOLD, tint.ink, x, middle, key_w + 1.0);
-        x += key_w + space;
+        x += key_w;
         c.text(does, Font::NORMAL, tint.ink, x, middle, does_w + 1.0);
         x += does_w + gap;
     }
@@ -189,6 +192,7 @@ impl TopTabs<'_> {
                 h: bar.h - c.px(8.0),
             };
             self.draw_tab(pill, middle, tab, theme.project(color), theme, c);
+            c.fade = None;
         }
         let x = start(count);
         let button = Rect { x, w: button_w, ..bar };
@@ -206,6 +210,10 @@ impl TopTabs<'_> {
         theme: &Theme,
         c: &mut Canvas,
     ) {
+        if tab.gone {
+            fade(theme, c);
+            c.dashes(pill, tint.color, c.m.thin(), c.px(RADIUS));
+        }
         if tab.selected {
             c.round(pill, tint.color, c.px(RADIUS));
         }
@@ -644,6 +652,7 @@ pub mod tests {
             time: "2m".into(),
             activity: String::new(),
             selected: index == 1,
+            gone: index == 2,
         }
     }
 

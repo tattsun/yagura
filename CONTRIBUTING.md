@@ -84,6 +84,14 @@ macOS; [the README](README.md#keys) has the others.
 - **Tabs**: ⌘T starts in the same directory; ⌘W, ⌘1–9, ⌘{ and ⌘}, clicking,
   dragging. `exit` closes the tab, and in the last tab, yagura.
 - **Panes**: ⌘D, ⌘⇧D, ⌘[ and ⌘], ⌘⌥ with an arrow, dragging the line between.
+- **Dragging**, with the tabs in the sidebar and at the top. What runs goes on, and
+  can still be scrolled back.
+  - A tab onto each side of a pane, and into a tab with a zoomed pane.
+  - Esc, letting go well outside of the window and going to another app leave everything
+    as it was, the order of the tabs too. So does a place where a pane would be too
+    small.
+  - While you hold something, let it end (`sleep 5; exit`), or save the settings. With
+    the button down, but before you move, press a key: nothing is dragged any more.
 - **Keys of tmux**: Ctrl+B and each key of [the table](README.md#keys-of-tmux).
   - In `cat -v`, Ctrl+B twice shows `^B` once, and Ctrl+B with a key that means
     nothing shows nothing.
