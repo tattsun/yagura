@@ -3,6 +3,7 @@
 //! so where things end up can be tested. `gfx` puts it on the screen.
 
 use crate::color::Rgb;
+use crate::keys::Rows;
 use crate::order::Span;
 use crate::pane::Rect;
 use crate::theme::to_linear;
@@ -180,6 +181,8 @@ pub struct Picture {
     /// The last one that has the point is on top.
     pub hits: Vec<(Rect, Hit)>,
     pub places: Places,
+    /// Of the list of keys, if it is open.
+    pub rows: Rows,
     /// Where text is typed, for the window of the input method.
     pub caret: Option<Rect>,
     /// Something in it turns.

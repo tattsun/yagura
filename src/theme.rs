@@ -58,6 +58,9 @@ pub struct Theme {
     pub line: Rgb,
     pub text: Rgb,
     pub soft_text: Rgb,
+    /// Of a key, drawn as on a keyboard, and its name.
+    pub key: Rgb,
+    pub key_ink: Rgb,
     /// Of the card of an agent that waits, with text on it as in `Tint`.
     pub amber: Rgb,
     pub amber_ink: Rgb,
@@ -76,6 +79,8 @@ impl Theme {
         let panel = mix(bg, fg, 0.07);
         let behind = [bg, sidebar, panel];
         let dark = luminance(bg) < 0.18;
+        // So that the background can be the color of its name.
+        let key = readable(mix(fg, bg, 0.12), &[bg], 5.5);
         Self {
             dark,
             bg,
@@ -84,6 +89,8 @@ impl Theme {
             line: mix(bg, fg, 0.21),
             text: readable(fg, &behind, TEXT),
             soft_text: readable(mix(bg, fg, 0.65), &behind, TEXT),
+            key,
+            key_ink: readable(bg, &[key], TEXT),
             amber: AMBER,
             amber_ink: [0x2c, 0x1a, 0x00],
             amber_soft_ink: [0x5a, 0x3a, 0x08],
@@ -191,6 +198,7 @@ mod tests {
                     assert!(contrast(mark, on) >= MARK, "{mark:?} on {on:?}");
                 }
             }
+            assert!(contrast(t.key_ink, t.key) >= TEXT);
             assert!(contrast(t.amber_ink, t.amber) >= 7.0);
             assert!(contrast(t.amber_soft_ink, t.amber) >= TEXT);
         }

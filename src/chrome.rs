@@ -5,6 +5,8 @@
 use crate::agent::State;
 use crate::canvas::{Canvas, Cut, Font, Hit};
 use crate::color::Rgb;
+use crate::keys::{caps_width, draw_caps};
+use crate::lang::Hints;
 use crate::pane::Rect;
 use crate::sidebar::{Group, TabRow, draw_state};
 use crate::theme::{Theme, Tint};
@@ -29,6 +31,8 @@ pub struct WaitingNote {
 pub struct Input {
     pub label: String,
     pub text: String,
+    /// What there is to say about it, behind it.
+    pub note: Option<&'static str>,
 }
 
 /// The line at the bottom: where the user is, and what the agents do.
@@ -40,8 +44,10 @@ pub struct StatusLine {
     pub waiting: Option<WaitingNote>,
     /// In place of all that.
     pub input: Option<Input>,
-    /// What yagura waits for, and what can be done about it. The rest stays.
-    pub mode: Option<(String, String)>,
+    /// What yagura waits for.
+    pub mode: Option<String>,
+    /// What can be done right now, in place of what the agents do.
+    pub hints: Hints,
 }
 
 impl StatusLine {
@@ -64,10 +70,15 @@ impl StatusLine {
 
         if let Some(input) = &self.input {
             left = first(&input.label, tint.ink, tint.color, left, c);
-            draw_input(&input.text, left + padding, middle, right - padding, tint.ink, c);
+            right -= draw_hints(&self.hints, right - padding, (right - left) * 0.6, middle, tint, c);
+            let mut x = left + padding;
+            x += draw_input(&input.text, x, middle, right - padding, tint.ink, c) + c.px(8.0);
+            if let Some(note) = input.note.filter(|_| x < right - padding) {
+                c.text(note, Font::NORMAL, tint.soft_ink, x, middle, right - padding - x);
+            }
             return;
         }
-        if let Some((mode, _)) = &self.mode {
+        if let Some(mode) = &self.mode {
             left = first(mode, tint.ink, tint.color, left, c);
         }
         left = first(&self.project, tint.pale, tint.pale_ink, left, c);
@@ -87,21 +98,50 @@ impl StatusLine {
             c.text(text, Font::BOLD, theme.amber_ink, x, middle, text_w - mark_w + 1.0);
             right -= w;
         }
-        let end = self.mode.as_ref().map_or(&self.agents, |(_, hint)| hint);
-        let end_w = c.width(end, Font::NORMAL);
-        if !end.is_empty() && end_w + 2.0 * padding <= right - left {
-            c.text(end, Font::NORMAL, tint.ink, right - padding - end_w, middle, end_w + 1.0);
-            right -= end_w + 2.0 * padding;
+        right -= draw_hints(&self.hints, right - padding, right - left - 2.0 * padding, middle, tint, c);
+        let agents_w = c.width(&self.agents, Font::NORMAL);
+        if self.hints.is_empty() && agents_w > 0.0 && agents_w + 2.0 * padding <= right - left {
+            let x = right - padding - agents_w;
+            c.text(&self.agents, Font::NORMAL, tint.ink, x, middle, agents_w + 1.0);
+            right -= agents_w + padding;
         }
-        let x = left + padding;
+        let (x, right) = (left + padding, right - padding);
         // The end of a path says more than its beginning.
-        c.text_cut(&self.path, Font::NORMAL, tint.ink, x, middle, right - x - padding, Cut::Start);
+        if right - x >= c.width(&self.path, Font::NORMAL).min(8.0 * c.m.cell.0) {
+            c.text_cut(&self.path, Font::NORMAL, tint.ink, x, middle, right - x, Cut::Start);
+        }
     }
 }
 
+/// Keys and what they do, in a line that ends at `right`. If they are wider than
+/// `room`, those before the last one are left out first. Returns how much of the
+/// line they take, with a gap before them.
+fn draw_hints(hints: &Hints, right: f32, room: f32, middle: f32, tint: &Tint, c: &mut Canvas) -> f32 {
+    let (gap, space) = (c.px(18.0), c.px(6.0));
+    let mut shown: Vec<(&str, f32, &str, f32)> = Vec::new();
+    for (key, does) in hints {
+        shown.push((key, c.width(key, Font::BOLD), does, c.width(does, Font::NORMAL)));
+    }
+    let width = |shown: &[(&str, f32, &str, f32)]| -> f32 {
+        shown.iter().map(|(_, key_w, _, does_w)| key_w + space + does_w + gap).sum()
+    };
+    while !shown.is_empty() && width(&shown) - gap > room {
+        shown.remove(shown.len().saturating_sub(2));
+    }
+    let taken = width(&shown);
+    let mut x = right - taken + gap;
+    for (key, key_w, does, does_w) in shown {
+        c.text(key, Font::BOLD, tint.ink, x, middle, key_w + 1.0);
+        x += key_w + space;
+        c.text(does, Font::NORMAL, tint.ink, x, middle, does_w + 1.0);
+        x += does_w + gap;
+    }
+    taken
+}
+
 /// Text that is being typed, with a cursor at its end. The end is what stays in
-/// view.
-fn draw_input(text: &str, x: f32, middle: f32, right: f32, ink: Rgb, c: &mut Canvas) {
+/// view. Returns how wide it is with the cursor.
+fn draw_input(text: &str, x: f32, middle: f32, right: f32, ink: Rgb, c: &mut Canvas) -> f32 {
     let caret_w = (c.m.cell.0 * 0.9).round();
     let room = (right - x - caret_w - 2.0).max(0.0);
     let w = c.width(text, Font::NORMAL).min(room);
@@ -111,6 +151,7 @@ fn draw_input(text: &str, x: f32, middle: f32, right: f32, ink: Rgb, c: &mut Can
         Rect { x: (x + w + 1.0).round(), y: (middle - h / 2.0).round(), w: caret_w, h };
     c.fill(caret, ink);
     c.picture.caret = Some(caret);
+    caret.x + caret.w - x
 }
 
 /// The tabs in a row at the top.
@@ -221,26 +262,27 @@ impl TopTabs<'_> {
 }
 
 /// A rectangle over everything else.
-fn panel(rect: Rect, theme: &Theme, c: &mut Canvas) {
+pub fn panel(rect: Rect, theme: &Theme, c: &mut Canvas) {
     c.glow(rect, [0; 3], 0.45, c.px(30.0));
     c.round(rect, theme.panel, c.px(9.0));
     c.frame(rect, theme.line, c.m.thin(), c.px(9.0));
     c.click(rect, Hit::Popup);
 }
 
-/// A list to choose from, or only to read.
+/// A list to choose from.
 #[derive(Clone, PartialEq, Debug)]
 pub struct List {
     pub title: String,
     /// What the user has typed to find something in it.
-    pub query: Option<String>,
+    pub query: String,
     pub rows: Vec<ListRow>,
+    /// What it says if there are no rows.
+    pub nothing: &'static str,
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct ListRow {
-    /// A number or a key.
-    pub key: String,
+    pub number: String,
     pub text: String,
     pub detail: String,
     pub state: State,
@@ -261,7 +303,8 @@ impl List {
 
     pub fn draw(&self, window: Rect, tint: &Tint, theme: &Theme, c: &mut Canvas) {
         let w = (window.w * 0.6).clamp(c.px(300.0), c.px(620.0)).min(window.w - c.px(16.0));
-        let h = c.px(LIST_HEAD) + self.rows.len() as f32 * c.px(LIST_ROW) + c.px(8.0);
+        let rows = self.rows.len().max(1);
+        let h = c.px(LIST_HEAD) + rows as f32 * c.px(LIST_ROW) + c.px(8.0);
         let rect = Rect {
             x: (window.x + (window.w - w) / 2.0).round(),
             y: window.y + c.px(24.0).min(((window.h - h) / 2.0).max(0.0)).round(),
@@ -272,21 +315,17 @@ impl List {
         let padding = c.px(16.0).min(w * 0.05).round();
         let (left, right) = (rect.x + padding, rect.x + rect.w - padding);
         let middle = rect.y + c.px(LIST_HEAD / 2.0);
-        match &self.query {
-            Some(query) => {
-                let mut x = left;
-                if !self.title.is_empty() {
-                    let title_w = c.width(&self.title, Font::BOLD).min(w / 2.0);
-                    c.text(&self.title, Font::BOLD, tint.text, x, middle, title_w + 1.0);
-                    x += title_w + c.px(12.0);
-                }
-                draw_input(query, x, middle, right, theme.text, c);
-            }
-            None => c.text(&self.title, Font::BOLD, tint.text, left, middle, right - left),
-        }
+        let title_w = c.width(&self.title, Font::BOLD).min(w / 2.0);
+        c.text(&self.title, Font::BOLD, tint.text, left, middle, title_w + 1.0);
+        draw_input(&self.query, left + title_w + c.px(12.0), middle, right, theme.text, c);
         let line = Rect { x: rect.x, y: rect.y + c.px(LIST_HEAD - 4.0), w: rect.w, h: c.m.thin() };
         c.fill(line, theme.line);
-        let keys_w = self.rows.iter().map(|row| c.width(&row.key, Font::BOLD)).fold(0.0, f32::max);
+        if self.rows.is_empty() {
+            let middle = rect.y + c.px(LIST_HEAD + LIST_ROW / 2.0);
+            c.text(self.nothing, Font::NORMAL, theme.soft_text, left, middle, right - left);
+        }
+        let numbers = self.rows.iter().map(|row| c.width(&row.number, Font::BOLD));
+        let numbers_w = numbers.fold(0.0, f32::max);
         for (i, row) in self.rows.iter().enumerate() {
             let place = Rect {
                 x: rect.x + c.px(5.0),
@@ -295,7 +334,7 @@ impl List {
                 h: c.px(LIST_ROW),
             };
             c.click(Rect { x: rect.x, w: rect.w, ..place }, Hit::Choice(i));
-            row.draw(place, (left, right), keys_w, tint, theme, c);
+            row.draw(place, (left, right), numbers_w, tint, theme, c);
         }
     }
 }
@@ -305,7 +344,7 @@ impl ListRow {
         &self,
         place: Rect,
         (left, right): (f32, f32),
-        keys_w: f32,
+        numbers_w: f32,
         tint: &Tint,
         theme: &Theme,
         c: &mut Canvas,
@@ -317,8 +356,12 @@ impl ListRow {
         let ink = self.selected.then_some(own.ink);
         let middle = place.y + place.h / 2.0;
         let mut x = left;
-        c.text(&self.key, Font::BOLD, ink.unwrap_or(theme.text), x, middle, keys_w + 1.0);
-        x += keys_w + c.px(12.0);
+        let font = if self.selected { Font::BOLD } else { Font::NORMAL };
+        // To the right, as in the sidebar.
+        let number_x = x + numbers_w - c.width(&self.number, font);
+        let number_ink = if self.selected { own.soft_ink } else { theme.soft_text };
+        c.text(&self.number, font, number_ink, number_x, middle, numbers_w + 1.0);
+        x += numbers_w + c.px(12.0);
         if self.color.is_some() {
             draw_state(self.state, x + c.px(6.0), middle, ink, own, theme, c);
             x += c.px(22.0);
@@ -330,7 +373,7 @@ impl ListRow {
             c.text(&self.detail, Font::SMALL, color, right - detail_w, middle, detail_w + 1.0);
             room -= detail_w + c.px(10.0);
         }
-        c.text(&self.text, Font::NORMAL, ink.unwrap_or(theme.text), x, middle, room);
+        c.text(&self.text, font, ink.unwrap_or(theme.text), x, middle, room);
     }
 }
 
@@ -338,8 +381,9 @@ impl ListRow {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Question {
     pub text: String,
-    pub cancel: &'static str,
-    pub close: &'static str,
+    /// The answers: a key, and what it does.
+    pub cancel: (&'static str, &'static str),
+    pub close: (&'static str, &'static str),
 }
 
 impl Question {
@@ -368,20 +412,29 @@ impl Question {
         let top = rect.y + rect.h - c.px(16.0 + 30.0);
         let mut right = rect.x + rect.w - padding;
         let most = (inner - c.px(10.0)) / 2.0;
-        for (label, closes) in [(self.close, true), (self.cancel, false)] {
-            let text_w = c.width(label, Font::BOLD);
-            let button_w = (text_w + c.px(28.0)).min(most).round();
+        for ((key, label), closes) in [(self.close, true), (self.cancel, false)] {
+            let (label_w, key_w) = (c.width(label, Font::BOLD), caps_width(key, c));
+            let (side, gap) = (c.px(12.0), c.px(8.0));
+            // In a small window the keys go first.
+            let keyed = 2.0 * side + key_w + gap + label_w <= most;
+            let text_w = if keyed { key_w + gap + label_w } else { label_w };
+            let button_w = (text_w + 2.0 * side).min(most).round();
             let button = Rect { x: right - button_w, y: top, w: button_w, h: c.px(30.0) };
-            let (color, ink) =
-                if closes { (theme.text, theme.panel) } else { (theme.line, theme.text) };
-            if closes {
-                c.round(button, color, c.px(6.0));
+            let middle = button.y + button.h / 2.0;
+            let ink = if closes {
+                c.round(button, theme.key, c.px(6.0));
+                theme.key_ink
             } else {
-                c.frame(button, color, c.m.thin(), c.px(6.0));
+                c.frame(button, theme.line, c.m.thin(), c.px(6.0));
+                theme.text
+            };
+            let mut x = button.x + ((button_w - text_w) / 2.0).max(c.px(6.0));
+            let end = button.x + button_w - c.px(6.0);
+            if keyed {
+                draw_caps(key, x, middle, end, theme, c);
+                x += key_w + gap;
             }
-            let room = button_w - c.px(12.0);
-            let x = button.x + ((button_w - text_w) / 2.0).max(c.px(6.0));
-            c.text(label, Font::BOLD, ink, x, button.y + button.h / 2.0, room.min(text_w + 1.0));
+            c.text(label, Font::BOLD, ink, x, middle, (end - x).min(label_w + 1.0));
             c.click(button, Hit::Confirm(closes));
             right = button.x - c.px(10.0);
         }
@@ -424,17 +477,19 @@ impl Notice {
 }
 
 /// Breaks a text into lines: at spaces, and between characters of scripts that
-/// have none, but not before a mark that closes something.
+/// have none, but not where something is quoted before its first character or
+/// after its last one.
 fn wrap(text: &str, font: Font, width: f32, c: &mut Canvas) -> Vec<String> {
+    let opens = |c: char| "「『（【".contains(c);
     let closes = |c: char| "。、，．？！」』）】…".contains(c);
+    // From here on, most characters are Chinese, Japanese or Korean.
+    let free = |c: char| c >= '\u{2e80}';
     let mut pieces: Vec<String> = Vec::new();
     let mut last = ' ';
     for ch in text.chars() {
-        let new = last == ' ' && ch != ' ' || !ch.is_ascii() && !closes(ch) && last != '“';
+        let between = (free(last) || free(ch)) && !opens(last) && !closes(ch);
         match pieces.last_mut() {
-            Some(piece) if !(new || !last.is_ascii() && ch.is_ascii() && ch != ' ') => {
-                piece.push(ch);
-            }
+            Some(piece) if ch == ' ' || last != ' ' && !between => piece.push(ch),
             _ => pieces.push(ch.to_string()),
         }
         last = ch;
@@ -465,16 +520,17 @@ fn wrap(text: &str, font: Font, width: f32, c: &mut Canvas) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::canvas::tests::{Monospace, metrics};
     use crate::canvas::{Label, Measure, Picture};
     use crate::color::Palette;
+    use crate::lang::Lang;
 
-    const SIZES: [(f32, f32); 6] =
+    pub const SIZES: [(f32, f32); 6] =
         [(1100.0, 750.0), (2560.0, 1400.0), (640.0, 400.0), (300.0, 200.0), (150.0, 90.0), (60.0, 40.0)];
 
-    fn draw(w: f32, h: f32, scale: f32, what: impl Fn(Rect, &Theme, &mut Canvas)) -> Picture {
+    pub fn draw(w: f32, h: f32, scale: f32, what: impl Fn(Rect, &Theme, &mut Canvas)) -> Picture {
         let theme = Theme::new(&Palette::default());
         let m = metrics(scale);
         let mut measure = Monospace(m.font_px);
@@ -488,7 +544,7 @@ mod tests {
     }
 
     /// Labels of one line do not run into each other or out of the window.
-    fn check(picture: &Picture, w: f32, scale: f32) {
+    pub fn check(picture: &Picture, w: f32, scale: f32) {
         for layer in &picture.layers {
             for (i, a) in layer.labels.iter().enumerate() {
                 assert!(a.x >= -1.0 && right_of(a, scale) <= w * scale + 1.0, "{a:?} in {w}");
@@ -508,6 +564,7 @@ mod tests {
             waiting: None,
             input: None,
             mode: None,
+            hints: Hints::new(),
         }
     }
 
@@ -518,14 +575,18 @@ mod tests {
             hit: Hit::MoreWaiting,
             texts: vec![long.clone(), "3 waiting".into(), "3".into()],
         };
-        let input = |text: &str| Some(Input { label: "Search:".into(), text: text.into() });
+        let input = |text: &str| {
+            Some(Input { label: "Search:".into(), text: text.into(), note: Some("no match") })
+        };
+        let hints = || Lang::En.search_hints();
         for line in [
             status(),
             StatusLine { project: long.clone(), path: long.clone(), ..status() },
             StatusLine { waiting: Some(note.clone()), ..status() },
-            StatusLine { mode: Some(("Ctrl+B".into(), "Esc to cancel".into())), ..status() },
-            StatusLine { input: input(""), ..status() },
-            StatusLine { input: input(&long), waiting: Some(note), ..status() },
+            StatusLine { mode: Some("Ctrl+B".into()), hints: Lang::Ja.prefix_hints(), ..status() },
+            StatusLine { hints: Lang::En.copy_hints(), ..status() },
+            StatusLine { input: input(""), hints: hints(), ..status() },
+            StatusLine { input: input(&long), waiting: Some(note), hints: hints(), ..status() },
         ] {
             for (w, _) in SIZES {
                 for scale in [1.0, 1.5, 2.0] {
@@ -556,9 +617,23 @@ mod tests {
             shown(1100.0),
             ["harbor", "Split the settings 2 min", "2 working, 1 done", "~/src/harbor"]
         );
-        assert_eq!(shown(420.0), ["harbor", "1 waiting", "2 working, 1 done", "~/src/harbor"]);
+        assert_eq!(shown(420.0), ["harbor", "1 waiting", "2 working, 1 done"]);
         assert_eq!(shown(320.0), ["harbor", "1 waiting", "~/src/harbor"]);
         assert_eq!(shown(150.0), ["harbor", "1"]);
+    }
+
+    #[test]
+    fn the_way_out_stays_the_longest() {
+        let line = StatusLine { hints: Lang::En.copy_hints(), ..status() };
+        let shown = |w: f32| -> Vec<String> {
+            let picture =
+                draw(w, BAR, 1.0, |bar, theme, c| line.draw(bar, theme.project(0), c, theme));
+            let bold = picture.layers[0].labels.iter().filter(|label| label.font.bold);
+            bold.map(|label| label.text.clone()).skip(1).collect()
+        };
+        assert_eq!(shown(1100.0), ["Space", "Enter", "/", "n", "Esc"]);
+        assert_eq!(shown(420.0), ["Space", "Enter", "Esc"]);
+        assert_eq!(shown(200.0), ["Esc"]);
     }
 
     fn row(index: usize, state: State) -> TabRow {
@@ -606,7 +681,7 @@ mod tests {
     fn popups_fit_every_window() {
         let long = "Find the slow query. 遅い問い合わせを探す。".repeat(12);
         let row = |i: usize| ListRow {
-            key: i.to_string(),
+            number: i.to_string(),
             text: if i == 2 { long.clone() } else { "Retry uploads".into() },
             detail: "harbor".into(),
             state: State::Working,
@@ -619,8 +694,9 @@ mod tests {
                     let rows = List::room(window.h, &c.m).min(12);
                     let list = List {
                         title: "Shell".into(),
-                        query: Some("up".into()),
+                        query: "up".into(),
                         rows: (0..rows).map(row).collect(),
+                        nothing: "Nothing found",
                     };
                     list.draw(window, theme.project(0), theme, c);
                 });
@@ -632,9 +708,8 @@ mod tests {
                     check(&picture, w, scale);
                 }
                 let picture = draw(w, h, scale, |window, theme, c| {
-                    let question =
-                        Question { text: long.clone(), cancel: "Esc  Cancel", close: "Enter  Close" };
-                    question.draw(window, theme, c);
+                    let (cancel, close) = (Lang::Ja.cancel_button(), Lang::Ja.close_button());
+                    Question { text: long.clone(), cancel, close }.draw(window, theme, c);
                 });
                 for answer in [true, false] {
                     let button =
@@ -663,5 +738,8 @@ mod tests {
         assert_eq!(wrap("これを閉じる。"), ["これを閉じ", "る。"]);
         assert_eq!(wrap("五文字です。"), ["五文字で", "す。"]);
         assert_eq!(wrap("「vim」を閉じる"), ["「vim」を", "閉じる"]);
+        assert_eq!(wrap("タブの「vim」を"), ["タブの", "「vim」を"]);
+        assert_eq!(wrap("the “ab” it"), ["the “ab”", "it"]);
+        assert_eq!(wrap("abcdé fghé"), ["abcdé", "fghé"]);
     }
 }

@@ -23,6 +23,9 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use crate::pane::{Arrangement, SplitDir, Toward};
 use crate::toml::{self, FromToml, Item, Unknown, What};
 
+/// How long after the prefix the keys are shown.
+const HESITATION: Duration = Duration::from_millis(250);
+
 /// For how long an arrow can follow another without the prefix (tmux's
 /// `repeat-time`).
 const REPEAT: Duration = Duration::from_millis(500);
@@ -299,7 +302,6 @@ impl Chord {
     }
 }
 
-/// As in the settings.
 impl Chord {
     /// As it is written on the keys: "Ctrl+B".
     pub fn label(&self) -> String {
@@ -314,6 +316,7 @@ impl Chord {
     }
 }
 
+/// As in the settings.
 impl fmt::Display for Chord {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(if self.ctrl { "C-" } else { "" })?;
@@ -352,8 +355,8 @@ impl FromToml for Setting {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum State {
     Idle,
-    /// The prefix was pressed.
-    Waiting,
+    /// The prefix was pressed, at that time.
+    Waiting(Instant),
     /// An action was done that may be repeated without the prefix until then.
     Repeating(Instant),
 }
@@ -386,25 +389,32 @@ impl Prefix {
 
     /// Whether the next key is for yagura.
     pub fn waiting(&self) -> bool {
-        self.state == State::Waiting
+        matches!(self.state, State::Waiting(_))
     }
 
-    /// The same, but it only has to be if it is an arrow.
+    /// Whether the user has waited long enough for the keys to be shown. Those who
+    /// know them would only see something flash over their text.
+    pub fn hesitates(&self, now: Instant) -> bool {
+        matches!(self.state, State::Waiting(since) if now >= since + HESITATION)
+    }
+
+    /// The next key is only for yagura if it is an arrow.
     pub fn repeating(&self) -> bool {
         matches!(self.state, State::Repeating(_))
     }
 
-    /// When `expire` has something to do.
-    pub fn deadline(&self) -> Option<Instant> {
+    /// When `expire` or `hesitates` has something new.
+    pub fn deadline(&self, now: Instant) -> Option<Instant> {
         match self.state {
             State::Repeating(until) => Some(until),
-            _ => None,
+            State::Waiting(since) => Some(since + HESITATION).filter(|at| *at > now),
+            State::Idle => None,
         }
     }
 
     /// Returns whether it is too late to repeat an action, once.
     pub fn expire(&mut self, now: Instant) -> bool {
-        let over = self.deadline().is_some_and(|until| now >= until);
+        let over = matches!(self.state, State::Repeating(until) if now >= until);
         if over {
             self.state = State::Idle;
         }
@@ -446,16 +456,16 @@ impl Prefix {
         let chord = self.chord.filter(|chord| chord.is(press));
         let action = press.action();
         let outcome = match (self.state, chord, action) {
-            (State::Waiting, Some(chord), _) => Outcome::Send(chord),
-            (State::Waiting, None, Some(action)) => Outcome::Do(action),
+            (State::Waiting(_), Some(chord), _) => Outcome::Send(chord),
+            (State::Waiting(_), None, Some(action)) => Outcome::Do(action),
             // A dead key that is no key of ours: the next one completes it.
-            (State::Waiting, None, None) if matches!(press.key, Key::Dead(_)) => {
+            (State::Waiting(_), None, None) if matches!(press.key, Key::Dead(_)) => {
                 return Outcome::Drop;
             }
-            (State::Waiting, None, None) => Outcome::Drop,
+            (State::Waiting(_), None, None) => Outcome::Drop,
             (State::Repeating(_), None, Some(action)) if action.repeats() => Outcome::Do(action),
             (_, Some(_), _) if free => {
-                self.state = State::Waiting;
+                self.state = State::Waiting(now);
                 self.held = Some((press.physical, None));
                 return Outcome::Drop;
             }
@@ -530,8 +540,8 @@ mod tests {
         assert_eq!(prefix.press(&typed("c"), true, now), Outcome::Pass, "only one");
         // It waits for as long as it takes.
         prefix.press(&ctrl_b(), true, now);
-        assert_eq!(prefix.deadline(), None);
         let later = now + Duration::from_secs(3600);
+        assert_eq!(prefix.deadline(later), None);
         assert_eq!(prefix.press(&typed("x"), true, later), Outcome::Do(Action::ClosePane));
     }
 
@@ -706,7 +716,7 @@ mod tests {
         assert!(prefix.repeating() && !prefix.waiting());
         // Each one starts the time anew.
         assert_eq!(prefix.press(&up(), true, ms(499)), resize);
-        assert_eq!(prefix.deadline(), Some(ms(999)));
+        assert_eq!(prefix.deadline(ms(600)), Some(ms(999)));
         let left = named(NamedKey::ArrowLeft, NONE);
         assert_eq!(prefix.press(&left, true, ms(998)), Outcome::Do(Action::Focus(Toward::Left)));
         assert!(!prefix.expire(ms(1400)));
@@ -734,6 +744,20 @@ mod tests {
         assert_eq!(prefix.press(&ctrl_b(), true, now), Outcome::Drop);
         assert!(prefix.waiting());
         assert_eq!(prefix.press(&typed("c"), true, now), Outcome::Do(Action::NewTab));
+    }
+
+    #[test]
+    fn the_keys_are_shown_to_those_who_wait() {
+        let (mut prefix, start) = (prefix(), Instant::now());
+        prefix.press(&ctrl_b(), true, start);
+        assert!(!prefix.hesitates(start));
+        assert_eq!(prefix.deadline(start), Some(start + HESITATION));
+        let later = start + HESITATION;
+        assert!(prefix.hesitates(later));
+        assert_eq!(prefix.deadline(later), None, "nothing more to wait for");
+        assert!(!prefix.expire(later) && prefix.waiting());
+        prefix.press(&typed("c"), true, later);
+        assert!(!prefix.hesitates(later));
     }
 
     #[test]
