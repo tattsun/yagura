@@ -163,6 +163,9 @@ Good to know:
   name of the project, and the whole project moves. Click a tab with the middle
   button to close it, and drag the edge of the sidebar or the line between two panes.
   In a program that uses the mouse itself, hold <kbd>Shift</kbd> to select text.
+- **Panes with the mouse**: drag a tab onto a pane to put it next to that pane, on the
+  side that the mouse is nearest to. You see where it goes before you let go.
+  <kbd>Esc</kbd>, or letting go anywhere else, leaves everything as it was.
 - These keys cannot be changed.
 
 ### Keys of tmux

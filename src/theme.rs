@@ -45,6 +45,13 @@ pub struct Tint {
     pub pale_ink: Rgb,
     /// Text in this color on the background of the terminal.
     pub text: Rgb,
+    /// Behind the name of what is dragged, and that name.
+    pub held: Rgb,
+    pub held_ink: Rgb,
+    /// The background of the terminal with a `veil` of this color, where something
+    /// can be dropped, and text on it.
+    pub zone: Rgb,
+    pub zone_ink: Rgb,
 }
 
 #[derive(Clone)]
@@ -69,6 +76,9 @@ pub struct Theme {
     pub waiting: Rgb,
     pub done: Rgb,
     pub mistake: Rgb,
+    /// How opaque a color over the terminals is. Light adds up on a dark
+    /// background, and hardly shows on a light one.
+    pub veil: f32,
     projects: [Tint; PROJECT_COLORS],
 }
 
@@ -81,6 +91,7 @@ impl Theme {
         let dark = luminance(bg) < 0.18;
         // So that the background can be the color of its name.
         let key = readable(mix(fg, bg, 0.12), &[bg], 5.5);
+        let veil = if dark { 0.09 } else { 0.3 };
         Self {
             dark,
             bg,
@@ -97,9 +108,10 @@ impl Theme {
             waiting: readable(if dark { AMBER } else { DEEP_AMBER }, &behind, MARK),
             done: readable(palette.ansi[2], &behind, MARK),
             mistake: readable(palette.ansi[1], &behind, TEXT),
+            veil,
             projects: PROJECTS.map(|(on_dark, on_light)| {
                 let color = readable(if dark { on_dark } else { on_light }, &behind, TEXT);
-                Tint::new(color, bg, fg)
+                Tint::new(color, bg, fg, veil)
             }),
         }
     }
@@ -110,10 +122,11 @@ impl Theme {
 }
 
 impl Tint {
-    fn new(color: Rgb, bg: Rgb, fg: Rgb) -> Self {
+    fn new(color: Rgb, bg: Rgb, fg: Rgb, veil: f32) -> Self {
         // Towards black or white, whichever stands out more.
         let far = furthest(color);
         let pale = mix(color, WHITE, 0.72);
+        let (held, zone) = (mix(bg, color, 0.29), veiled(bg, color, veil));
         Self {
             color,
             ink: readable(mix(color, far, 0.82), &[color], 7.0),
@@ -121,6 +134,10 @@ impl Tint {
             pale,
             pale_ink: readable(mix(color, BLACK, 0.82), &[pale], TEXT),
             text: readable(mix(color, fg, 0.4), &[bg], TEXT),
+            held,
+            held_ink: readable(mix(fg, color, 0.15), &[held], TEXT),
+            zone,
+            zone_ink: readable(mix(color, fg, 0.6), &[zone], TEXT),
         }
     }
 }
@@ -137,6 +154,21 @@ pub fn mix(from: Rgb, to: Rgb, part: f32) -> Rgb {
 pub fn to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn from_linear(c: f32) -> u8 {
+    let c = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (c * 255.0).round() as u8
+}
+
+/// What the GPU makes of a color with that opacity over another one.
+fn veiled(under: Rgb, color: Rgb, opacity: f32) -> Rgb {
+    let mut out = under;
+    for (a, b) in out.iter_mut().zip(color) {
+        let under = to_linear(*a);
+        *a = from_linear(under + (to_linear(b) - under) * opacity);
+    }
+    out
 }
 
 fn luminance(color: Rgb) -> f32 {
@@ -215,8 +247,21 @@ mod tests {
                 assert!(contrast(tint.soft_ink, tint.color) >= TEXT);
                 assert!(contrast(tint.pale_ink, tint.pale) >= TEXT);
                 assert!(contrast(tint.text, t.bg) >= TEXT);
+                assert!(contrast(tint.held_ink, tint.held) >= TEXT);
+                assert!(contrast(tint.zone_ink, tint.zone) >= TEXT);
+                assert_ne!(tint.zone, t.bg);
             }
         }
+    }
+
+    #[test]
+    fn a_color_that_shows_through_is_known_beforehand() {
+        for c in 0..=255 {
+            assert_eq!(from_linear(to_linear(c)), c);
+        }
+        assert_eq!(veiled([30, 26, 38], [143, 178, 238], 0.0), [30, 26, 38]);
+        assert_eq!(veiled([30, 26, 38], [143, 178, 238], 1.0), [143, 178, 238]);
+        assert_eq!(veiled(BLACK, WHITE, 0.5), [188; 3]);
     }
 
     /// Apart from each other and from amber, which always means waiting.

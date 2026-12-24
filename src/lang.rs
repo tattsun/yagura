@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use crate::agent::State;
 use crate::config::Message;
+use crate::drag::Refusal;
 use crate::keys::Key;
+use crate::pane::Toward;
 use crate::title;
 use crate::toml::{Problem, Type, Wanted, What};
 
@@ -247,6 +249,45 @@ impl Lang {
     /// While the panes show their numbers.
     pub fn number_hints(self) -> Hints {
         vec![("1-9", self.pick("go to pane", "そのペインへ")), ("Esc", self.pick("close", "閉じる"))]
+    }
+
+    /// What letting go of a dragged tab over a pane does.
+    pub fn split_to(self, side: Toward) -> &'static str {
+        match side {
+            Toward::Left => self.pick("split left", "左に分割"),
+            Toward::Right => self.pick("split right", "右に分割"),
+            Toward::Up => self.pick("split up", "上に分割"),
+            Toward::Down => self.pick("split down", "下に分割"),
+        }
+    }
+
+    /// The same for one that is still in the list, or a project.
+    pub fn put_here(self) -> &'static str {
+        self.pick("put it here", "ここに移動")
+    }
+
+    /// Why nothing can be dropped here.
+    pub fn refusal(self, refusal: Refusal) -> &'static str {
+        match refusal {
+            Refusal::Itself => self.pick(
+                "A tab cannot go into itself",
+                "タブを自分自身の中には入れられません",
+            ),
+            Refusal::NoRoom => self.pick("Too little room here", "狭すぎて入りません"),
+            Refusal::Project => self.pick(
+                "A project only moves within the list",
+                "プロジェクトは一覧の中だけで動かせます",
+            ),
+        }
+    }
+
+    /// While something is dragged: what letting go does, or why it does nothing.
+    pub fn drag_hints(self, drop: Result<&'static str, Option<Refusal>>) -> Hints {
+        let drop = match drop {
+            Ok(does) => Some((self.pick("Drop to", "放すと"), does)),
+            Err(refusal) => refusal.map(|refusal| ("", self.refusal(refusal))),
+        };
+        drop.into_iter().chain([("Esc", self.pick("cancel", "やめる"))]).collect()
     }
 
     /// While the renaming of a tab is under way.

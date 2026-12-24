@@ -13,6 +13,7 @@ mod config;
 mod config_watch;
 mod copy_mode;
 mod diag;
+mod drag;
 mod error;
 mod frames;
 mod gfx;
@@ -79,9 +80,9 @@ use color::{Palette, Rgb};
 use config::{Config, Loaded, Message};
 use config_watch::{ConfigWatcher, Outcome, Watch};
 use copy_mode::{Command, CopyMode};
+use drag::{Drag, Held};
 use gfx::{CellDraw, Gfx, PaneView};
 use lang::Lang;
-use order::Dragged;
 use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
 use prefix::{Action, Prefix, Press};
 use project_colors::ProjectColors;
@@ -187,12 +188,11 @@ fn ask_to_close(ws: &mut WinState, target: CloseTarget, running: Vec<String>, ti
     ws.search = None;
     ws.switcher = None;
     ws.dragging = false;
-    ws.drag = None;
+    ws.abandon_drag();
     ws.resizing_sidebar = false;
     ws.resizing_split = None;
     ws.preedit = None;
-    ws.cursor_icon = CursorIcon::Default;
-    ws.window.set_cursor(CursorIcon::Default);
+    ws.set_cursor(CursorIcon::Default);
     ws.pending_close = Some(CloseConfirmation { target, running, title });
     ws.window.request_redraw();
 }
@@ -743,15 +743,6 @@ impl Screenful {
     }
 }
 
-/// A tab that is being dragged, or all of its project.
-struct Drag {
-    tab: TabId,
-    project: bool,
-    /// Where the button went down, until the mouse has gone some way: a click
-    /// moves nothing.
-    from: Option<(f64, f64)>,
-}
-
 struct WinState {
     window: Screenful,
     gfx: Gfx,
@@ -813,7 +804,7 @@ struct WinState {
     mouse_capture: Option<MouseCapture>,
     /// Last cell a motion report was sent for, to send one per cell change.
     mouse_last_cell: Option<(u64, usize, usize)>,
-    /// What the user drags in the list of tabs.
+    /// What the user drags from the list of tabs.
     drag: Option<Drag>,
     last_ime_pos: Option<Rect>,
     frames: u32,
@@ -1002,6 +993,13 @@ impl WinState {
         let frames = self.frames();
         let (_, dividers) = self.active_layout();
         dividers.into_iter().find(|divider| frames.grip(divider.rect).contains(x, y))
+    }
+
+    fn set_cursor(&mut self, icon: CursorIcon) {
+        if icon != self.cursor_icon {
+            self.cursor_icon = icon;
+            self.window.set_cursor(icon);
+        }
     }
 
     /// Whether a window pixel position is on the edge of the sidebar.
@@ -1407,14 +1405,19 @@ impl WinState {
         }
     }
 
-    /// Change where the panes of the active tab are. Like tmux, this ends the
-    /// zoom first.
-    fn change_layout(&mut self, change: impl FnOnce(&mut Tab, &Room)) {
-        let room = Room {
+    /// What the panes of a tab share.
+    fn room(&self) -> Room {
+        Room {
             area: self.content_rect(),
             cell: (self.gfx.cell_w, self.gfx.cell_h),
             extra: self.frames().extra(),
-        };
+        }
+    }
+
+    /// Change where the panes of the active tab are. Like tmux, this ends the
+    /// zoom first.
+    fn change_layout(&mut self, change: impl FnOnce(&mut Tab, &Room)) {
+        let room = self.room();
         let tab = &mut self.tabs[self.active];
         tab.zoomed = false;
         change(tab, &room);
@@ -1443,6 +1446,8 @@ impl WinState {
 
     /// Put a new tab where it belongs, and select it.
     fn add_tab(&mut self, tab: Tab) {
+        // What the list goes back to does not have this one.
+        self.abandon_drag();
         let at = order::place_of_new(&self.projects(), &&tab.project);
         if !self.tabs.is_empty() && at <= self.active {
             self.active += 1;
@@ -1542,6 +1547,7 @@ impl WinState {
         if let Some(pane) = self.tabs[tab_index].take_pane(pane_id) {
             pane.session.shutdown();
         }
+        self.unaim();
         self.update_dock_badge();
         self.resize_sessions();
         self.last_ime_pos = None;
@@ -1566,7 +1572,6 @@ impl WinState {
         self.update_dock_badge();
         // Tab indices cached in the switcher are stale now; just dismiss it.
         self.switcher = None;
-        self.drag = None;
         self.renaming.take_if(|renaming| renaming.tab == tab.id);
         self.recent_tabs.forget(tab.id);
         if self.tabs.is_empty() {
@@ -1578,6 +1583,7 @@ impl WinState {
             self.active = next;
         }
         self.recent_tabs.forget(self.tabs[self.active].id);
+        self.unaim();
         self.update_window_title();
         self.window.request_redraw();
         false
@@ -1640,7 +1646,7 @@ impl WinState {
     fn follow_projects(&mut self) {
         // Nothing moves under the user's hands: not in the list of tabs, nor what
         // is being dragged.
-        if self.switcher.is_some() || self.drag.is_some() {
+        if self.switcher.is_some() || self.holding() {
             return;
         }
         while let Some(from) = self.tabs.iter().position(|tab| tab.new_project().is_some()) {
@@ -1650,24 +1656,6 @@ impl WinState {
             let mut order: Vec<usize> = (0..self.tabs.len()).collect();
             order.remove(from);
             order.insert(to, from);
-            self.reorder(&order);
-        }
-    }
-
-    /// Bring what the user drags to where the mouse is.
-    fn drag_to_mouse(&mut self) {
-        let (Some(drag), (x, y)) = (&mut self.drag, self.mouse_pos) else { return };
-        let some_way = self.gfx.cell_h as f64 / 4.0;
-        drag.from.take_if(|from| (x - from.0).hypot(y - from.1) > some_way);
-        let Some(tab) = self.tabs.iter().position(|tab| tab.id == drag.tab) else { return };
-        if drag.from.is_some() {
-            return;
-        }
-        let dragged = if drag.project { Dragged::Project(tab) } else { Dragged::Tab(tab) };
-        let at = if self.sidebar_on { y } else { x } as f32;
-        let places = &self.picture.places;
-        let order = order::drag(&self.projects(), dragged, at, &places.tabs, &places.projects);
-        if let Some(order) = order {
             self.reorder(&order);
         }
     }
@@ -1779,6 +1767,7 @@ impl WinState {
         let before = self.gfx.scale();
         self.sidebar_px = self.sidebar_px.map(|w| w * scale / before);
         self.gfx.set_font(&self.config.font.family, self.config.font.size, scale);
+        self.unaim();
         self.resize_sessions();
         self.window.request_redraw();
     }
@@ -1794,6 +1783,9 @@ impl WinState {
 
     /// Take in what the settings file holds after a change.
     fn config_changed(&mut self, loaded: Loaded) {
+        // The list may be somewhere else, and the panes smaller or larger.
+        self.picture.forget_tabs();
+        self.unaim();
         self.notice = loaded.problems;
         match loaded.config {
             Some(config) => self.apply_config(config),
@@ -2854,6 +2846,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // one as empty.
                 ws.set_visible(size.width > 0 && size.height > 0);
                 ws.gfx.resize(size.width, size.height);
+                ws.unaim();
                 ws.resize_sessions();
                 ws.window.request_redraw();
             }
@@ -2872,6 +2865,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 } else {
                     ws.stop_waiting();
+                    ws.abandon_drag();
                     ws.gfx.set_turning(false);
                 }
                 ws.window.request_redraw();
@@ -2884,6 +2878,16 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let press = Press::new(&event, ws.modifiers);
+                if ws.carrying() {
+                    if event.logical_key == Key::Named(NamedKey::Escape) {
+                        ws.cancel_drag();
+                        ws.prefix.hold(&press);
+                    }
+                    return;
+                }
+                // If something is held, but not moved yet, it stays where it is: a
+                // key can close a tab, or open a list of them.
+                ws.cancel_drag();
                 if prefix_press(ws, &press, &self.proxy, event_loop) {
                     return;
                 }
@@ -3250,6 +3254,11 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                     ws.preedit = None;
+                    if ws.carrying() {
+                        ws.window.request_redraw();
+                        return;
+                    }
+                    ws.cancel_drag();
                     // Composed before the input method was told to stop.
                     if ws.prefix.waiting() {
                         prefix_press(ws, &Press::of_text(&text), &self.proxy, event_loop);
@@ -3319,10 +3328,6 @@ impl ApplicationHandler<UserEvent> for App {
                     ws.window.request_redraw();
                 } else if ws.drag.is_some() {
                     ws.drag_to_mouse();
-                    if ws.cursor_icon != CursorIcon::Grabbing {
-                        ws.cursor_icon = CursorIcon::Grabbing;
-                        ws.window.set_cursor(CursorIcon::Grabbing);
-                    }
                 } else if ws.mouse_capture.is_some() {
                     ws.mouse_motion();
                 } else if ws.dragging {
@@ -3357,12 +3362,12 @@ impl ApplicationHandler<UserEvent> for App {
                             None => CursorIcon::Default,
                         },
                     };
-                    if icon != ws.cursor_icon {
-                        ws.cursor_icon = icon;
-                        ws.window.set_cursor(icon);
-                    }
+                    ws.set_cursor(icon);
                 }
             }
+            // While something is dragged, the other buttons do nothing.
+            WindowEvent::MouseInput { state: ElementState::Pressed, button, .. }
+                if ws.carrying() && button != MouseButton::Left => {}
             // Any click ends the wait for a key, and closes the list of keys.
             WindowEvent::MouseInput { state: ElementState::Pressed, .. }
                 if ws.key_list.is_some() =>
@@ -3378,6 +3383,8 @@ impl ApplicationHandler<UserEvent> for App {
             } => match state {
                 ElementState::Pressed => {
                     ws.stop_waiting();
+                    // The button has come up where yagura was not told.
+                    ws.abandon_drag();
                     let (x, y) = ws.mouse_pos;
                     let hit = ws.picture.hit(x, y);
                     if ws.pending_close.is_some() {
@@ -3410,16 +3417,14 @@ impl ApplicationHandler<UserEvent> for App {
                     } else if let Some(hit) = hit {
                         match hit {
                             Hit::Tab(index) => {
-                                ws.select_tab(index);
-                                let tab = ws.tabs[ws.active].id;
-                                ws.drag = Some(Drag { tab, project: false, from: Some((x, y)) });
+                                if let Some(id) = ws.tabs.get(index).map(|tab| tab.id) {
+                                    ws.grab(Held::Tab(id));
+                                }
                             }
                             Hit::Project(index) => {
-                                ws.drag = ws.tabs.get(index).map(|tab| Drag {
-                                    tab: tab.id,
-                                    project: true,
-                                    from: Some((x, y)),
-                                });
+                                if let Some(id) = ws.tabs.get(index).map(|tab| tab.id) {
+                                    ws.grab(Held::Project(id));
+                                }
                             }
                             Hit::NewTab => ws.pick_shell(&self.proxy),
                             Hit::Waiting { tab, pane } => {
@@ -3461,10 +3466,7 @@ impl ApplicationHandler<UserEvent> for App {
                     ws.mouse_release(0);
                     ws.dragging = false;
                     ws.resizing_split = None;
-                    if ws.drag.take().is_some() && ws.cursor_icon == CursorIcon::Grabbing {
-                        ws.cursor_icon = CursorIcon::Default;
-                        ws.window.set_cursor(CursorIcon::Default);
-                    }
+                    ws.drop_held();
                     if ws.resizing_sidebar {
                         ws.resizing_sidebar = false;
                         ws.resize_sessions();
@@ -3521,6 +3523,9 @@ impl ApplicationHandler<UserEvent> for App {
                     ws.wheel_carry = 0.0;
                 }
                 let over_sidebar = ws.sidebar_on && ws.mouse_pos.0 < ws.sidebar_w() as f64;
+                if ws.carrying() && !(over_sidebar && ws.over_list()) {
+                    return;
+                }
                 if over_sidebar && ws.key_list.is_none() && ws.switcher.is_none() {
                     let notch = ws.gfx.cell_h * 3.0;
                     ws.scroll.by(match delta {
@@ -3589,7 +3594,7 @@ impl ApplicationHandler<UserEvent> for App {
                     ws.skipped += 1;
                 }
                 // Now that it is known where everything has gone.
-                ws.drag_to_mouse();
+                ws.arrange_list();
 
                 let dt = t0.elapsed().as_secs_f32() * 1000.0;
                 ws.frame_accum_ms += dt;

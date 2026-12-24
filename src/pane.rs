@@ -87,7 +87,7 @@ pub struct Room {
     pub extra: (f32, f32),
 }
 
-/// The smallest pane that moving an edge leaves, in columns and rows.
+/// The smallest pane that moving an edge or a pane leaves, in columns and rows.
 pub const MIN_PANE: (f32, f32) = (8.0, 3.0);
 
 /// How large the main pane is, in columns and rows (tmux's `main-pane-width`
@@ -110,6 +110,14 @@ impl Room {
             SplitDir::Stacked => self.extra.1,
         };
         self.px(cells, along) + extra
+    }
+
+    /// Whether these panes of a layout have the smallest size at least.
+    pub fn fits(&self, layout: &Layout, panes: &[u64]) -> bool {
+        let least = |along| self.pane_px(MIN_PANE, along);
+        let (w, h) = (least(SplitDir::SideBySide), least(SplitDir::Stacked));
+        let (parts, _) = layout.pane_rects(self.area);
+        parts.iter().all(|(id, part)| !panes.contains(id) || part.w >= w && part.h >= h)
     }
 
     /// The share of the room that the main pane gets. The others keep the
@@ -194,18 +202,27 @@ impl Layout {
 
     /// Replace Leaf(`at`) with a split holding `at` and `new_id`.
     pub fn split(&mut self, at: u64, new_id: u64, dir: SplitDir) -> bool {
+        let side = match dir {
+            SplitDir::SideBySide => Toward::Right,
+            SplitDir::Stacked => Toward::Down,
+        };
+        self.insert(at, Layout::Leaf(new_id), side)
+    }
+
+    /// Put another layout, as it is, on that side of the pane `at`. Each gets
+    /// half of the room that pane had. Returns whether it was there.
+    pub fn insert(&mut self, at: u64, other: Layout, side: Toward) -> bool {
         match self {
             Layout::Leaf(id) if *id == at => {
-                *self = Layout::Split {
-                    dir,
-                    ratio: 0.5,
-                    a: Box::new(Layout::Leaf(at)),
-                    b: Box::new(Layout::Leaf(new_id)),
-                };
+                let (there, other) = (Box::new(Layout::Leaf(at)), Box::new(other));
+                let (a, b) = if side.forward() { (there, other) } else { (other, there) };
+                *self = Layout::Split { dir: side.along(), ratio: 0.5, a, b };
                 true
             }
             Layout::Leaf(_) => false,
-            Layout::Split { a, b, .. } => a.split(at, new_id, dir) || b.split(at, new_id, dir),
+            Layout::Split { a, b, .. } => {
+                (if a.contains(at) { a } else { b }).insert(at, other, side)
+            }
         }
     }
 
@@ -612,7 +629,7 @@ pub fn pane_toward(
 
 /// What had the focus before what has it now (panes of a tab, or tabs), to go
 /// back to.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Recent(Vec<u64>);
 
 impl Recent {
@@ -626,6 +643,11 @@ impl Recent {
     /// This one is gone, or got the focus because the one that had it is.
     pub fn forget(&mut self, id: u64) {
         self.0.retain(|&other| other != id);
+    }
+
+    /// Forget all but these.
+    pub fn keep(&mut self, ids: &[u64]) {
+        self.0.retain(|id| ids.contains(id));
     }
 
     pub fn last(&self) -> Option<u64> {
@@ -652,6 +674,50 @@ mod tests {
         assert_eq!(l.leaves(), vec![1, 2, 3]);
         assert!(!l.split(99, 4, SplitDir::Stacked));
         assert_eq!(l.first(), 1);
+    }
+
+    /// Whatever the side, nothing is lost, and what comes in keeps its own splits.
+    #[test]
+    fn a_layout_goes_next_to_a_pane() {
+        use Toward::*;
+        let mut other = Layout::Leaf(7);
+        other.split(7, 8, SplitDir::Stacked);
+        *other.ratio_mut(&[]).unwrap() = 0.25;
+        for (side, order, place) in [
+            (Left, [1, 7, 8, 2, 3], Rect { x: 501.0, y: 0.0, w: 249.0, h: 299.0 }),
+            (Right, [1, 2, 7, 8, 3], Rect { x: 752.0, y: 0.0, w: 248.0, h: 299.0 }),
+            (Up, [1, 7, 8, 2, 3], Rect { x: 501.0, y: 0.0, w: 499.0, h: 149.0 }),
+            (Down, [1, 2, 7, 8, 3], Rect { x: 501.0, y: 151.0, w: 499.0, h: 148.0 }),
+        ] {
+            let mut l = Layout::Leaf(1);
+            l.split(1, 2, SplitDir::SideBySide);
+            l.split(2, 3, SplitDir::Stacked);
+            assert!(l.insert(2, other.clone(), side));
+            assert_eq!(l.leaves(), order, "{side:?}");
+            let (parts, _) = l.pane_rects(R);
+            let part = |id| parts.iter().find(|(i, _)| *i == id).unwrap().1;
+            let (top, bottom) = (part(7), part(8));
+            assert_eq!((top.x, top.y, top.w), (place.x, place.y, place.w), "{side:?}");
+            assert!((bottom.y + bottom.h - place.y - place.h).abs() <= 1.0, "{side:?}");
+            assert!((top.h / place.h - 0.25).abs() < 0.02, "{side:?}: {}", top.h);
+            // The others are where they were.
+            assert_eq!((part(1).w, part(3).h), (499.0, 299.0));
+            assert!(!l.insert(99, Layout::Leaf(9), side));
+        }
+    }
+
+    #[test]
+    fn a_pane_has_to_be_worth_having() {
+        let mut l = Layout::Leaf(1);
+        l.split(1, 2, SplitDir::SideBySide);
+        let room = |w, h| Room { area: Rect { w, h, ..R }, cell: (10.0, 20.0), extra: (20.0, 30.0) };
+        // Eight columns and three rows, with what is around them, twice.
+        assert!(room(202.0, 90.0).fits(&l, &[1, 2]));
+        assert!(!room(200.0, 90.0).fits(&l, &[1, 2]));
+        assert!(!room(202.0, 89.0).fits(&l, &[1, 2]));
+        *l.ratio_mut(&[]).unwrap() = 0.1;
+        assert!(!room(500.0, 90.0).fits(&l, &[1, 2]));
+        assert!(room(500.0, 90.0).fits(&l, &[2]), "the other one was small before");
     }
 
     #[test]
@@ -957,5 +1023,8 @@ mod tests {
         assert_eq!(recent.ids(), [1, 2]);
         recent.forget(2);
         assert_eq!(recent.last(), Some(1));
+        recent.moved(4, 5);
+        recent.keep(&[1, 5]);
+        assert_eq!(recent.ids(), [1]);
     }
 }

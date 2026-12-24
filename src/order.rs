@@ -104,6 +104,14 @@ fn shift<T>(things: &mut [T], from: usize, at: f32, spans: &[Span]) {
     }
 }
 
+/// The order that brings the tabs back to where they were before, as the places
+/// they have now. Tabs are given by their ids. Some may be gone by now.
+pub fn put_back(now: &[u64], before: &[u64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..now.len()).collect();
+    order.sort_by_key(|&i| before.iter().position(|id| *id == now[i]).unwrap_or(usize::MAX));
+    order
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +262,15 @@ mod tests {
                 assert_eq!(seen.len(), 4, "{what:?} to {to}: {there}");
             }
         }
+    }
+
+    #[test]
+    fn a_dragged_tab_can_go_back() {
+        let back = |now: &[u64], before: &[u64]| -> Vec<u64> {
+            put_back(now, before).into_iter().map(|i| now[i]).collect()
+        };
+        assert_eq!(back(&[7, 9, 3, 5], &[3, 5, 7, 9]), [3, 5, 7, 9]);
+        assert_eq!(back(&[9, 3, 5], &[3, 5, 7, 9]), [3, 5, 9], "one has been closed");
+        assert_eq!(back(&[], &[3]), []);
     }
 }

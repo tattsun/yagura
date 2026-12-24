@@ -45,6 +45,8 @@ pub struct TabRow {
     /// What the agent in it does right now, or empty.
     pub activity: String,
     pub selected: bool,
+    /// The user is dragging it somewhere else.
+    pub gone: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -61,6 +63,8 @@ pub struct Sidebar {
 /// How far down the list is scrolled.
 #[derive(Default)]
 pub struct Scroll {
+    /// It stays where it is for now, whichever tab is selected.
+    pub held: bool,
     offset: f32,
     /// The user has just scrolled, and may leave the selected tab behind.
     by_hand: bool,
@@ -79,6 +83,10 @@ impl Scroll {
     /// Keeps the selected tab in view, unless the user has scrolled away from it
     /// and selected no other since.
     fn settle(&mut self, selected: (usize, usize), row: Option<(f32, f32)>, room: f32, all: f32) {
+        if self.held {
+            self.offset = self.offset.clamp(0.0, (all - room).max(0.0)).round();
+            return;
+        }
         let (top, bottom) = row.unwrap_or_default();
         if !self.by_hand && (self.in_view || self.selected != selected) {
             self.offset = self.offset.min(top).max(bottom - room);
@@ -304,6 +312,10 @@ impl TabRow {
         theme: &Theme,
         c: &mut Canvas,
     ) {
+        if self.gone {
+            fade(theme, c);
+            c.dashes(row, tint.color, c.m.thin(), c.px(RADIUS));
+        }
         if self.selected {
             c.round(row, tint.color, c.px(RADIUS));
         }
@@ -336,7 +348,13 @@ impl TabRow {
             let middle = row.y + c.px(padding + LINE + SECOND_LINE / 2.0 - 1.0);
             c.text(&self.activity, Font::SMALL, soft_ink, x, middle, right - x);
         }
+        c.fade = None;
     }
+}
+
+/// From here on, what is drawn in the list is only a trace of what was there.
+pub fn fade(theme: &Theme, c: &mut Canvas) {
+    c.fade = Some((theme.sidebar, 0.55));
 }
 
 /// The mark of a state, around `x` and `middle`. `ink` is the color of the text
@@ -490,6 +508,7 @@ mod tests {
             time: String::new(),
             activity: String::new(),
             selected: index == 0,
+            gone: false,
         }
     }
 
@@ -625,6 +644,13 @@ mod tests {
         }
         select(&mut view, 41);
         assert!(seen(&draw(&view, 306.0, 711.0, &mut scroll), 41));
+        // Not while the user drags a tab out of it.
+        scroll.held = true;
+        select(&mut view, 0);
+        assert!(!seen(&draw(&view, 306.0, 711.0, &mut scroll), 0));
+        scroll.held = false;
+        assert!(seen(&draw(&view, 306.0, 711.0, &mut scroll), 0));
+        select(&mut view, 41);
         // Neither a card nor a lower window hides it.
         view.waiting = sidebar(45, 5).waiting;
         assert!(seen(&draw(&view, 306.0, 500.0, &mut scroll), 41));
