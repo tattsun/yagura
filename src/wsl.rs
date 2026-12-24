@@ -36,7 +36,8 @@ struct Session {
     shell_pid: u32,
     /// Foreground process on the session's pty (the shell when idle).
     proc_: ProcRecord,
-    /// Git root of the foreground process's cwd, as computed in the distro.
+    /// Git root of the foreground process's cwd, as computed in the distro. None
+    /// outside of a repository.
     root: Option<PathBuf>,
     /// When the last poll that found a shell at its prompt was sent out, i.e.
     /// a moment no later than the one it was seen at.
@@ -130,7 +131,8 @@ pub fn shell_seen(id: u64) -> Option<Instant> {
     state().lock().unwrap().sessions.get(&id).and_then(|s| s.shell_seen)
 }
 
-/// Git root of the session's cwd, as walked inside the distro.
+/// Git root of the session's cwd, as walked inside the distro. None outside of a
+/// repository, like `procinfo::git_root`.
 pub fn git_root(id: u64) -> Option<PathBuf> {
     state().lock().unwrap().sessions.get(&id).and_then(|s| s.root.clone())
 }
@@ -256,7 +258,7 @@ fn commit(records: Vec<Record>, asked: Instant) {
         if crate::procinfo::is_idle_shell(&rec.proc_.name, &rec.proc_.argv) {
             session.shell_seen = Some(asked);
         }
-        session.root = rec.root.or_else(|| rec.proc_.cwd.clone());
+        session.root = rec.root;
         session.proc_ = rec.proc_;
     }
 }
@@ -497,6 +499,24 @@ mod tests {
         assert_eq!(commit_pid(42), 1);
         assert_eq!(commit_pid(42), 1, "asked for once");
         state().lock().unwrap().sessions.remove(&u64::MAX);
+    }
+
+    #[test]
+    fn a_directory_outside_of_a_repository_has_no_root() {
+        let (id, token) = (u64::MAX - 1, new_token(u64::MAX - 1));
+        let session = Session { token: token.clone(), ..Session::default() };
+        state().lock().unwrap().sessions.insert(id, session);
+        let root_in = |cwd: &str, root: &str| {
+            let line = format!("R{FS}{token}{FS}42{FS}42{FS}bash{FS}{cwd}{FS}{root}{FS}bash");
+            commit(vec![parse_record(&line).unwrap()], Instant::now());
+            assert_eq!(proc_of(id).unwrap().cwd.as_deref(), Some(Path::new(cwd)));
+            git_root(id)
+        };
+        let app = Some(PathBuf::from("/home/me/src/app"));
+        assert_eq!(root_in("/home/me/src/app/docs", "/home/me/src/app"), app);
+        assert_eq!(root_in("/home/me/notes", ""), None);
+        assert_eq!(root_in("/home/me/src/app", "/home/me/src/app"), app);
+        state().lock().unwrap().sessions.remove(&id);
     }
 
     /// A home directory of the test's own, removed afterwards.
