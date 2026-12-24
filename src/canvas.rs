@@ -135,6 +135,8 @@ pub enum Hit {
     /// The name of the project whose first tab this is.
     Project(usize),
     NewTab,
+    /// The name of a pane, which it can be dragged by.
+    PaneName(u64),
     /// Go to the pane of an agent that waits.
     Waiting { tab: usize, pane: u64 },
     /// The others that wait, for which there was no room.
@@ -157,6 +159,8 @@ pub trait Measure {
 pub struct Places {
     pub tabs: Vec<Span>,
     pub projects: Vec<Span>,
+    /// The part of the list that is not scrolled out of view.
+    pub shown: Span,
 }
 
 impl Places {

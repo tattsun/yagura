@@ -418,6 +418,7 @@ impl WinState {
                 let detail = pane.topic().filter(|topic| *topic != name && *topic != row_name);
                 let copy = pane.copy.as_ref();
                 Framed {
+                    id: pane.id,
                     part,
                     focused: pane.id == tab.active_pane,
                     state: pane.state,
@@ -430,6 +431,10 @@ impl WinState {
                     copying: copy
                         .map_or(String::new(), |copy| self.lang.copy_position(copy.position())),
                     number: self.numbers_until.and_then(|_| number_of(pane.id)),
+                    // Alone it is the tab itself, which is in the list.
+                    movable: tab.panes.len() > 1,
+                    hovered: tab.panes.len() > 1 && self.hovered == Some(pane.id),
+                    gone: self.is_pane_gone(pane.id),
                 }
             })
             .collect()

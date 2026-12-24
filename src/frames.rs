@@ -2,7 +2,7 @@
 //! how they look. The name of a pane stands in the line at its top.
 
 use crate::agent::State;
-use crate::canvas::{Canvas, Font, Metrics};
+use crate::canvas::{Canvas, Font, Hit, Metrics};
 use crate::pane::{DIVIDER_PX, Rect};
 use crate::sidebar::draw_state;
 use crate::theme::{Theme, Tint};
@@ -130,6 +130,7 @@ impl Frames {
 /// What the frame of a pane tells about it.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Framed {
+    pub id: u64,
     /// The pane's part of the layout.
     pub part: Rect,
     pub focused: bool,
@@ -143,6 +144,11 @@ pub struct Framed {
     pub copying: String,
     /// The key that selects it, while the user is asked for one.
     pub number: Option<char>,
+    /// It can be dragged by its name, and whether the mouse is on that.
+    pub movable: bool,
+    pub hovered: bool,
+    /// It is being dragged, but still here until it is let go.
+    pub gone: bool,
 }
 
 pub fn draw(frames: &Frames, panes: &[Framed], tint: &Tint, theme: &Theme, c: &mut Canvas) {
@@ -152,7 +158,9 @@ pub fn draw(frames: &Frames, panes: &[Framed], tint: &Tint, theme: &Theme, c: &m
             continue;
         }
         let frame = frames.frame(pane.part);
-        let (color, line) = if pane.focused {
+        let (color, line) = if pane.gone {
+            (theme.line, c.m.thick())
+        } else if pane.focused {
             (tint.color, c.m.thick())
         } else if pane.state == State::NeedsInput {
             (theme.waiting, c.m.thin())
@@ -160,7 +168,11 @@ pub fn draw(frames: &Frames, panes: &[Framed], tint: &Tint, theme: &Theme, c: &m
             (theme.line, c.m.thin())
         };
         let radius = if frames.bare { 0.0 } else { c.px(7.0) };
-        c.frame(frame, color, line, radius);
+        if pane.gone {
+            c.dashes(frame, color, line, radius);
+        } else {
+            c.frame(frame, color, line, radius);
+        }
         if !frames.bare {
             pane.draw_title(frame, line, tint, theme, c);
         }
@@ -182,6 +194,7 @@ impl Framed {
             c.fill(Rect { x: x.round(), y: frame.y, w: w.round(), h: line }, theme.bg);
         };
         let fits = |w: f32, right: f32, c: &Canvas| right - w - left > c.px(60.0);
+        let bright = self.focused && !self.gone;
 
         if !self.copying.is_empty() {
             let text_w = c.width(&self.copying, Font::SMALL);
@@ -200,7 +213,7 @@ impl Framed {
             let w = text_w + 2.0 * gap;
             if fits(w, right, c) {
                 clear(right - w, w, c);
-                let color = if self.focused { tint.text } else { theme.soft_text };
+                let color = if bright { tint.text } else { theme.soft_text };
                 c.text(&self.zoomed, Font::SMALL, color, right - w + gap, middle, text_w + 1.0);
                 right -= w + gap;
             }
@@ -220,9 +233,22 @@ impl Framed {
         };
         let all = if detail_w > 0.0 { detail_left + detail_w } else { mark_w + name_w };
         clear(left, all + 2.0 * gap, c);
+        if self.movable {
+            let (w, h) = (all + 2.0 * gap, c.px(20.0));
+            if self.hovered {
+                let plate = Rect { x: left, y: (middle - h / 2.0).round(), w, h };
+                c.round(plate, tint.held, c.px(5.0));
+            }
+            // Not all of the space above it: that is for the edge between two panes.
+            let (above, below) = (c.px(6.0), c.px(9.0));
+            let name = Rect { x: left, y: middle - above, w, h: above + below };
+            c.click(name, Hit::PaneName(self.id));
+        }
         let x = left + gap;
         draw_state(self.state, x + c.px(5.0), middle, None, tint, theme, c);
-        let (color, detail) = if self.focused {
+        let (color, detail) = if self.hovered {
+            (tint.held_ink, tint.held_ink)
+        } else if bright {
             (tint.text, theme.text)
         } else {
             (theme.soft_text, theme.soft_text)
@@ -307,6 +333,7 @@ mod tests {
         for w in [2.0, 40.0, 100.0, 250.0, 900.0] {
             let part = Rect { x: 10.0, y: 20.0, w, h: 300.0 };
             let pane = Framed {
+                id: 1,
                 part,
                 focused: true,
                 state: State::Working,
@@ -315,6 +342,9 @@ mod tests {
                 zoomed: "zoomed (3 panes)".into(),
                 copying: "Copy mode 120/4000".into(),
                 number: Some('1'),
+                movable: true,
+                hovered: true,
+                gone: false,
             };
             let frames = Frames::of(area(794.0, 711.0), &metrics(1.0));
             let mut measure = Monospace(15.0);
@@ -328,6 +358,16 @@ mod tests {
                 end = label.x + label.width;
                 assert!(end <= part.x + part.w, "{} in {w}", label.text);
             }
+            // What it is dragged by is neither where a program is nor all of the
+            // space above it.
+            let (frame, text) = (frames.frame(part), frames.text(part));
+            for (rect, hit) in &c.picture.hits {
+                assert_eq!(*hit, Hit::PaneName(1));
+                assert!(rect.y + rect.h <= text.y, "over the terminal in {w}");
+                assert!(rect.x >= frame.x && rect.x + rect.w <= frame.x + frame.w);
+                assert!(frame.y - rect.y <= frames.gap.1 / 2.0, "nothing left of the edge");
+            }
+            assert_eq!(c.picture.hits.is_empty(), w < 100.0);
         }
     }
 }

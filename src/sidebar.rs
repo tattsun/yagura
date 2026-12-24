@@ -229,6 +229,7 @@ impl Sidebar {
         let visible = |y: f32, h: f32| top + y + h > list.y && top + y < list.y + list.h;
 
         c.clip = Some(list);
+        c.picture.places.shown = (list.y, list.y + list.h);
         // As drawn, with the tabs in between.
         let mut starts = headings.iter().map(|(_, y)| top + y).peekable();
         for (_, _, y, h) in &rows {
