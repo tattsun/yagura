@@ -400,27 +400,18 @@ pub fn agent_of(pid: Pid, agents: &[String]) -> Option<String> {
     None
 }
 
-/// Project root for grouping: nearest ancestor containing `.git`, else the
-/// directory itself.
-pub fn project_root(pid: Pid, path: &std::path::Path) -> PathBuf {
+/// The root of the Git repository a directory is in: the nearest one with a
+/// `.git`, from the directory itself up.
+pub fn git_root(pid: Pid, path: &std::path::Path) -> Option<PathBuf> {
     // A WSL cwd is a Linux path, invisible to the Windows host; the sidecar
     // walks for `.git` inside the distro and its answer is cached.
     #[cfg(windows)]
     if let Pid::Wsl(session) = pid {
-        return crate::wsl::git_root(session).unwrap_or_else(|| path.to_path_buf());
+        return crate::wsl::git_root(session);
     }
     #[cfg(not(windows))]
     let _ = pid;
-    let mut p = path;
-    loop {
-        if p.join(".git").exists() {
-            return p.to_path_buf();
-        }
-        match p.parent() {
-            Some(parent) => p = parent,
-            None => return path.to_path_buf(),
-        }
-    }
+    path.ancestors().find(|dir| dir.join(".git").exists()).map(PathBuf::from)
 }
 
 #[cfg(all(test, unix))]
@@ -471,9 +462,9 @@ mod tests {
     }
 
     #[test]
-    fn project_root_finds_git_root() {
+    fn finds_the_root_of_a_repository() {
         let cwd = std::env::current_dir().unwrap();
-        let root = super::project_root(me(), &cwd.join("src"));
-        assert_eq!(root, cwd);
+        assert_eq!(super::git_root(me(), &cwd.join("src")), Some(cwd));
+        assert_eq!(super::git_root(me(), std::path::Path::new("/no/such/place")), None);
     }
 }

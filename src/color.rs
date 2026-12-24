@@ -2,59 +2,53 @@
 
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
+pub type Rgb = [u8; 3];
+
 #[derive(Debug, Clone)]
 pub struct Palette {
-    pub bg: [u8; 3],
-    pub fg: [u8; 3],
-    pub cursor: [u8; 3],
-    pub selection_bg: [u8; 3],
-    pub preedit_bg: [u8; 3],
-    pub tab_bar_bg: [u8; 3],
-    pub tab_inactive_fg: [u8; 3],
-    pub search_match_bg: [u8; 3],
-    pub ansi: [[u8; 3]; 16],
+    pub bg: Rgb,
+    pub fg: Rgb,
+    /// None: it has the color of the project.
+    pub cursor: Option<Rgb>,
+    pub selection_bg: Rgb,
+    pub ansi: [Rgb; 16],
 }
 
 impl Default for Palette {
     fn default() -> Self {
-        // One Dark-ish.
         Self {
-            bg: [0x1e, 0x21, 0x27],
-            fg: [0xab, 0xb2, 0xbf],
-            cursor: [0x52, 0x8b, 0xff],
-            selection_bg: [0x3e, 0x44, 0x51],
-            preedit_bg: [0x3a, 0x3f, 0x4b],
-            tab_bar_bg: [0x14, 0x16, 0x1b],
-            tab_inactive_fg: [0x6b, 0x72, 0x80],
-            search_match_bg: [0xe5, 0xc0, 0x7b],
+            bg: [0x1e, 0x1a, 0x26],
+            fg: [0xdd, 0xd6, 0xe8],
+            cursor: None,
+            selection_bg: [0x45, 0x3d, 0x55],
             ansi: [
-                [0x1e, 0x21, 0x27], // black
-                [0xe0, 0x6c, 0x75], // red
-                [0x98, 0xc3, 0x79], // green
-                [0xd1, 0x9a, 0x66], // yellow
-                [0x61, 0xaf, 0xef], // blue
-                [0xc6, 0x78, 0xdd], // magenta
-                [0x56, 0xb6, 0xc2], // cyan
-                [0xab, 0xb2, 0xbf], // white
-                [0x5c, 0x63, 0x70], // bright black
-                [0xe0, 0x6c, 0x75],
-                [0x98, 0xc3, 0x79],
-                [0xe5, 0xc0, 0x7b],
-                [0x61, 0xaf, 0xef],
-                [0xc6, 0x78, 0xdd],
-                [0x56, 0xb6, 0xc2],
+                [0x2b, 0x25, 0x36], // black
+                [0xef, 0x87, 0x94], // red
+                [0x9f, 0xd2, 0x9a], // green
+                [0xe6, 0xd0, 0x8a], // yellow
+                [0x8f, 0xb2, 0xee], // blue
+                [0xc3, 0xa2, 0xee], // magenta
+                [0x79, 0xc6, 0xd8], // cyan
+                [0xdd, 0xd6, 0xe8], // white
+                [0x9a, 0x91, 0xac], // bright black
+                [0xf7, 0xa3, 0xae],
+                [0xb6, 0xe0, 0xb1],
+                [0xf2, 0xe2, 0xaa],
+                [0xad, 0xc7, 0xf5],
+                [0xd6, 0xbf, 0xf6],
+                [0x9d, 0xda, 0xe8],
                 [0xff, 0xff, 0xff],
             ],
         }
     }
 }
 
-fn dim(c: [u8; 3]) -> [u8; 3] {
+fn dim(c: Rgb) -> Rgb {
     c.map(|v| (v as f32 * 0.66) as u8)
 }
 
 impl Palette {
-    pub fn resolve(&self, color: Color) -> [u8; 3] {
+    pub fn resolve(&self, color: Color) -> Rgb {
         match color {
             Color::Spec(rgb) => [rgb.r, rgb.g, rgb.b],
             Color::Named(n) => self.named(n),
@@ -63,7 +57,7 @@ impl Palette {
     }
 
     #[allow(unreachable_patterns)]
-    fn named(&self, n: NamedColor) -> [u8; 3] {
+    fn named(&self, n: NamedColor) -> Rgb {
         use NamedColor::*;
         match n {
             Black => self.ansi[0],
@@ -84,7 +78,7 @@ impl Palette {
             BrightWhite => self.ansi[15],
             Foreground => self.fg,
             Background => self.bg,
-            Cursor => self.cursor,
+            Cursor => self.cursor.unwrap_or(self.fg),
             BrightForeground => self.fg,
             DimForeground => dim(self.fg),
             DimBlack => dim(self.ansi[0]),
@@ -99,7 +93,7 @@ impl Palette {
         }
     }
 
-    pub fn indexed(&self, i: u8) -> [u8; 3] {
+    pub fn indexed(&self, i: u8) -> Rgb {
         match i {
             0..=15 => self.ansi[i as usize],
             16..=231 => {

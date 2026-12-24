@@ -350,7 +350,7 @@ impl Config {
         let c = &self.colors;
         p.bg = c.background.unwrap_or(p.bg);
         p.fg = c.foreground.unwrap_or(p.fg);
-        p.cursor = c.cursor.unwrap_or(p.cursor);
+        p.cursor = c.cursor;
         p.selection_bg = c.selection_background.unwrap_or(p.selection_bg);
         for (color, set) in p.ansi.iter_mut().zip(&c.palette) {
             *color = set.unwrap_or(*color);
@@ -600,7 +600,7 @@ mod tests {
         assert_eq!((&*cfg.ui.tab_list, &*cfg.ui.language), ("sidebar", "auto"));
         assert_eq!(cfg.ui.sidebar_width, Some(300.0));
         let (p, default) = (cfg.palette(), Palette::default());
-        assert_eq!((p.bg, p.fg, p.cursor), (default.bg, default.fg, [1, 2, 3]));
+        assert_eq!((p.bg, p.fg, p.cursor), (default.bg, default.fg, Some([1, 2, 3])));
         assert_eq!(p.ansi[..4], [[4, 5, 6], default.ansi[1], [7, 8, 9], default.ansi[3]]);
 
         for known in ["[ui]\ntab_list = 'top'", "[ui]\ntab_list = 'sidebar'"] {

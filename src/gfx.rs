@@ -1,7 +1,8 @@
-//! GPU rendering: rectangles and other plain shapes via a small wgpu pipeline,
-//! text via `text`.
+//! Puts everything on the screen: rectangles and other plain shapes via a small
+//! wgpu pipeline, text via `text`.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake};
@@ -15,15 +16,19 @@ use cosmic_text::{
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
-use crate::color::Palette;
+use crate::canvas::{Cut, Font, Label, Layer, Measure, Metrics as Lengths, Picture, Shape};
+use crate::color::Rgb;
 use crate::diag;
 use crate::error::{Result, chain};
 use crate::text::{TextArea, TextBounds, TextRenderer};
+use crate::theme::to_linear;
 
 const SHAPE_WGSL: &str = r#"
 struct Globals {
     screen: vec2<f32>,
-    _pad: vec2<f32>,
+    // How far what turns has turned, from 0 to 1.
+    turn: f32,
+    _pad: f32,
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
 
@@ -33,7 +38,9 @@ struct VsOut {
     // In pixels, from the middle of the shape.
     @location(1) at: vec2<f32>,
     @location(2) @interpolate(flat) half: vec2<f32>,
-    @location(3) @interpolate(flat) form: vec2<f32>,
+    // The radius of the corners, the kind (see `canvas::Kind`), and two numbers
+    // whose meaning depends on it.
+    @location(3) @interpolate(flat) form: vec4<f32>,
 };
 
 @vertex
@@ -41,7 +48,7 @@ fn vs_main(
     @builtin(vertex_index) vi: u32,
     @location(0) rect: vec4<f32>,
     @location(1) color: vec4<f32>,
-    @location(2) form: vec2<f32>,
+    @location(2) form: vec4<f32>,
 ) -> VsOut {
     var corners = array<vec2<f32>, 6>(
         vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
@@ -56,6 +63,9 @@ fn vs_main(
     out.at = (c - 0.5) * rect.zw;
     out.half = rect.zw * 0.5;
     out.form = form;
+    if form.y == 4.0 {
+        out.form.w = globals.turn;
+    }
     return out;
 }
 
@@ -71,6 +81,12 @@ fn from_line(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(p - a - (b - a) * along);
 }
 
+// The same for a circle drawn with a pen `line` wide, inside of `radius`.
+fn from_circle(p: vec2<f32>, radius: f32, line: f32) -> f32 {
+    let d = length(p);
+    return max(d - radius, radius - line - d);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let radius = in.form.x;
@@ -79,6 +95,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if kind == 0.0 && radius == 0.0 {
         return in.color;
     }
+    var opacity = in.color.a;
     var outside: f32;
     if kind == 1.0 {
         // A check mark, drawn with a pen in a square of 13 by 13.
@@ -87,31 +104,68 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let low = vec2(-1.5, 3.5);
         let pen = min(from_line(p, vec2(-4.5, 0.5), low), from_line(p, low, vec2(4.5, -3.5)));
         outside = (pen - 1.0) * unit;
+    } else if kind == 2.0 {
+        // A quarter of a circle, whose middle is in one of the corners.
+        outside = from_circle(in.at - in.form.zw * in.half, in.half.x * 2.0, radius);
+    } else if kind == 3.0 {
+        // A box without sharp edges: `reach` is how far it goes past them, or
+        // twice the standard deviation of the blur. tanh stands in for erf.
+        let reach = in.form.z;
+        let edge = in.half - reach;
+        let soft = 1.7 / reach;
+        let cover = 0.5 * (tanh((in.at + edge) * soft) - tanh((in.at - edge) * soft));
+        return vec4(in.color.rgb, opacity * cover.x * cover.y);
+    } else if kind == 4.0 {
+        // A ring with a quarter of it brighter, at the top to begin with.
+        outside = from_circle(in.at, in.half.x, in.form.z);
+        let around = atan2(in.at.x, -in.at.y) / 6.2831853;
+        if fract(around - in.form.w + 0.125) > 0.25 {
+            opacity *= 0.32;
+        }
     } else {
         outside = from_box(in.at, in.half, radius);
     }
     // A pixel that the edge goes through is covered in part.
-    return vec4(in.color.rgb, in.color.a * clamp(0.5 - outside, 0.0, 1.0));
+    return vec4(in.color.rgb, opacity * clamp(0.5 - outside, 0.0, 1.0));
 }
 "#;
-
-/// One shape to draw: x, y, width and height in pixels, the colour with its
-/// opacity, the radius of the corners, and what it is (see the shader).
-type Shape = [f32; 10];
 
 const SHAPE_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
     array_stride: size_of::<Shape>() as u64,
     step_mode: wgpu::VertexStepMode::Instance,
-    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2],
+    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
 };
 
-fn shape(x: f32, y: f32, w: f32, h: f32, color: [u8; 3], radius: f32, kind: f32) -> Shape {
-    let [r, g, b] = color.map(srgb_to_linear);
-    [x, y, w, h, r, g, b, 1.0, radius, kind]
+/// What works turns in so many steps, this far apart. Every step that nothing
+/// else needs a frame for costs one, for as long as an agent works, which is
+/// most of the time. So there are few: it only has to be seen to move. And it is
+/// more than a second, so that the seconds next to a tab always come first and
+/// take the step along.
+const TURN_STEPS: u32 = 4;
+const TURN_STEP: Duration = Duration::from_millis(1250);
+
+/// How far what turns has turned.
+struct Turning {
+    step: u32,
+    since: Instant,
+    /// Off while the user is elsewhere.
+    on: bool,
 }
 
-fn rect(x: f32, y: f32, w: f32, h: f32, color: [u8; 3]) -> Shape {
-    shape(x, y, w, h, color, 0.0, 0.0)
+impl Turning {
+    /// For a frame that is drawn now, for whatever reason.
+    fn at(&mut self, now: Instant) -> u32 {
+        if self.on && now - self.since >= TURN_STEP / 3 {
+            self.step = (self.step + 1) % TURN_STEPS;
+            self.since = now;
+        }
+        self.step
+    }
+
+    /// When it needs a frame of its own.
+    fn due(&self) -> Option<Instant> {
+        self.on.then(|| self.since + TURN_STEP)
+    }
 }
 
 pub struct CellDraw {
@@ -124,67 +178,6 @@ pub struct CellDraw {
     pub italic: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BadgeState {
-    Idle,
-    Working,
-    NeedsInput,
-    Done,
-}
-
-pub struct TabLabel {
-    pub title: String,
-    pub active: bool,
-    pub state: BadgeState,
-}
-
-/// One row of the sidebar: a project group header, a tab entry, or the
-/// new-tab button pinned under the list.
-pub enum BarRow {
-    Header(String),
-    Tab(TabLabel),
-    NewTab(String),
-}
-
-/// The mark of a state, in the middle of a character cell at `left` and `top`.
-/// It is a shape and not a character, because fonts disagree on the size of `●`
-/// and `✓`, and many lack them.
-fn mark(state: BadgeState, palette: &Palette, left: f32, top: f32, cell: (f32, f32)) -> Option<Shape> {
-    let (color, size, kind) = match state {
-        BadgeState::Idle => return None,
-        BadgeState::Working => (palette.ansi[4], 0.5, 0.0),
-        BadgeState::NeedsInput => (palette.ansi[3], 0.5, 0.0),
-        BadgeState::Done => (palette.ansi[2], 0.7, 1.0),
-    };
-    let size = (cell.1 * size).round();
-    let x = (left + (cell.0 - size) / 2.0).round();
-    let y = (top + (cell.1 - size) / 2.0).round();
-    Some(shape(x, y, size, size, color, size / 2.0, kind))
-}
-
-/// The fuzzy tab switcher popup: a query line plus the matching tabs
-/// (`active` marks the highlighted row).
-pub struct SwitcherView {
-    pub query: String,
-    pub rows: Vec<TabLabel>,
-}
-
-pub struct ConfirmView {
-    pub message: String,
-    /// The buttons, left and right.
-    pub cancel: &'static str,
-    pub close: &'static str,
-}
-
-/// What is wrong with the settings file: a strip below the panes, which give up
-/// the room for it, so it does not cover what a program shows. While the search
-/// bar is open, the strip is above it and the two cover as much as the bar alone.
-pub struct NoticeView {
-    pub lines: Vec<String>,
-    /// The file is not in use because of it.
-    pub severe: bool,
-}
-
 /// One pane's renderable content, positioned in window pixels.
 pub struct PaneView {
     /// Top-left pixel of this pane's content area.
@@ -192,63 +185,16 @@ pub struct PaneView {
     /// Pixel size of the pane (text is clipped to it).
     pub size: (f32, f32),
     pub cells: Vec<CellDraw>,
-    /// Cursor position in pane cells (col, row); None when hidden or the
-    /// pane is not focused.
-    pub cursor: Option<(usize, usize)>,
-    /// The focused pane of the tab (gets the cursor, border, preedit).
-    pub active: bool,
-    /// Pane-level agent state, badged at the pane's top-right corner.
-    pub state: BadgeState,
-    /// The key that selects it, large, while the user is asked for one.
-    pub number: Option<char>,
+    /// Cursor position in pane cells (col, row), and its color; None when hidden
+    /// or the pane is not focused.
+    pub cursor: Option<((usize, usize), Rgb)>,
 }
-
-pub struct Snapshot {
-    /// Visible panes of the active tab.
-    pub panes: Vec<PaneView>,
-    /// Divider bars between panes, as pixel rects (x, y, w, h).
-    pub dividers: Vec<[f32; 4]>,
-    pub preedit: Option<String>,
-    pub tabs: Vec<TabLabel>,
-    pub palette: Palette,
-    /// Text for the bar at the bottom: what is searched for, or the new name
-    /// of a tab.
-    pub search: Option<String>,
-    /// When Some, the tab list renders as a grouped sidebar instead of the
-    /// top tab bar, and `tabs` is ignored.
-    pub sidebar: Option<Vec<BarRow>>,
-    /// Keybinding hint lines pinned to the bottom of the sidebar.
-    pub cheatsheet: Option<Vec<&'static str>>,
-    pub notice: Option<NoticeView>,
-    /// When Some, the tab switcher popup is drawn over the content.
-    /// Label of the new-tab button at the end of the top tab bar. Unused in
-    /// sidebar mode, where the button is a `BarRow` instead.
-    pub new_tab: Option<String>,
-    pub switcher: Option<SwitcherView>,
-    /// Modal close confirmation shared by all supported platforms.
-    pub confirm: Option<ConfirmView>,
-}
-
-/// How much larger than the terminal's text the numbers of the panes are.
-const LARGE: f32 = 3.0;
-
-/// Inner padding of popup panels (physical px).
-pub const OVERLAY_PAD: f32 = 6.0;
 
 #[derive(PartialEq, Eq, Hash)]
 struct CellKey {
     ch: char,
     bold: bool,
     italic: bool,
-}
-
-fn srgb_to_linear(c: u8) -> f32 {
-    let c = c as f32 / 255.0;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
 }
 
 /// Runs a future to completion on this thread. wgpu's are ready at once
@@ -290,6 +236,18 @@ struct Gpu {
     shape_capacity: u64,
 
     text: TextRenderer,
+    /// What the buffers hold since the last frame, to draw it again. None before
+    /// the first one.
+    drawn: Option<Drawn>,
+}
+
+#[derive(Clone)]
+struct Drawn {
+    background: Rgb,
+    /// The shapes of each layer. Its text is in `text`.
+    layers: Vec<Range<u32>>,
+    /// Some of it turns.
+    turns: bool,
 }
 
 pub struct Gfx {
@@ -313,29 +271,153 @@ pub struct Gfx {
     debug_lose_after: Option<Duration>,
     debug_lose_at: Option<Instant>,
 
-    font_system: FontSystem,
+    pub texts: Texts,
     swash_cache: SwashCache,
-    cell_buffers: HashMap<CellKey, Buffer>,
-    title_buffers: HashMap<String, Buffer>,
-    /// The key hints as laid out for `hints_for`: their lines, the width and
-    /// the most height they may take. Each with its top edge, from 0.
-    hints: Vec<(Buffer, f32)>,
-    hints_for: (Vec<&'static str>, f32, f32),
-    /// As of the last frame, for clicks: where the rows of the sidebar end,
-    /// and the height of the question in the close dialog.
-    sidebar_bottom: f32,
-    confirm_text_h: f32,
+    /// Each with how far to move it down, so that all letters are on one line
+    /// (see `Lines::baselines`).
+    cell_buffers: HashMap<CellKey, (Buffer, f32)>,
+    turning: Turning,
 
     pub cell_w: f32,
     pub cell_h: f32,
-    /// Height of the tab bar; terminal content starts below it.
-    pub bar_h: f32,
-    /// Sidebar width in physical px (user-resizable by dragging its edge).
-    sidebar_px: f32,
-    font_px: f32,
-    font_family: String,
     /// Window scale factor the metrics above were computed for.
     scale: f32,
+}
+
+/// The lines of text around the terminals, laid out. Most are the same from one
+/// frame to the next.
+pub struct Texts {
+    system: FontSystem,
+    family: String,
+    lines: Lines,
+}
+
+struct Lines {
+    font_px: f32,
+    whole: HashMap<Font, HashMap<String, Laid>>,
+    /// Those that were too long, by what they had to fit into.
+    cut: HashMap<(Font, Cut, u32), HashMap<String, Laid>>,
+    /// How far the letters stand below the top of the line in the font that was
+    /// asked for. A Japanese one that takes its place has them somewhere else,
+    /// and next to each other that shows.
+    baselines: HashMap<Font, f32>,
+}
+
+struct Laid {
+    buffer: Buffer,
+    width: f32,
+    baseline: f32,
+}
+
+impl Texts {
+    fn lay_out(&mut self, text: &str, font: Font, cut: Option<(Cut, f32)>) -> Laid {
+        let metrics = Metrics::new(font.px(self.lines.font_px), self.lines.line_h(font));
+        let mut buffer = Buffer::new(&mut self.system, metrics);
+        buffer.set_wrap(Wrap::None);
+        if let Some((cut, width)) = cut {
+            let one = EllipsizeHeightLimit::Lines(1);
+            buffer.set_ellipsize(match cut {
+                Cut::End => Ellipsize::End(one),
+                Cut::Start => Ellipsize::Start(one),
+            });
+            buffer.set_size(Some(width), None);
+        } else {
+            buffer.set_size(None, None);
+        }
+        let weight = if font.bold { Weight::BOLD } else { Weight::NORMAL };
+        let attrs = Attrs::new().family(Family::Name(&self.family)).weight(weight);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.system, false);
+        let run = buffer.layout_runs().next();
+        let (width, baseline) = run.map_or((0.0, 0.0), |run| (run.line_w, run.line_y));
+        Laid { buffer, width, baseline }
+    }
+
+    fn whole(&mut self, text: &str, font: Font) -> &Laid {
+        if !self.lines.whole.get(&font).is_some_and(|lines| lines.contains_key(text)) {
+            let laid = self.lay_out(text, font, None);
+            self.lines.whole.entry(font).or_default().insert(text.to_string(), laid);
+        }
+        &self.lines.whole[&font][text]
+    }
+
+    /// Lays out what is not yet.
+    fn prepare(&mut self, label: &Label) {
+        let cut = Lines::cut_of(label, self.whole(&label.text, label.font));
+        if let Some(key) = cut
+            && !self.lines.cut.get(&key).is_some_and(|lines| lines.contains_key(&label.text))
+        {
+            let laid = self.lay_out(&label.text, label.font, Some((key.1, key.2 as f32)));
+            self.lines.cut.entry(key).or_default().insert(label.text.clone(), laid);
+        }
+        self.baseline(label.font);
+    }
+
+    fn baseline(&mut self, font: Font) -> f32 {
+        if let Some(baseline) = self.lines.baselines.get(&font) {
+            return *baseline;
+        }
+        let baseline = self.lay_out("M", font, None).baseline;
+        self.lines.baselines.insert(font, baseline);
+        baseline
+    }
+}
+
+impl Lines {
+    /// The most that are kept.
+    const KEPT: usize = 1024;
+
+    fn new() -> Self {
+        let (whole, cut, baselines) = Default::default();
+        Self { font_px: 0.0, whole, cut, baselines }
+    }
+
+    fn line_h(&self, font: Font) -> f32 {
+        (font.px(self.font_px) * 1.35).round()
+    }
+
+    /// Whether the label has to be cut, and to how much.
+    fn cut_of(label: &Label, whole: &Laid) -> Option<(Font, Cut, u32)> {
+        // A little more than it needs is due to rounding.
+        (whole.width > label.width + 1.0)
+            .then_some((label.font, label.cut, label.width.max(1.0) as u32))
+    }
+
+    fn area(&self, label: &Label, screen: TextBounds) -> Option<TextArea<'_>> {
+        let whole = self.whole.get(&label.font)?.get(&label.text)?;
+        let laid = match Self::cut_of(label, whole) {
+            Some(key) => self.cut.get(&key)?.get(&label.text)?,
+            None => whole,
+        };
+        let bounds = label.clip.map_or(screen, |clip| TextBounds {
+            left: screen.left.max(clip.x as i32),
+            top: screen.top.max(clip.y as i32),
+            right: screen.right.min((clip.x + clip.w) as i32),
+            bottom: screen.bottom.min((clip.y + clip.h) as i32),
+        });
+        let shift = self.baselines.get(&label.font)? - laid.baseline;
+        let top = (label.middle - self.line_h(label.font) / 2.0 + shift).round();
+        Some(TextArea { buffer: &laid.buffer, left: label.x.round(), top, bounds, color: label.color })
+    }
+
+    fn forget(&mut self) {
+        self.whole.clear();
+        self.cut.clear();
+        self.baselines.clear();
+    }
+
+    fn trim(&mut self) {
+        let kept = self.whole.values().map(HashMap::len).chain(self.cut.values().map(HashMap::len));
+        if kept.sum::<usize>() > Self::KEPT {
+            self.forget();
+        }
+    }
+}
+
+impl Measure for Texts {
+    fn width(&mut self, text: &str, font: Font) -> f32 {
+        if text.is_empty() { 0.0 } else { self.whole(text, font).width }
+    }
 }
 
 /// cosmic-text picks the Han-unification fallback font by exact locale match
@@ -512,6 +594,7 @@ impl Gpu {
             shape_buf,
             shape_capacity,
             text,
+            drawn: None,
         })
     }
 }
@@ -528,17 +611,16 @@ impl Gfx {
         let display = event_loop.owned_display_handle();
         let gpu = Gpu::new(window.clone(), display.clone(), size.width, size.height).await?;
 
-        // Font setup: measure the cell box from the monospace font.
-        let mut font_system = new_font_system();
-        let font_px = (font_pt * scale).round();
-        let cell_h = (font_px * 1.35).round();
-        let cell_w = measure_cell_w(&mut font_system, font_family, font_px, cell_h);
-
         let debug_lose_after = std::env::var("YAGURA_DEBUG_LOSE_GPU")
             .ok()
             .and_then(|s| s.parse().ok())
             .map(Duration::from_secs);
-        Ok(Self {
+        let texts = Texts {
+            system: new_font_system(),
+            family: String::new(),
+            lines: Lines::new(),
+        };
+        let mut gfx = Self {
             gpu: Some(gpu),
             window,
             display,
@@ -550,22 +632,16 @@ impl Gfx {
             last_error: None,
             debug_lose_after,
             debug_lose_at: debug_lose_after.map(|after| Instant::now() + after),
-            font_system,
+            texts,
             swash_cache: SwashCache::new(),
             cell_buffers: HashMap::new(),
-            title_buffers: HashMap::new(),
-            hints: Vec::new(),
-            hints_for: Default::default(),
-            sidebar_bottom: 0.0,
-            confirm_text_h: 0.0,
-            cell_w,
-            cell_h,
-            bar_h: (cell_h * 1.5).round(),
-            sidebar_px: (cell_w * 26.0).round(),
-            font_px,
-            font_family: font_family.to_string(),
+            turning: Turning { step: 0, since: Instant::now(), on: true },
+            cell_w: 0.0,
+            cell_h: 0.0,
             scale,
-        })
+        };
+        gfx.set_font(font_family, font_pt, scale);
+        Ok(gfx)
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -578,166 +654,55 @@ impl Gfx {
         }
     }
 
+    /// The size of the window. Asking the window itself waits for an answer of the
+    /// X server.
+    pub fn size(&self) -> (f32, f32) {
+        (self.width as f32, self.height as f32)
+    }
+
     /// When a postponed GPU rebuild is due; the event loop should wake up and
     /// request a redraw then.
     pub fn rebuild_due(&self) -> Option<Instant> {
         self.rebuild_at
     }
 
-    /// Width of one tab in the tab bar for the given tab count.
-    pub fn tab_width(&self, tabs: usize, screen_w: f32) -> f32 {
-        (screen_w / tabs.max(1) as f32).min(self.cell_w * 22.0)
+    /// When the next step of what turns is due. None if nothing on the screen
+    /// does.
+    pub fn turn_due(&self) -> Option<Instant> {
+        let turns = self.gpu.as_ref()?.drawn.as_ref()?.turns;
+        self.turning.due().filter(|_| turns)
     }
 
-    /// Width of the new-tab button at the end of the top tab bar.
-    pub fn new_tab_w(&self) -> f32 {
-        (self.cell_w * 5.0).round()
-    }
-
-    /// Left edge of the new-tab button, or None when the tabs already fill
-    /// the strip and there is no room for it.
-    pub fn new_tab_x(&self, tabs: usize, screen_w: f32) -> Option<f32> {
-        let x = tabs as f32 * self.tab_width(tabs, screen_w);
-        (x + self.new_tab_w() <= screen_w).then_some(x)
+    /// Whether what turns does so.
+    pub fn set_turning(&mut self, on: bool) {
+        self.turning.on = on;
     }
 
     pub fn scale(&self) -> f32 {
         self.scale
     }
 
+    pub fn metrics(&self) -> Lengths {
+        let cell = (self.cell_w, self.cell_h);
+        Lengths { font_px: self.texts.lines.font_px, cell, scale: self.scale }
+    }
+
     /// The language the OS is in, as a locale without its region ("ja").
     pub fn os_locale(&self) -> &str {
-        self.font_system.locale()
-    }
-
-    pub fn sidebar_w(&self) -> f32 {
-        self.sidebar_px
-    }
-
-    pub fn set_sidebar_w(&mut self, w: f32) {
-        self.sidebar_px = w.clamp(self.cell_w * 10.0, self.cell_w * 60.0).round();
-    }
-
-    /// The width the sidebar has when nobody has set one.
-    pub fn automatic_sidebar_w(&self) -> f32 {
-        (self.cell_w * 26.0).round()
-    }
-
-    /// Height of a notice of so many lines; 0 when there is nothing to tell, or
-    /// no room to tell it and still use the terminal.
-    pub fn notice_h(&self, lines: usize) -> f32 {
-        let h = lines as f32 * self.cheat_line_h() + OVERLAY_PAD * 2.0;
-        if lines > 0 && self.height as f32 >= h + self.bar_h + self.cell_h * 8.0 { h } else { 0.0 }
-    }
-
-    /// Width of the button at the right end of the notice that closes it.
-    fn notice_close_w(&self) -> f32 {
-        (self.cell_w * 4.0).round()
-    }
-
-    /// Whether a click closes the notice, which moves up while `searching`.
-    pub fn notice_close_at(
-        &self,
-        lines: usize,
-        sidebar: bool,
-        searching: bool,
-        x: f64,
-        y: f64,
-    ) -> bool {
-        let h = self.notice_h(lines);
-        let top = self.search_top(searching) - h;
-        let left = (self.width as f32 - self.notice_close_w()).max(self.content_origin(sidebar).0);
-        h > 0.0
-            && x >= left as f64
-            && y >= top as f64
-            && y < (top + OVERLAY_PAD * 2.0 + self.cheat_line_h()) as f64
-    }
-
-    /// Where the search bar begins, or the window ends when there is none. It
-    /// covers the panes, but what has its place at the bottom moves up.
-    fn search_top(&self, searching: bool) -> f32 {
-        self.height as f32 - if searching { self.bar_h } else { 0.0 }
-    }
-
-    /// Height of one sidebar row.
-    pub fn row_h(&self) -> f32 {
-        (self.cell_h * 1.4).round()
-    }
-
-    /// Height of one cheatsheet line at the sidebar bottom.
-    fn cheat_line_h(&self) -> f32 {
-        (self.cell_h * 1.2).round()
-    }
-
-    /// Where the rows of the sidebar end and the cheatsheet begins.
-    pub fn sidebar_bottom(&self) -> f32 {
-        self.sidebar_bottom
-    }
-
-    /// How many rows fit into that popup.
-    pub fn switcher_room(&self) -> usize {
-        let room = self.height as f32 - self.cell_h * 2.0 - OVERLAY_PAD * 2.0;
-        ((room / self.row_h()) as usize).saturating_sub(1).max(1)
-    }
-
-    /// Panel rect (x, y, w, h) of the tab switcher popup for `rows` result
-    /// rows. The panel holds a query line plus the rows, with OVERLAY_PAD of
-    /// inner padding.
-    pub fn switcher_rect(&self, rows: usize) -> (f32, f32, f32, f32) {
-        let screen_w = self.width as f32;
-        let w = (screen_w * 0.55)
-            .clamp(self.cell_w * 24.0, self.cell_w * 64.0)
-            .min(screen_w - self.cell_w * 2.0)
-            .round();
-        let h = self.row_h() * (rows as f32 + 1.0) + OVERLAY_PAD * 2.0;
-        let x = ((screen_w - w) / 2.0).round();
-        let y = self.cell_h.round();
-        (x, y, w, h)
-    }
-
-    pub fn confirm_rect(&self) -> (f32, f32, f32, f32) {
-        let screen_w = self.width as f32;
-        let screen_h = self.height as f32;
-        let w = (screen_w * 0.65)
-            .clamp(self.cell_w * 32.0, self.cell_w * 72.0)
-            .min(screen_w - self.cell_w * 2.0)
-            .round();
-        let h = self.confirm_text_h + self.row_h() + OVERLAY_PAD * 2.0;
-        let x = ((screen_w - w) / 2.0).round();
-        let y = ((screen_h - h) / 2.0).round();
-        (x, y, w, h)
-    }
-
-    /// A click in the dialog's bottom row chooses cancel (left) or close (right).
-    pub fn confirm_action_at(&self, x: f64, y: f64) -> Option<bool> {
-        let (px, py, pw, ph) = self.confirm_rect();
-        let actions_top = py + OVERLAY_PAD + self.confirm_text_h;
-        (x >= px as f64 && x < (px + pw) as f64 && y >= actions_top as f64 && y < (py + ph) as f64)
-            .then_some(x >= (px + pw / 2.0) as f64)
-    }
-
-    /// Top-left pixel of the terminal content area.
-    pub fn content_origin(&self, sidebar: bool) -> (f32, f32) {
-        if sidebar {
-            (self.sidebar_w(), 0.0)
-        } else {
-            (0.0, self.bar_h)
-        }
+        self.texts.system.locale()
     }
 
     /// Apply a font change: recompute cell metrics and drop shaped caches.
-    /// The sidebar width is kept as-is (it may have been user-resized), which
-    /// leaves it to the caller to follow the font.
     pub fn set_font(&mut self, family: &str, font_pt: f32, scale: f32) {
-        self.font_family = family.to_string();
+        let texts = &mut self.texts;
+        texts.family = family.to_string();
+        let font_px = (font_pt * scale).round();
+        texts.lines.font_px = font_px;
+        texts.lines.forget();
         self.scale = scale;
-        self.font_px = (font_pt * scale).round();
-        self.cell_h = (self.font_px * 1.35).round();
-        self.cell_w = measure_cell_w(&mut self.font_system, family, self.font_px, self.cell_h);
-        self.bar_h = (self.cell_h * 1.5).round();
+        self.cell_h = (font_px * 1.35).round();
+        self.cell_w = measure_cell_w(&mut texts.system, family, font_px, self.cell_h);
         self.cell_buffers.clear();
-        self.title_buffers.clear();
-        self.hints_for = Default::default();
     }
 
     fn ensure_cell_buffer(&mut self, ch: char, bold: bool, italic: bool) {
@@ -745,13 +710,10 @@ impl Gfx {
         if self.cell_buffers.contains_key(&key) {
             return;
         }
-        let family = self.font_family.clone();
-        let mut buf = Buffer::new(
-            &mut self.font_system,
-            Metrics::new(self.font_px, self.cell_h),
-        );
+        let texts = &mut self.texts;
+        let mut buf = Buffer::new(&mut texts.system, Metrics::new(texts.lines.font_px, self.cell_h));
         buf.set_size(None, None);
-        let mut attrs = Attrs::new().family(Family::Name(&family));
+        let mut attrs = Attrs::new().family(Family::Name(&texts.family));
         if bold {
             attrs = attrs.weight(Weight::BOLD);
         }
@@ -760,83 +722,35 @@ impl Gfx {
         }
         let mut utf8 = [0u8; 4];
         buf.set_text(ch.encode_utf8(&mut utf8), &attrs, Shaping::Advanced, None);
-        buf.shape_until_scroll(&mut self.font_system, false);
-        self.cell_buffers.insert(key, buf);
-    }
-
-    fn make_line_buffer(&mut self, text: &str) -> Buffer {
-        self.make_buffer(text, None)
-    }
-
-    /// Wraps the text if it is wider than `width`.
-    fn make_buffer(&mut self, text: &str, width: Option<f32>) -> Buffer {
-        let mut buf = Buffer::new(
-            &mut self.font_system,
-            Metrics::new(self.font_px, self.cell_h),
-        );
-        self.fill_buffer(&mut buf, text, width);
-        buf
-    }
-
-    fn make_large_buffer(&mut self, c: char) -> Buffer {
-        let metrics = Metrics::new(self.font_px * LARGE, self.cell_h * LARGE);
-        let mut buf = Buffer::new(&mut self.font_system, metrics);
-        self.fill_buffer(&mut buf, c.encode_utf8(&mut [0; 4]), None);
-        buf
-    }
-
-    fn fill_buffer(&mut self, buf: &mut Buffer, text: &str, width: Option<f32>) {
-        let family = self.font_family.clone();
-        buf.set_size(width, None);
-        buf.set_text(
-            text,
-            &Attrs::new().family(Family::Name(&family)),
-            Shaping::Advanced,
-            None,
-        );
-        buf.shape_until_scroll(&mut self.font_system, false);
-    }
-
-    /// Lays the key hints out for a sidebar with room for text `width` wide,
-    /// and returns their height. Hints that share a line but do not fit on it
-    /// get one each, and one that is still too long is wrapped. The tabs are
-    /// more important: hints that would go past `max_h` are left out.
-    fn lay_out_hints(&mut self, lines: &[&'static str], width: f32, max_h: f32) -> f32 {
-        let line_h = self.cheat_line_h();
-        let height = |buf: &Buffer, cell_h: f32| {
-            line_h + buf.layout_runs().count().saturating_sub(1) as f32 * cell_h
-        };
-        let wanted = (lines.to_vec(), width, max_h);
-        if self.hints_for != wanted {
-            self.hints_for = wanted;
-            self.hints.clear();
-            let mut top = 0.0;
-            'lines: for line in lines {
-                let whole = self.make_buffer(line, Some(width));
-                let buffers = if whole.layout_runs().count() > 1 {
-                    let hints = line.split("  ").map(str::trim);
-                    hints.map(|hint| self.make_buffer(hint, Some(width))).collect()
-                } else {
-                    vec![whole]
-                };
-                for buf in buffers {
-                    let h = height(&buf, self.cell_h);
-                    if top + h > max_h {
-                        break 'lines;
-                    }
-                    self.hints.push((buf, top));
-                    top += h;
-                }
-            }
-        }
-        self.hints.last().map_or(0.0, |(buf, top)| top + height(buf, self.cell_h))
+        buf.shape_until_scroll(&mut texts.system, false);
+        let baseline = buf.layout_runs().next().map(|run| run.line_y);
+        let shift = baseline.map_or(0.0, |baseline| texts.baseline(Font::NORMAL) - baseline);
+        self.cell_buffers.insert(key, (buf, shift.round()));
     }
 
     /// Draw one frame. Returns true if it was presented, false if it was
     /// skipped (surface unavailable, GPU being rebuilt, or an error, which is
     /// logged here).
-    pub fn render(&mut self, snap: &Snapshot) -> bool {
-        match self.draw(snap) {
+    pub fn render(&mut self, background: Rgb, panes: &[PaneView], picture: &Picture) -> bool {
+        let drawn = self.draw(background, panes, picture);
+        self.report(drawn)
+    }
+
+    /// Draw the last frame again, with what turns one step further. Returns
+    /// false if there is none to draw, or as above.
+    pub fn render_again(&mut self) -> bool {
+        // Counts as done even if there is nothing to draw into, or it would be
+        // due again at once.
+        self.turning.at(Instant::now());
+        let drawn = self.acquire_frame().map(|frame| match frame {
+            Some(frame) => self.paint(frame),
+            None => false,
+        });
+        self.report(drawn)
+    }
+
+    fn report(&mut self, drawn: Result<bool>) -> bool {
+        match drawn {
             Ok(presented) => {
                 if presented && self.failed_frames > 0 {
                     diag::log(format!(
@@ -955,638 +869,49 @@ impl Gfx {
         }
     }
 
-    fn draw(&mut self, snap: &Snapshot) -> Result<bool> {
+    fn draw(&mut self, background: Rgb, panes: &[PaneView], picture: &Picture) -> Result<bool> {
         let Some(frame) = self.acquire_frame()? else {
             return Ok(false);
         };
-        let screen_w = self.width as f32;
-        let screen_h = self.height as f32;
-
-        // Background rects: cell backgrounds, then cursor, then preedit backdrop.
         let mut shapes: Vec<Shape> = Vec::new();
-        let push_rect = |shapes: &mut Vec<Shape>, x, y, w, h, c| shapes.push(rect(x, y, w, h, c));
-        // Space reserved at the sidebar bottom for the keybinding cheatsheet.
-        let title_pad = (self.cell_w * 0.8).round();
-        let sidebar_bottom = match (&snap.sidebar, &snap.cheatsheet) {
-            (Some(_), Some(lines)) if !lines.is_empty() => {
-                let width = self.sidebar_w() - title_pad * 1.1;
-                let h = self.lay_out_hints(lines, width, screen_h / 2.0);
-                self.search_top(snap.search.is_some()) - (h + OVERLAY_PAD * 2.0)
+        let mut layers = Vec::new();
+        for (i, layer) in picture.layers.iter().enumerate() {
+            let start = shapes.len() as u32;
+            shapes.extend_from_slice(&layer.shapes);
+            if i == 0 {
+                panes.iter().for_each(|pane| self.fill_cells(pane, &mut shapes));
             }
-            _ => screen_h,
-        };
-        self.sidebar_bottom = sidebar_bottom;
-
-        // Tab list backdrop: grouped sidebar, or the top tab bar where the
-        // active tab gets the content background color so it reads as
-        // connected to the terminal below it.
-        let tab_w = self.tab_width(snap.tabs.len(), screen_w);
-        if let Some(rows) = &snap.sidebar {
-            let sw = self.sidebar_w();
-            let row_h = self.row_h();
-            push_rect(
-                &mut shapes,
-                0.0,
-                0.0,
-                sw,
-                screen_h,
-                snap.palette.tab_bar_bg,
-            );
-            for (i, row) in rows.iter().enumerate() {
-                if let BarRow::Tab(label) = row {
-                    if label.active {
-                        push_rect(
-                            &mut shapes,
-                            0.0,
-                            i as f32 * row_h,
-                            sw,
-                            row_h,
-                            snap.palette.bg,
-                        );
-                    }
-                }
-            }
-            if sidebar_bottom < screen_h {
-                push_rect(
-                    &mut shapes,
-                    0.0,
-                    sidebar_bottom,
-                    sw,
-                    screen_h - sidebar_bottom,
-                    snap.palette.tab_bar_bg,
-                );
-                push_rect(
-                    &mut shapes,
-                    0.0,
-                    sidebar_bottom,
-                    sw,
-                    1.0,
-                    snap.palette.ansi[8],
-                );
-            }
-        } else {
-            push_rect(
-                &mut shapes,
-                0.0,
-                0.0,
-                screen_w,
-                self.bar_h,
-                snap.palette.tab_bar_bg,
-            );
-            for (i, tab) in snap.tabs.iter().enumerate() {
-                if tab.active {
-                    push_rect(
-                        &mut shapes,
-                        i as f32 * tab_w,
-                        0.0,
-                        tab_w,
-                        self.bar_h,
-                        snap.palette.bg,
-                    );
-                }
-            }
+            layers.push(start..shapes.len() as u32);
         }
 
-        // Text buffers for the new-tab button, in whichever bar holds it.
-        if let Some(label) = &snap.new_tab {
-            if !self.title_buffers.contains_key(label) {
-                let buf = self.make_line_buffer(label);
-                self.title_buffers.insert(label.clone(), buf);
+        self.texts.lines.trim();
+        for label in picture.layers.iter().flat_map(|layer| &layer.labels) {
+            self.texts.prepare(label);
+        }
+        // One cached shaped buffer per unique (char, bold, italic).
+        for cell in panes.iter().flat_map(|pane| &pane.cells) {
+            if cell.ch != ' ' {
+                self.ensure_cell_buffer(cell.ch, cell.bold, cell.italic);
             }
         }
-
-        for pane in &snap.panes {
-            let (px, py) = pane.origin;
-            for cell in &pane.cells {
-                if let Some(bg) = cell.bg {
-                    push_rect(
-                        &mut shapes,
-                        px + cell.col as f32 * self.cell_w,
-                        py + cell.row as f32 * self.cell_h,
-                        self.cell_w,
-                        self.cell_h,
-                        bg,
-                    );
-                }
-            }
-            if let Some((col, row)) = pane.cursor {
-                push_rect(
-                    &mut shapes,
-                    px + col as f32 * self.cell_w,
-                    py + row as f32 * self.cell_h,
-                    self.cell_w,
-                    self.cell_h,
-                    snap.palette.cursor,
-                );
-            }
-        }
-        for d in &snap.dividers {
-            push_rect(&mut shapes, d[0], d[1], d[2], d[3], snap.palette.ansi[8]);
-        }
-        // Focused-pane border, only worth drawing in a split view.
-        if snap.panes.len() > 1 {
-            if let Some(p) = snap.panes.iter().find(|p| p.active) {
-                let (px, py) = p.origin;
-                let (pw, ph) = p.size;
-                let c = snap.palette.cursor;
-                push_rect(&mut shapes, px, py, pw, 1.0, c);
-                push_rect(&mut shapes, px, py + ph - 1.0, pw, 1.0, c);
-                push_rect(&mut shapes, px, py, 1.0, ph, c);
-                push_rect(&mut shapes, px + pw - 1.0, py, 1.0, ph, c);
-            }
-        }
-
-        // Preedit: anchored at the focused pane's cursor; shape it first so
-        // we know how wide its backdrop must be.
-        let preedit_anchor = snap
-            .panes
-            .iter()
-            .find(|p| p.active)
-            .and_then(|p| p.cursor.map(|c| (p.origin, c)));
-        let preedit_buf = snap
-            .preedit
-            .as_deref()
-            .map(|text| self.make_line_buffer(text));
-        if let (Some(buf), Some(((px, py), (col, row)))) = (preedit_buf.as_ref(), preedit_anchor) {
-            let width = buf
-                .layout_runs()
-                .next()
-                .and_then(|run| run.glyphs.last().map(|g| g.x + g.w))
-                .unwrap_or(0.0);
-            push_rect(
-                &mut shapes,
-                px + col as f32 * self.cell_w,
-                py + row as f32 * self.cell_h,
-                width.max(self.cell_w),
-                self.cell_h,
-                snap.palette.preedit_bg,
-            );
-        }
-
-        // The notice sits on the bottom edge next to the sidebar, in the look of
-        // the cheatsheet there.
-        let notice_h = self.notice_h(snap.notice.as_ref().map_or(0, |notice| notice.lines.len()));
-        let notice_left = self.content_origin(snap.sidebar.is_some()).0;
-        let notice_top = self.search_top(snap.search.is_some()) - notice_h;
-        let notice_text_left = notice_left + (self.cell_w * 2.5).round();
-        let notice_close_left = screen_w - self.notice_close_w();
-        let mut notice_bufs = Vec::new();
-        if let Some(notice) = snap.notice.as_ref().filter(|_| notice_h > 0.0) {
-            let w = (screen_w - notice_left).max(0.0);
-            push_rect(&mut shapes, notice_left, notice_top, w, notice_h, snap.palette.tab_bar_bg);
-            push_rect(&mut shapes, notice_left, notice_top, w, 1.0, snap.palette.ansi[8]);
-            for line in &notice.lines {
-                let mut buf = self.make_line_buffer(line);
-                buf.set_wrap(Wrap::None);
-                buf.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
-                buf.set_size(Some(notice_close_left - notice_text_left), None);
-                buf.shape_until_scroll(&mut self.font_system, false);
-                notice_bufs.push(buf);
-            }
-            self.ensure_cell_buffer('!', true, false);
-            self.ensure_cell_buffer('×', false, false);
-        }
-
-        // Overlay rects draw after the terminal text so popups cover it.
-        let mut overlay: Vec<Shape> = Vec::new();
-        // Pane state badges at each pane's top-right corner — only in a split
-        // view (the tab badge covers the single-pane case) and only while no
-        // popup could sit on top of them.
-        let pane_badges = snap.panes.len() > 1 && snap.switcher.is_none() && snap.confirm.is_none();
-        if pane_badges {
-            for p in &snap.panes {
-                if p.state != BadgeState::Idle {
-                    let w = (self.cell_w * 2.2).round();
-                    push_rect(
-                        &mut overlay,
-                        p.origin.0 + p.size.0 - w,
-                        p.origin.1,
-                        w,
-                        self.cell_h,
-                        snap.palette.tab_bar_bg,
-                    );
-                }
-            }
-        }
-        // The numbers of the panes, each on a plate in the middle of its pane.
-        let mut numbers: Vec<(Buffer, f32, f32, [u8; 3])> = Vec::new();
-        for p in &snap.panes {
-            let Some(number) = p.number else { continue };
-            let (w, h) = (self.cell_w * (LARGE + 2.0), self.cell_h * LARGE);
-            let x = (p.origin.0 + (p.size.0 - w) / 2.0).round();
-            let y = (p.origin.1 + (p.size.1 - h) / 2.0).round();
-            push_rect(&mut overlay, x, y, w, h, snap.palette.tab_bar_bg);
-            // tmux: red for the one that has the focus, blue for the others.
-            let color = snap.palette.ansi[if p.active { 1 } else { 4 }];
-            numbers.push((self.make_large_buffer(number), x + self.cell_w, y, color));
-        }
-        let search_buf = snap
-            .search
-            .as_deref()
-            .map(|text| self.make_line_buffer(text));
-        if search_buf.is_some() {
-            push_rect(
-                &mut overlay,
-                0.0,
-                screen_h - self.bar_h,
-                screen_w,
-                self.bar_h,
-                snap.palette.tab_bar_bg,
-            );
-        }
-        let switcher_buf = snap
-            .switcher
-            .as_ref()
-            .map(|sw| self.make_line_buffer(&sw.query));
-        if let Some(sw) = &snap.switcher {
-            let (px, py, pw, ph) = self.switcher_rect(sw.rows.len());
-            let row_h = self.row_h();
-            push_rect(
-                &mut overlay,
-                px - 1.0,
-                py - 1.0,
-                pw + 2.0,
-                ph + 2.0,
-                snap.palette.ansi[8],
-            );
-            push_rect(&mut overlay, px, py, pw, ph, snap.palette.tab_bar_bg);
-            for (k, row) in sw.rows.iter().enumerate() {
-                if row.active {
-                    push_rect(
-                        &mut overlay,
-                        px,
-                        py + OVERLAY_PAD + row_h * (k as f32 + 1.0),
-                        pw,
-                        row_h,
-                        snap.palette.selection_bg,
-                    );
-                }
-            }
-        }
-        let confirm_buffers = snap.confirm.as_ref().map(|confirm| {
-            let row_h = self.row_h();
-            let width = self.confirm_rect().2 - title_pad * 1.5;
-            let message = self.make_buffer(&confirm.message, Some(width));
-            let more = message.layout_runs().count().saturating_sub(1) as f32;
-            // The buttons stay on screen, however long the message is.
-            let room = screen_h - row_h - OVERLAY_PAD * 2.0;
-            self.confirm_text_h = (row_h + more * self.cell_h).min(room).max(row_h);
-            (
-                message,
-                self.make_line_buffer(confirm.cancel),
-                self.make_line_buffer(confirm.close),
-            )
-        });
-        if snap.confirm.is_some() {
-            let (px, py, pw, ph) = self.confirm_rect();
-            let row_h = self.row_h();
-            push_rect(
-                &mut overlay,
-                px - 1.0,
-                py - 1.0,
-                pw + 2.0,
-                ph + 2.0,
-                snap.palette.ansi[8],
-            );
-            push_rect(&mut overlay, px, py, pw, ph, snap.palette.tab_bar_bg);
-            push_rect(
-                &mut overlay,
-                px + pw / 2.0,
-                py + OVERLAY_PAD + self.confirm_text_h,
-                pw / 2.0,
-                row_h,
-                snap.palette.selection_bg,
-            );
-        }
-
-        // Text: one cached shaped buffer per unique (char, bold, italic).
-        for pane in &snap.panes {
-            for cell in &pane.cells {
-                if cell.ch != ' ' {
-                    self.ensure_cell_buffer(cell.ch, cell.bold, cell.italic);
-                }
-            }
-        }
-        if self.title_buffers.len() > 256 {
-            self.title_buffers.clear();
-        }
-        for tab in &snap.tabs {
-            if !self.title_buffers.contains_key(&tab.title) {
-                let buf = self.make_line_buffer(&tab.title);
-                self.title_buffers.insert(tab.title.clone(), buf);
-            }
-        }
-        if let Some(rows) = &snap.sidebar {
-            let texts: Vec<String> = rows
-                .iter()
-                .map(|row| match row {
-                    BarRow::Header(text) | BarRow::NewTab(text) => text.clone(),
-                    BarRow::Tab(label) => label.title.clone(),
-                })
-                .collect();
-            for text in texts {
-                if !self.title_buffers.contains_key(&text) {
-                    let buf = self.make_line_buffer(&text);
-                    self.title_buffers.insert(text, buf);
-                }
-            }
-        }
-        if let Some(sw) = &snap.switcher {
-            let texts: Vec<String> = sw.rows.iter().map(|r| r.title.clone()).collect();
-            for text in texts {
-                if !self.title_buffers.contains_key(&text) {
-                    let buf = self.make_line_buffer(&text);
-                    self.title_buffers.insert(text, buf);
-                }
-            }
-        }
-
-        let bounds = TextBounds {
+        let screen = TextBounds {
             left: 0,
             top: 0,
             right: self.width as i32,
             bottom: self.height as i32,
         };
-        let cell_count: usize = snap.panes.iter().map(|p| p.cells.len()).sum();
-        let mut areas: Vec<TextArea> = Vec::with_capacity(cell_count + snap.tabs.len() + 8);
-        let title_top = ((self.bar_h - self.cell_h) / 2.0).round();
+        let lines = &self.texts.lines;
+        let labels = |layer: &Layer| -> Vec<TextArea> {
+            layer.labels.iter().filter_map(|label| lines.area(label, screen)).collect()
+        };
+        let mut areas: Vec<Vec<TextArea>> = picture.layers.iter().map(labels).collect();
         let cell = (self.cell_w, self.cell_h);
-        if let Some(rows) = &snap.sidebar {
-            let sw = self.sidebar_w();
-            let row_h = self.row_h();
-            for (i, row) in rows.iter().enumerate() {
-                let y = i as f32 * row_h;
-                // Rows never overlap the cheatsheet pinned at the bottom.
-                if y + row_h > sidebar_bottom {
-                    break;
-                }
-                let text_top = (y + (row_h - self.cell_h) / 2.0).round();
-                let row_bounds = TextBounds {
-                    left: 0,
-                    top: y as i32,
-                    right: (sw - title_pad * 0.5) as i32,
-                    bottom: (y + row_h) as i32,
-                };
-                match row {
-                    BarRow::Header(text) | BarRow::NewTab(text) => {
-                        let buf = self.title_buffers.get(text).unwrap();
-                        let (fg, right) = match row {
-                            // Just fits the narrowest sidebar, up to its edge.
-                            BarRow::NewTab(_) => (snap.palette.fg, sw as i32),
-                            _ => (snap.palette.tab_inactive_fg, row_bounds.right),
-                        };
-                        areas.push(TextArea {
-                            buffer: buf,
-                            left: title_pad * 0.6,
-                            top: text_top,
-                            bounds: TextBounds { right, ..row_bounds },
-                            color: fg,
-                        });
-                    }
-                    BarRow::Tab(label) => {
-                        let mut text_left = title_pad + self.cell_w * 0.8;
-                        shapes.extend(mark(label.state, &snap.palette, text_left, text_top, cell));
-                        text_left += self.cell_w * 1.6;
-                        let buf = self.title_buffers.get(&label.title).unwrap();
-                        let fg = if label.active {
-                            snap.palette.fg
-                        } else {
-                            snap.palette.tab_inactive_fg
-                        };
-                        areas.push(TextArea {
-                            buffer: buf,
-                            left: text_left,
-                            top: text_top,
-                            bounds: row_bounds,
-                            color: fg,
-                        });
-                    }
-                }
-            }
-        } else {
-            for (i, tab) in snap.tabs.iter().enumerate() {
-                let x = i as f32 * tab_w;
-                let tab_bounds = TextBounds {
-                    left: x as i32,
-                    top: 0,
-                    right: (x + tab_w - title_pad) as i32,
-                    bottom: self.bar_h as i32,
-                };
-                let mut text_left = x + title_pad;
-                if let Some(mark) = mark(tab.state, &snap.palette, text_left, title_top, cell) {
-                    // Many tabs leave no room for it.
-                    if text_left + self.cell_w <= tab_bounds.right as f32 {
-                        shapes.push(mark);
-                    }
-                    text_left += self.cell_w * 1.6;
-                }
-                let buf = self.title_buffers.get(&tab.title).unwrap();
-                let fg = if tab.active {
-                    snap.palette.fg
-                } else {
-                    snap.palette.tab_inactive_fg
-                };
-                areas.push(TextArea {
-                    buffer: buf,
-                    left: text_left,
-                    top: title_top,
-                    bounds: tab_bounds,
-                    color: fg,
-                });
-            }
-            // The new-tab button sits right after the last tab, when the
-            // strip has not already filled the window.
-            if let Some((label, x)) = snap
-                .new_tab
-                .as_ref()
-                .zip(self.new_tab_x(snap.tabs.len(), screen_w))
-            {
-                let fg = snap.palette.tab_inactive_fg;
-                areas.push(TextArea {
-                    buffer: self.title_buffers.get(label).unwrap(),
-                    left: x + (self.cell_w * 0.8).round(),
-                    top: title_top,
-                    bounds: TextBounds {
-                        left: x as i32,
-                        top: 0,
-                        right: (x + self.new_tab_w()) as i32,
-                        bottom: self.bar_h as i32,
-                    },
-                    color: fg,
-                });
-            }
+        for pane in panes {
+            write_cells(pane, &self.cell_buffers, cell, &mut areas[0]);
         }
-        for pane in &snap.panes {
-            let (px, py) = pane.origin;
-            let pane_bounds = TextBounds {
-                left: px as i32,
-                top: py as i32,
-                right: (px + pane.size.0) as i32,
-                // The notice is over the last rows while it makes way for the
-                // search bar.
-                bottom: (py + pane.size.1).min(notice_top) as i32,
-            };
-            for cell in &pane.cells {
-                if cell.ch == ' ' {
-                    continue;
-                }
-                let key = CellKey {
-                    ch: cell.ch,
-                    bold: cell.bold,
-                    italic: cell.italic,
-                };
-                let buf = self.cell_buffers.get(&key).unwrap();
-                areas.push(TextArea {
-                    buffer: buf,
-                    left: px + cell.col as f32 * self.cell_w,
-                    top: py + cell.row as f32 * self.cell_h,
-                    bounds: pane_bounds,
-                    color: cell.fg,
-                });
-            }
-        }
-        if let (Some(buf), Some(((px, py), (col, row)))) = (preedit_buf.as_ref(), preedit_anchor) {
-            areas.push(TextArea {
-                buffer: buf,
-                left: px + col as f32 * self.cell_w,
-                top: py + row as f32 * self.cell_h,
-                bounds,
-                color: snap.palette.fg,
-            });
-        }
-        if let (Some(_), Some(_)) = (&snap.sidebar, &snap.cheatsheet) {
-            let sw = self.sidebar_w();
-            let fg = snap.palette.tab_inactive_fg;
-            for (buf, top) in &self.hints {
-                let top = sidebar_bottom + OVERLAY_PAD + top;
-                areas.push(TextArea {
-                    buffer: buf,
-                    left: title_pad * 0.6,
-                    top: (top + (self.cheat_line_h() - self.cell_h) / 2.0).round(),
-                    bounds: TextBounds {
-                        left: 0,
-                        top: sidebar_bottom as i32,
-                        right: (sw - title_pad * 0.5) as i32,
-                        bottom: screen_h as i32,
-                    },
-                    color: fg,
-                });
-            }
-        }
-        if let Some(notice) = snap.notice.as_ref().filter(|_| notice_h > 0.0) {
-            let first_top = notice_top + OVERLAY_PAD + (self.cheat_line_h() - self.cell_h) / 2.0;
-            let line_top = |k: usize| (first_top + k as f32 * self.cheat_line_h()).round();
-            let color = snap.palette.ansi[if notice.severe { 1 } else { 3 }];
-            for (ch, bold, left, color) in [
-                ('!', true, notice_left + self.cell_w, color),
-                ('×', false, notice_close_left + (self.cell_w * 1.5).round(), snap.palette.fg),
-            ] {
-                if let Some(buffer) = self.cell_buffers.get(&CellKey { ch, bold, italic: false }) {
-                    areas.push(TextArea { buffer, left, top: line_top(0), bounds, color });
-                }
-            }
-            for (k, buffer) in notice_bufs.iter().enumerate() {
-                areas.push(TextArea {
-                    buffer,
-                    left: notice_text_left,
-                    top: line_top(k),
-                    bounds: TextBounds { right: notice_close_left as i32, ..bounds },
-                    color: snap.palette.fg,
-                });
-            }
-        }
-        let mut overlay_areas: Vec<TextArea> = Vec::new();
-        if pane_badges {
-            for p in &snap.panes {
-                let left = p.origin.0 + p.size.0 - (self.cell_w * 1.6).round();
-                overlay.extend(mark(p.state, &snap.palette, left, p.origin.1, cell));
-            }
-        }
-        for (buffer, left, top, color) in &numbers {
-            overlay_areas.push(TextArea { buffer, left: *left, top: *top, bounds, color: *color });
-        }
-        if let Some(buf) = search_buf.as_ref() {
-            overlay_areas.push(TextArea {
-                buffer: buf,
-                left: title_pad,
-                top: screen_h - self.bar_h + title_top,
-                bounds,
-                color: snap.palette.fg,
-            });
-        }
-        if let Some(sw) = &snap.switcher {
-            let (px, py, pw, _ph) = self.switcher_rect(sw.rows.len());
-            let row_h = self.row_h();
-            let text_pad = (self.cell_w * 0.8).round();
-            let panel_bounds = |top: f32| TextBounds {
-                left: px as i32,
-                top: top as i32,
-                right: (px + pw - text_pad * 0.5) as i32,
-                bottom: (top + row_h) as i32,
-            };
-            let query_top = (py + OVERLAY_PAD + (row_h - self.cell_h) / 2.0).round();
-            overlay_areas.push(TextArea {
-                buffer: switcher_buf.as_ref().unwrap(),
-                left: px + text_pad,
-                top: query_top,
-                bounds: panel_bounds(py + OVERLAY_PAD),
-                color: snap.palette.fg,
-            });
-            for (k, row) in sw.rows.iter().enumerate() {
-                let y = py + OVERLAY_PAD + row_h * (k as f32 + 1.0);
-                let text_top = (y + (row_h - self.cell_h) / 2.0).round();
-                let mut text_left = px + text_pad + self.cell_w * 0.4;
-                overlay.extend(mark(row.state, &snap.palette, text_left, text_top, cell));
-                text_left += self.cell_w * 1.6;
-                let buf = self.title_buffers.get(&row.title).unwrap();
-                let fg = if row.active {
-                    snap.palette.fg
-                } else {
-                    snap.palette.tab_inactive_fg
-                };
-                overlay_areas.push(TextArea {
-                    buffer: buf,
-                    left: text_left,
-                    top: text_top,
-                    bounds: panel_bounds(y),
-                    color: fg,
-                });
-            }
-        }
-        if let Some((message, cancel, close)) = confirm_buffers.as_ref() {
-            let (px, py, pw, _) = self.confirm_rect();
-            let text_h = self.confirm_text_h;
-            let (row_h, half) = (self.row_h(), pw / 2.0);
-            for (buffer, x, y, w, h) in [
-                (message, px, py + OVERLAY_PAD, pw, text_h),
-                (cancel, px, py + OVERLAY_PAD + text_h, half, row_h),
-                (close, px + half, py + OVERLAY_PAD + text_h, half, row_h),
-            ] {
-                overlay_areas.push(TextArea {
-                    buffer,
-                    left: x + title_pad,
-                    top: (y + (row_h - self.cell_h) / 2.0).round(),
-                    bounds: TextBounds {
-                        left: x as i32,
-                        top: y as i32,
-                        right: (x + w - title_pad * 0.5) as i32,
-                        bottom: (y + h) as i32,
-                    },
-                    color: snap.palette.fg,
-                });
-            }
-        }
-
-        let base_shapes = shapes.len() as u32;
-        shapes.extend_from_slice(&overlay);
-        let all_shapes = shapes.len() as u32;
 
         let gpu = self.gpu.as_mut().expect("acquire_frame returned a frame");
-        gpu.queue.write_buffer(
-            &gpu.globals_buf,
-            0,
-            bytemuck::cast_slice(&[screen_w, screen_h, 0.0, 0.0]),
-        );
+        gpu.drawn = None;
         let shape_bytes: &[u8] = bytemuck::cast_slice(&shapes);
         if shape_bytes.len() as u64 > gpu.shape_capacity {
             gpu.shape_capacity = (shape_bytes.len() as u64).next_power_of_two();
@@ -1600,15 +925,63 @@ impl Gfx {
         if !shapes.is_empty() {
             gpu.queue.write_buffer(&gpu.shape_buf, 0, shape_bytes);
         }
-
         gpu.text.prepare(
             &gpu.device,
             &gpu.queue,
-            &mut self.font_system,
+            &mut self.texts.system,
             &mut self.swash_cache,
-            &[&areas, &overlay_areas],
+            &areas.iter().map(Vec::as_slice).collect::<Vec<_>>(),
         )?;
+        gpu.drawn = Some(Drawn { background, layers, turns: picture.turns });
+        Ok(self.paint(frame))
+    }
 
+    /// The backgrounds of the characters, and the cursor.
+    fn fill_cells(&self, pane: &PaneView, shapes: &mut Vec<Shape>) {
+        let (px, py) = pane.origin;
+        let mut fill = |col: usize, row: usize, count: usize, color: Rgb| {
+            let [r, g, b] = color.map(to_linear);
+            shapes.push([
+                px + col as f32 * self.cell_w,
+                py + row as f32 * self.cell_h,
+                count as f32 * self.cell_w,
+                self.cell_h,
+                r, g, b, 1.0,
+                0.0, 0.0, 0.0, 0.0,
+            ]);
+        };
+        // One shape for all that are next to each other and have the same.
+        let mut run: Option<(usize, usize, usize, Rgb)> = None;
+        for cell in &pane.cells {
+            let Some(bg) = cell.bg else { continue };
+            match &mut run {
+                Some((col, row, count, color))
+                    if (*row, *col + *count, *color) == (cell.row, cell.col, bg) =>
+                {
+                    *count += 1;
+                }
+                _ => {
+                    if let Some((col, row, count, color)) = run.replace((cell.col, cell.row, 1, bg)) {
+                        fill(col, row, count, color);
+                    }
+                }
+            }
+        }
+        if let Some((col, row, count, color)) = run {
+            fill(col, row, count, color);
+        }
+        if let Some(((col, row), color)) = pane.cursor {
+            fill(col, row, 1, color);
+        }
+    }
+
+    /// Draws what is in the buffers and presents it.
+    fn paint(&mut self, frame: wgpu::SurfaceTexture) -> bool {
+        let turn = self.turning.at(Instant::now()) as f32 / TURN_STEPS as f32;
+        let globals = [self.width as f32, self.height as f32, turn, 0.0];
+        let gpu = self.gpu.as_mut().expect("acquire_frame returned a frame");
+        let Some(drawn) = &gpu.drawn else { return false };
+        gpu.queue.write_buffer(&gpu.globals_buf, 0, bytemuck::cast_slice(&globals));
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1616,12 +989,7 @@ impl Gfx {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
-            let clear = wgpu::Color {
-                r: srgb_to_linear(snap.palette.bg[0]) as f64,
-                g: srgb_to_linear(snap.palette.bg[1]) as f64,
-                b: srgb_to_linear(snap.palette.bg[2]) as f64,
-                a: 1.0,
-            };
+            let [r, g, b] = drawn.background.map(|c| to_linear(c) as f64);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1629,7 +997,7 @@ impl Gfx {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1639,28 +1007,72 @@ impl Gfx {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &gpu.globals_bind, &[]);
-            if base_shapes > 0 {
-                pass.set_pipeline(&gpu.shape_pipeline);
-                pass.set_vertex_buffer(0, gpu.shape_buf.slice(..));
-                pass.draw(0..6, 0..base_shapes);
+            for (i, shapes) in drawn.layers.iter().enumerate() {
+                if !shapes.is_empty() {
+                    pass.set_pipeline(&gpu.shape_pipeline);
+                    pass.set_vertex_buffer(0, gpu.shape_buf.slice(..));
+                    pass.draw(0..6, shapes.clone());
+                }
+                gpu.text.render(&mut pass, i);
             }
-            gpu.text.render(&mut pass, 0);
-            if all_shapes > base_shapes {
-                pass.set_pipeline(&gpu.shape_pipeline);
-                pass.set_vertex_buffer(0, gpu.shape_buf.slice(..));
-                pass.draw(0..6, base_shapes..all_shapes);
-            }
-            gpu.text.render(&mut pass, 1);
         }
         gpu.queue.submit(Some(encoder.finish()));
         gpu.queue.present(frame);
-        Ok(true)
+        true
+    }
+}
+
+fn write_cells<'a>(
+    pane: &PaneView,
+    buffers: &'a HashMap<CellKey, (Buffer, f32)>,
+    (cell_w, cell_h): (f32, f32),
+    areas: &mut Vec<TextArea<'a>>,
+) {
+    let (px, py) = pane.origin;
+    let bounds = TextBounds {
+        left: px as i32,
+        top: py as i32,
+        right: (px + pane.size.0) as i32,
+        bottom: (py + pane.size.1) as i32,
+    };
+    areas.reserve(pane.cells.len());
+    for cell in pane.cells.iter().filter(|cell| cell.ch != ' ') {
+        let key = CellKey { ch: cell.ch, bold: cell.bold, italic: cell.italic };
+        let (buffer, shift) = &buffers[&key];
+        areas.push(TextArea {
+            buffer,
+            left: px + cell.col as f32 * cell_w,
+            top: py + cell.row as f32 * cell_h + shift,
+            bounds,
+            color: cell.fg,
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_font_locale;
+    use super::{TURN_STEP, TURN_STEPS, Turning, normalize_font_locale};
+
+    #[test]
+    fn what_turns_shares_the_frames_of_others() {
+        let start = std::time::Instant::now();
+        let new = || Turning { step: 0, since: start, on: true };
+        // With nothing else to draw, every step has its frame.
+        let mut turning = new();
+        for step in 1..10 {
+            assert_eq!(turning.at(turning.due().unwrap()), step % TURN_STEPS);
+        }
+        // A program that writes, or a clock with another beat, has its own frames.
+        for pause in [TURN_STEP / 8, TURN_STEP / 2, TURN_STEP - TURN_STEP / 100] {
+            let mut turning = new();
+            for i in 1..50 {
+                assert!(turning.due().unwrap() > start + pause * i);
+                turning.at(start + pause * i);
+            }
+        }
+        let mut turning = Turning { on: false, ..new() };
+        assert_eq!((turning.at(start + TURN_STEP * 9), turning.due()), (0, None));
+    }
 
     #[test]
     fn block_on_waits_for_the_wake_up() {

@@ -135,9 +135,9 @@ impl<T: EventListener> CopyMode<T> {
     }
 
     /// How far it is scrolled up, and how far it can be.
-    pub fn position(&self) -> String {
+    pub fn position(&self) -> (usize, usize) {
         let term = self.term.lock();
-        format!("[{}/{}]", term.grid().display_offset(), term.history_size())
+        (term.grid().display_offset(), term.history_size())
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -455,25 +455,25 @@ mod tests {
     fn pages_scroll() {
         let lines: Vec<String> = (0..100).map(|i| format!("line {i}")).collect();
         let mut copy = copy_mode(20, 10, &lines.join("\n"));
-        assert_eq!(copy.position(), "[0/90]");
+        assert_eq!(copy.position(), (0, 90));
         assert_eq!(copy.at(), (9, 7));
         copy.go(To::HalfPageUp);
-        assert_eq!((copy.at(), copy.position()), ((4, 6), "[5/90]".into()));
+        assert_eq!((copy.at(), copy.position()), ((4, 6), (5, 90)));
         copy.go(To::PageUp);
-        assert_eq!((copy.at(), copy.position()), ((-4, 6), "[13/90]".into()));
+        assert_eq!((copy.at(), copy.position()), ((-4, 6), (13, 90)));
         copy.go(To::PageDown);
         copy.go(To::HalfPageDown);
-        assert_eq!((copy.at(), copy.position()), ((9, 6), "[0/90]".into()));
+        assert_eq!((copy.at(), copy.position()), ((9, 6), (0, 90)));
         assert_eq!(copy.keys("g"), (-90, 0));
-        assert_eq!(copy.position(), "[90/90]");
+        assert_eq!(copy.position(), (90, 90));
         copy.go(To::PageUp);
         assert_eq!(copy.at(), (-90, 0));
         assert_eq!(copy.keys(&"j".repeat(9)), (-81, 0));
-        assert_eq!(copy.position(), "[90/90]");
+        assert_eq!(copy.position(), (90, 90));
         copy.keys("j");
-        assert_eq!(copy.position(), "[89/90]", "only as far as it takes");
+        assert_eq!(copy.position(), (89, 90), "only as far as it takes");
         copy.keys("G");
-        assert_eq!((copy.at(), copy.position()), ((9, 6), "[0/90]".into()));
+        assert_eq!((copy.at(), copy.position()), ((9, 6), (0, 90)));
     }
 
     #[test]
@@ -523,7 +523,7 @@ mod tests {
         copy.keys("gvj$");
         write(&mut term, "\x1b[2J\x1b[3J\x1b[Hnew\nnew\nnew\nnew\nnew");
         assert_eq!(copy.selected().as_deref(), Some("one\ntwo"));
-        assert_eq!(copy.position(), "[1/1]");
+        assert_eq!(copy.position(), (1, 1));
     }
 
     #[test]
@@ -531,7 +531,7 @@ mod tests {
         let mut term = terminal(20, 3, "1\n2\n3\n4\n5\n6\n7");
         term.scroll_display(Scroll::Delta(3));
         let copy = CopyMode::new(&term, VoidListener);
-        assert_eq!(copy.position(), "[3/4]");
+        assert_eq!(copy.position(), (3, 4));
         assert_eq!(copy.at(), (-3, 0));
     }
 

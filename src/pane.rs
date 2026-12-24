@@ -83,6 +83,8 @@ impl Arrangement {
 pub struct Room {
     pub area: Rect,
     pub cell: (f32, f32),
+    /// How much more a pane takes than its cells.
+    pub extra: (f32, f32),
 }
 
 /// The smallest pane that moving an edge leaves, in columns and rows.
@@ -101,12 +103,21 @@ impl Room {
         }
     }
 
+    /// A pane with that many columns or rows.
+    fn pane_px(&self, cells: (f32, f32), along: SplitDir) -> f32 {
+        let extra = match along {
+            SplitDir::SideBySide => self.extra.0,
+            SplitDir::Stacked => self.extra.1,
+        };
+        self.px(cells, along) + extra
+    }
+
     /// The share of the room that the main pane gets. The others keep the
     /// smallest size at least.
     fn main_share(&self, along: SplitDir) -> f32 {
         let len = length(self.area, along);
-        let most = (len - DIVIDER_PX - self.px(MIN_PANE, along)).max((len - DIVIDER_PX) / 2.0);
-        (self.px(MAIN_PANE, along).min(most) + DIVIDER_PX / 2.0) / len
+        let most = (len - DIVIDER_PX - self.pane_px(MIN_PANE, along)).max((len - DIVIDER_PX) / 2.0);
+        (self.pane_px(MAIN_PANE, along).min(most) + DIVIDER_PX / 2.0) / len
     }
 }
 
@@ -123,6 +134,14 @@ impl Rect {
             && x < (self.x + self.w) as f64
             && y >= self.y as f64
             && y < (self.y + self.h) as f64
+    }
+
+    /// The part of it inside another one. It may be empty.
+    pub fn within(&self, other: Rect) -> Rect {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let right = (self.x + self.w).min(other.x + other.w);
+        let bottom = (self.y + self.h).min(other.y + other.h);
+        Rect { x, y, w: (right - x).max(0.0), h: (bottom - y).max(0.0) }
     }
 }
 
@@ -429,7 +448,7 @@ impl Layout {
     /// How small this can get.
     fn min_len(&self, along: SplitDir, room: &Room) -> f32 {
         match self {
-            Layout::Leaf(_) => room.px(MIN_PANE, along),
+            Layout::Leaf(_) => room.pane_px(MIN_PANE, along),
             Layout::Split { dir, a, b, .. } => {
                 let (a, b) = (a.min_len(along, room), b.min_len(along, room));
                 if *dir == along { a + DIVIDER_PX + b } else { a.max(b) }
@@ -692,8 +711,11 @@ mod tests {
     }
 
     /// Ten pixels to a column, twenty to a row: 200 by 60.
-    const ROOM: Room =
-        Room { area: Rect { x: 0.0, y: 0.0, w: 2000.0, h: 1200.0 }, cell: (10.0, 20.0) };
+    const ROOM: Room = Room {
+        area: Rect { x: 0.0, y: 0.0, w: 2000.0, h: 1200.0 },
+        cell: (10.0, 20.0),
+        extra: (0.0, 0.0),
+    };
 
     /// The panes as (id, column, row, columns, rows), as a terminal of that
     /// size would have them.

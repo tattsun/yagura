@@ -300,6 +300,20 @@ impl Chord {
 }
 
 /// As in the settings.
+impl Chord {
+    /// As it is written on the keys: "Ctrl+B".
+    pub fn label(&self) -> String {
+        let alt = if cfg!(target_os = "macos") { "Option+" } else { "Alt+" };
+        let key = match self.key {
+            ' ' => "Space".to_string(),
+            // With Ctrl, large and small letters are the same.
+            key if self.ctrl => key.to_uppercase().collect(),
+            key => key.to_string(),
+        };
+        [if self.ctrl { "Ctrl+" } else { "" }, if self.alt { alt } else { "" }, &key].concat()
+    }
+}
+
 impl fmt::Display for Chord {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(if self.ctrl { "C-" } else { "" })?;

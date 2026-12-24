@@ -6,8 +6,10 @@
 //! whoever reads a bug report can read them. What is wrong with the settings file
 //! goes to the log too, always as `Lang::En`.
 
+use std::time::Duration;
+
+use crate::agent::State;
 use crate::config::Message;
-use crate::gfx::BadgeState;
 use crate::title;
 use crate::toml::{Problem, Type, Wanted, What};
 
@@ -57,6 +59,11 @@ impl Lang {
     /// In front of what is typed to search the scrollback.
     pub fn search(self) -> &'static str {
         self.pick("Search:", "検索:")
+    }
+
+    /// In front of what is typed to find a tab.
+    pub fn find_tab(self) -> &'static str {
+        self.pick("Find tab", "タブ検索")
     }
 
     /// The same for the list of shells.
@@ -126,38 +133,88 @@ impl Lang {
         self.pick(format!("{title}: done"), format!("{title}: 完了"))
     }
 
-    /// The keys shown at the bottom of the sidebar, one string per line. Two
-    /// keys on a line have two spaces or more between them, which is where the
-    /// line is broken if it is too long (see `Gfx::lay_out_hints`).
-    /// `split`: the tab has several panes. `waiting`: a tab waits or is done.
-    pub fn key_hints(self, macos: bool, split: bool, waiting: bool) -> Vec<&'static str> {
-        // ⌘ on macOS; ^⇧ (Ctrl+Shift) on Windows and Linux.
-        let hints = if macos {
-            [
-                (true, self.pick("⌘T New tab  ⌘W Close", "⌘T 新規タブ  ⌘W 閉じる")),
-                (true, self.pick("⌘D Split  ⌘⇧D Split down", "⌘D 分割  ⌘⇧D 上下分割")),
-                (true, self.pick("⌘P Find tab  ⌘F Search", "⌘P タブ検索  ⌘F 検索")),
-                (split, self.pick("⌘[ ⌘] Switch pane", "⌘[ ⌘] ペイン切替")),
-                (split, self.pick("⌘⌥Arrow Go to pane", "⌘⌥矢印 ペイン移動")),
-                (waiting, self.pick("⌘J Next waiting tab", "⌘J 入力待ちタブへ")),
-                (true, self.pick("⌘{ ⌘} Switch tab  ⌘B Sidebar", "⌘{ ⌘} タブ移動  ⌘B 一覧")),
-            ]
-        } else {
-            [
-                (true, self.pick("^⇧T New tab  ^⇧W Close", "^⇧T 新規タブ  ^⇧W 閉じる")),
-                (true, self.pick("^⇧D Split (+Alt down)", "^⇧D 分割(+Alt 上下)")),
-                (true, self.pick("^⇧P Find tab  ^⇧F Search", "^⇧P タブ検索  ^⇧F 検索")),
-                (split, self.pick("^⇧[ ^⇧] Switch pane", "^⇧[ ^⇧] ペイン切替")),
-                (split, self.pick("^⇧Arrow Go to pane", "^⇧矢印 ペイン移動")),
-                (waiting, self.pick("^⇧J Next waiting tab", "^⇧J 入力待ちタブへ")),
-                (true, self.pick("^Tab Next tab  ^⇧B Sidebar", "^Tab タブ移動  ^⇧B 一覧")),
-            ]
-        };
-        hints.into_iter().filter(|(shown, _)| *shown).map(|(_, hint)| hint).collect()
+    /// How long an agent has waited, on the card at the top of the sidebar.
+    pub fn waiting_since(self, time: Duration) -> String {
+        let minutes = time.as_secs() / 60;
+        match minutes {
+            0 => self.pick("waiting", "入力待ち").into(),
+            1..=59 => self.pick(format!("waiting {minutes} min"), format!("入力待ち {minutes}分")),
+            _ => {
+                let hours = minutes / 60;
+                self.pick(format!("waiting {hours} h"), format!("入力待ち {hours}時間"))
+            }
+        }
     }
 
-    /// The same after the prefix, for as long as yagura waits for a key: what
-    /// it can be. `split` as above.
+    /// The same in as few characters as possible. Seconds count only for what
+    /// is going on right now.
+    pub fn short_time(self, time: Duration, with_seconds: bool) -> String {
+        let seconds = time.as_secs();
+        match seconds {
+            0..=59 if !with_seconds => String::new(),
+            0..=59 => self.pick(format!("{seconds}s"), format!("{seconds}秒")),
+            60..=3599 => {
+                let minutes = seconds / 60;
+                self.pick(format!("{minutes}m"), format!("{minutes}分"))
+            }
+            _ => {
+                let hours = seconds / 3600;
+                self.pick(format!("{hours}h"), format!("{hours}時間"))
+            }
+        }
+    }
+
+    /// Below the agents that wait: there are others.
+    pub fn more_waiting(self, count: usize) -> String {
+        self.pick(format!("{count} more waiting"), format!("ほか{count}件が入力待ち"))
+    }
+
+    /// What finds the tabs with agents that wait.
+    pub fn waiting_query(self) -> &'static str {
+        self.pick("waiting", "入力待ち")
+    }
+
+    /// The agents that wait, in the line at the bottom: from long to short.
+    pub fn waiting_notes(self, name: &str, time: Duration, count: usize) -> Vec<String> {
+        let time = self.short_time(time, false);
+        let more = count - 1;
+        let mut long = [name, &time].join(" ").trim_end().to_string();
+        if more > 0 {
+            long += &self.pick(format!(" +{more}"), format!(" ほか{more}件"));
+        }
+        let all = self.pick(format!("{count} waiting"), format!("入力待ち{count}"));
+        vec![long, all, count.to_string()]
+    }
+
+    /// How many agents work and how many are done, in the same line.
+    pub fn agents(self, working: usize, done: usize) -> String {
+        let count = |n: usize, en: &str, ja: &str| {
+            (n > 0).then(|| self.pick(format!("{n} {en}"), format!("{ja} {n}")))
+        };
+        let counts = [count(working, "working", "作業中"), count(done, "done", "完了")];
+        let counts: Vec<String> = counts.into_iter().flatten().collect();
+        counts.join(self.pick(", ", "、"))
+    }
+
+    /// On the frame of a pane that has the tab to itself for now.
+    pub fn zoomed(self, panes: usize) -> String {
+        self.pick(format!("zoomed (1 of {panes})"), format!("最大化中 (全{panes}枚)"))
+    }
+
+    /// On the frame of a pane in copy mode: how far it is scrolled up, and how
+    /// far it can be.
+    pub fn copy_position(self, (at, all): (usize, usize)) -> String {
+        self.pick(format!("copy mode {at}/{all}"), format!("コピーモード {at}/{all}"))
+    }
+
+    /// While yagura waits for the key after the prefix.
+    pub fn prefix_way_out(self) -> &'static str {
+        self.pick("? for all keys, Esc to cancel", "? で全部のキー、Escでやめる")
+    }
+
+    /// The keys after the prefix, for as long as yagura waits for one of them.
+    /// Two on a line have two spaces or more between them. `split`: the tab has
+    /// several panes.
     pub fn prefix_hints(self, split: bool) -> Vec<&'static str> {
         let hints = [
             (true, self.pick("Now press a key:", "続けて押すキー:")),
@@ -175,12 +232,6 @@ impl Lang {
             (true, self.pick("[ Copy mode  ] Paste", "[ コピーモード  ] 貼り付け")),
         ];
         hints.into_iter().filter(|(shown, _)| *shown).map(|(_, hint)| hint).collect()
-    }
-
-    /// The same in one line, for a window without a sidebar.
-    pub fn prefix_bar(self, prefix: &str) -> String {
-        let keys = self.pick("press a key    ? All keys    esc Cancel", "続けてキーを押す    ? 全部のキー    esc やめる");
-        format!("{prefix} …  {keys}")
     }
 
     /// While the panes show their numbers.
@@ -457,12 +508,12 @@ impl Lang {
 
 /// What finds a tab in this state when searching the tabs: the words of every
 /// language, whichever one the window is in.
-pub fn state_words(state: BadgeState) -> &'static str {
+pub fn state_words(state: State) -> &'static str {
     match state {
-        BadgeState::NeedsInput => "needs waiting 入力待ち",
-        BadgeState::Working => "working 作業中",
-        BadgeState::Done => "done 完了",
-        BadgeState::Idle => "",
+        State::NeedsInput => "needs waiting 入力待ち",
+        State::Working => "working 作業中",
+        State::Done => "done 完了",
+        State::Idle => "",
     }
 }
 
@@ -516,7 +567,7 @@ mod tests {
     #[test]
     fn english_key_hints_fit_the_sidebar() {
         let en = Lang::En;
-        let mut lines = [
+        let lines = [
             en.switcher_hints(),
             en.search_hints(),
             en.prefix_hints(true),
@@ -527,9 +578,6 @@ mod tests {
             en.copy_search_hints(),
         ]
         .concat();
-        for macos in [true, false] {
-            lines.extend(en.key_hints(macos, true, true));
-        }
         for hint in lines.iter().flat_map(|line| line.split("  ")) {
             assert!(hint.chars().count() <= 25, "{hint}");
             for word in hint.split(' ') {
@@ -539,15 +587,33 @@ mod tests {
     }
 
     #[test]
-    fn hints_only_name_what_there_is() {
-        for lang in [Lang::En, Lang::Ja] {
-            for macos in [true, false] {
-                let all = lang.key_hints(macos, true, true);
-                let few = lang.key_hints(macos, false, false);
-                assert_eq!((all.len(), few.len()), (7, 4));
-                assert!(few.iter().all(|hint| all.contains(hint)));
+    fn times_are_short() {
+        let after = Duration::from_secs;
+        for (seconds, en, ja) in [
+            (0, ("0s", "", "waiting"), ("0秒", "", "入力待ち")),
+            (59, ("59s", "", "waiting"), ("59秒", "", "入力待ち")),
+            (60, ("1m", "1m", "waiting 1 min"), ("1分", "1分", "入力待ち 1分")),
+            (3599, ("59m", "59m", "waiting 59 min"), ("59分", "59分", "入力待ち 59分")),
+            (90_000, ("25h", "25h", "waiting 25 h"), ("25時間", "25時間", "入力待ち 25時間")),
+        ] {
+            for (lang, wanted) in [(Lang::En, en), (Lang::Ja, ja)] {
+                let time = after(seconds);
+                let (with, without) = (lang.short_time(time, true), lang.short_time(time, false));
+                assert_eq!((&*with, &*without, &*lang.waiting_since(time)), wanted);
             }
         }
+    }
+
+    #[test]
+    fn the_status_line_counts_agents() {
+        assert_eq!(Lang::En.agents(2, 1), "2 working, 1 done");
+        assert_eq!(Lang::Ja.agents(2, 1), "作業中 2、完了 1");
+        assert_eq!(Lang::En.agents(0, 3), "3 done");
+        assert_eq!(Lang::En.agents(0, 0), "");
+        let time = Duration::from_secs(130);
+        assert_eq!(Lang::En.waiting_notes("Fix it", time, 1), ["Fix it 2m", "1 waiting", "1"]);
+        assert_eq!(Lang::En.waiting_notes("Fix it", Duration::ZERO, 3)[0], "Fix it +2");
+        assert_eq!(Lang::Ja.waiting_notes("直す", time, 3), ["直す 2分 ほか2件", "入力待ち3", "3"]);
     }
 
     /// The list of keys names every key there is, and no other.
