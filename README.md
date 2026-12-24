@@ -1,0 +1,200 @@
+# yagura
+
+A GPU-drawn terminal for macOS, Windows and Linux, made for running several AI
+coding agents side by side. A *yagura* (櫓) is a Japanese lookout tower: the
+sidebar lets you see at a glance which agent is working, which one is waiting for
+you, and which one is done.
+
+![Two projects in the sidebar, and a tab split into three panes](docs/screenshot.png)
+
+*yagura on Linux. What the panes show is made up.*
+
+> [!NOTE]
+> yagura is young (0.x). See the [known limits](#known-limits).
+
+## What it does
+
+- **Tabs grouped by project.** A tab belongs to the Git repository its shell is
+  in. The list is a sidebar, or a bar at the top if you prefer.
+- **Agent status.** A tab where a known agent runs (Claude Code, Codex, Gemini
+  CLI, Aider and others; [the list is yours to change](docs/configuration.md#agents))
+  has a mark:
+  - blue ● — it is working
+  - yellow ● — it is waiting for you, with the minutes if it has been waiting
+    for longer than one
+  - green ✓ — it has exited, and you have not looked yet
+
+  yagura tells the first two apart by whether the program keeps writing output.
+  When an agent you are not looking at starts to wait or exits, you get a
+  notification (macOS and Windows).
+- **Panes.** Split a tab side by side or stacked, and split the panes again.
+- **On Windows, WSL and native shells together.** One tab can run Ubuntu, the
+  next one PowerShell.
+- **Search** in the scrollback with regular expressions, and in the open tabs.
+- **Japanese, Chinese and Korean text**, with an input method (IME).
+- **Careful with what it displays.** Escape sequences cannot read your clipboard,
+  and pasted text and tab titles lose the control characters that could do harm.
+
+## Install
+
+Downloads are on the [releases page](https://github.com/tattsun/yagura/releases/latest).
+
+### macOS
+
+Download `yagura-macos.zip`, unzip it and move `yagura.app` to your Applications
+folder. It runs on Apple silicon and Intel, and is signed and notarized.
+
+### Windows
+
+Download and run `yagura-windows-setup.exe`. It needs a 64-bit (x64) Windows 10,
+version 1809 or later.
+
+- It installs for you alone, without administrator rights. The first page also
+  offers to install for all users.
+- The installer is not signed. If SmartScreen stops it, choose **More info**, then
+  **Run anyway**. [Check the download](#check-a-download) first if you like.
+- To update, run the installer of the new version. Uninstalling keeps your
+  settings.
+
+### Linux
+
+There is no download; [build it from source](CONTRIBUTING.md#build).
+
+You will probably want to set a font: yagura looks for one that is named
+`monospace`, and if there is none, the characters do not line up. In
+`~/.config/yagura/yagura.toml`:
+
+```toml
+[font]
+family = "DejaVu Sans Mono"
+```
+
+### Test builds
+
+Every change to the main branch makes a `nightly-…` release, marked as a
+pre-release. Only the newest ones are kept.
+
+### Check a download
+
+`SHA256SUMS.txt` has the checksums. Download it to the same folder, then:
+
+```sh
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt   # macOS
+```
+
+```powershell
+Get-FileHash yagura-windows-setup.exe              # Windows: compare with the file
+```
+
+This shows that the file arrived intact. To check that GitHub Actions built it
+from this repository, use the [GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify yagura-macos.zip -R tattsun/yagura
+```
+
+## First steps
+
+yagura opens with one tab that runs your login shell (on Windows, the first shell
+in [its list](#choose-a-shell-on-windows)). Open more tabs with <kbd>⌘T</kbd> on
+macOS or <kbd>Ctrl+Shift+T</kbd> elsewhere; they start in the directory of the
+current one. The sidebar shows the most important keys at its bottom.
+
+Closing the last tab quits yagura. Tabs are not restored the next time.
+
+yagura's own text is in Japanese if your system is, and in English otherwise. The
+[`language`](docs/configuration.md#ui) setting changes that.
+
+To change fonts, colors and so on, write a file as described in
+[Configuration](docs/configuration.md). Changes apply as soon as you save, and
+mistakes are shown at the bottom of the window.
+
+### Choose a shell on Windows
+
+<kbd>Ctrl+Shift+Alt+T</kbd>, or a click on `+ New tab ▾` below the tabs (`+ ▾` if
+they are at the top), lists your WSL distributions, PowerShell and cmd. Type a few
+letters to narrow it down, and press <kbd>Enter</kbd>.
+
+A plain new tab opens the first one on the list, which is your default WSL
+distribution if you have any. To change the order, or to add other shells, see
+[`[[shell.profiles]]`](docs/configuration.md#shellprofiles-windows-only).
+
+A new pane uses the same shell as the pane it is split from. A new tab starts in
+the directory of the current one only if both use the same shell.
+
+## Keys
+
+| | macOS | Windows, Linux |
+|---|---|---|
+| New tab | ⌘T | Ctrl+Shift+T |
+| New tab, choosing the shell (Windows) | | Ctrl+Shift+Alt+T |
+| Close the pane, or the tab with its last pane | ⌘W | Ctrl+Shift+W |
+| Next / previous tab | ⌘} / ⌘{ | Ctrl+Tab / Ctrl+Shift+Tab |
+| Go to tab 1–9 | ⌘1 – ⌘9 | Ctrl+Shift+1 – 9 |
+| Go to the next tab that is waiting or done | ⌘J | Ctrl+Shift+J |
+| Find a tab | ⌘P | Ctrl+Shift+P |
+| Tabs in the sidebar / at the top | ⌘B | Ctrl+Shift+B |
+| Split side by side | ⌘D | Ctrl+Shift+D |
+| Split stacked | ⌘⇧D | Ctrl+Shift+Alt+D |
+| Next / previous pane | ⌘] / ⌘[ | Ctrl+Shift+] / Ctrl+Shift+[ |
+| Go to the pane in a direction | ⌘⌥ and an arrow | Ctrl+Shift and an arrow |
+| Search | ⌘F | Ctrl+Shift+F |
+| Copy | ⌘C | Ctrl+Shift+C, or Ctrl+C with text selected |
+| Paste | ⌘V | Ctrl+Shift+V, or Ctrl+V |
+
+Good to know:
+
+- **Search**: <kbd>Enter</kbd> goes to the match before, <kbd>Shift+Enter</kbd> to
+  the one after, <kbd>Esc</kbd> ends it. Capital letters only count if you type
+  one.
+- **Ctrl+C and Ctrl+V** (Windows, Linux) go to the program as usual when there is
+  nothing selected, or no text to paste.
+- **Mouse**: drag tabs to reorder them, click one with the middle button to close
+  it, and drag the edge of the sidebar or the line between two panes. In a
+  program that uses the mouse itself, hold <kbd>Shift</kbd> to select text.
+- The keys cannot be changed.
+
+## Known limits
+
+- One window. Tabs are not restored after a restart.
+- Underlined and struck-through text is drawn without the line.
+- Accents and marks that are separate characters (combining characters) are not
+  drawn, and emoji made of several characters appear as separate ones.
+- The cursor is always a block that does not blink, whatever a program asks for.
+- Links cannot be clicked, and a double click does not select a word.
+- Linux: no notifications. Copy and paste go through X11, so a Wayland session
+  needs XWayland for them.
+- Windows:
+  - The taskbar does not show how many agents are waiting; the Dock on macOS does.
+  - Notifications appear as coming from "Windows PowerShell".
+  - Keys like <kbd>Shift+Enter</kbd> reach a program only if Windows' console
+    layer (ConPTY) lets them through. We have not tested this well.
+  - In PowerShell and cmd, yagura has to guess which program is in the
+    foreground: it takes the one the shell started last. One that keeps running
+    in the background can be mistaken for it.
+
+## When something goes wrong
+
+The log has the graphics card in use, the settings file that was read and mistakes
+in it, drawing errors, shells that did not start, and crashes:
+
+| | |
+|---|---|
+| macOS | `~/Library/Logs/yagura.log` |
+| Windows | `%TEMP%\yagura.log` |
+| Linux | `~/.local/state/yagura/yagura.log` (or in `$XDG_STATE_HOME`) |
+
+It starts over when it grows past 1 MiB. Please
+[open an issue](https://github.com/tattsun/yagura/issues), and look through the
+part you attach: the log can contain file paths and pieces of your settings.
+Report a security problem [in private](SECURITY.md) instead.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build and test yagura, and for
+its policy on dependencies (in short: no new ones).
+
+## License
+
+[MIT](LICENSE). The licenses of the libraries inside the downloads are in
+[THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt), which comes with them.

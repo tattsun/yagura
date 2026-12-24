@@ -1,0 +1,33 @@
+name: Dependency check
+
+# Called for pull requests (ci.yml) and for releases (release.yml). Only looks at
+# the dependencies: none of their code is built or run. To do the same locally:
+# `make setup-deny check-deps check-licenses`.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  deps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          ./scripts/ci-install-rust.sh
+          rustup component add rust-src
+
+      # The Makefile has the version of cargo-deny and its SHA-256.
+      - name: Check dependencies
+        run: make setup-deny check-deps CARGO=cargo
+
+      # THIRD-PARTY-LICENSES.txt ships with the app and has to match Cargo.lock.
+      - name: Check third-party licenses
+        run: make check-licenses CARGO=cargo

@@ -1,0 +1,5 @@
+# git on Windows turns line endings into CRLF by default. What bash reads in CI
+# stays LF.
+*.sh text eol=lf
+mise.toml text eol=lf
+THIRD-PARTY-LICENSES.txt text eol=lf

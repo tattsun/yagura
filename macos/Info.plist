@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>yagura</string>
+	<key>CFBundleDisplayName</key>
+	<string>yagura</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.bettalab.yagura</string>
+	<key>CFBundleExecutable</key>
+	<string>yagura</string>
+	<key>CFBundleIconFile</key>
+	<string>yagura</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<!-- bundle.sh fills both versions in from Cargo.toml. -->
+	<key>CFBundleShortVersionString</key>
+	<string>0.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.0.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>

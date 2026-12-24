@@ -1,0 +1,7 @@
+# The C runtime goes into yagura.exe. Otherwise it needs VCRUNTIME140.dll, which
+# comes with the Visual C++ Redistributable and is missing on a fresh Windows.
+#
+# Build with `--target x86_64-pc-windows-msvc`, as `make windows` and release.yml
+# do: without it, Cargo applies this to build scripts and proc macros as well.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

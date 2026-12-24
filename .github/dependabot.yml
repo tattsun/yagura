@@ -1,0 +1,33 @@
+# Updates of dependencies and actions. Only versions that have been out for 14 days
+# are proposed, which leaves time for a hijacked one to be found and withdrawn.
+# The cooldown is for version updates only: security updates come right away.
+#
+# When an update brings in a new crate, CI fails because allowed-crates.txt does
+# not have it. Look at the crate, and if it may come in, run `make allow-crates`
+# on that branch and commit the result.
+# An update of a crate that ships in the app also fails there until
+# `make licenses` has been run on the branch.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      # Compatible updates go into one pull request, to run CI less often.
+      compatible:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+
+  # Updates both the SHA and the version in the comment next to it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      actions:
+        patterns: ['*']

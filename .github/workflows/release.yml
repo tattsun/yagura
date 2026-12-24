@@ -1,0 +1,495 @@
+name: Release build
+
+# Builds
+#   macOS: yagura.app, signed with a Developer ID and notarized (universal:
+#          Apple silicon and Intel)
+#   Windows: an installer (Inno Setup) with yagura.exe
+#
+#   push of a v* tag  A release, which releases/latest points at. The tag equals
+#                     the version in Cargo.toml and is on a commit in main. A
+#                     published version is never replaced.
+#   push to main      A nightly: a prerelease per commit, tagged
+#                     nightly-<date>-<commit>. The last 10 are kept.
+#   any other manual run  Not signed, only kept as artifacts.
+#
+# There is a tag per commit because GitHub's immutable releases (nothing can be
+# swapped after publication) do not allow using a tag name again.
+#
+# Who does what:
+#   build-*     Runs build scripts and proc macros of dependencies. Has no
+#               secrets and no write access.
+#   sign-macos  The only job that sees the certificate and the notarization key.
+#               It checks out nothing: it compares what build-macos made with its
+#               SHA-256 and signs it.
+#   publish     The only job that can make a release. It too only compares the
+#               files with their checksums and puts them there.
+# Jobs that run code of dependencies use no cache, so that nothing gets in from
+# other runs.
+#
+# A job may end without ever getting a macOS runner. A nightly then comes out for
+# Windows only. A release waits for both, so run the failed job again.
+#
+# To make a release, raise the version in Cargo.toml, merge that into main, and
+#   git tag v0.2.0 && git push origin v0.2.0
+# on that commit.
+#
+# With a required reviewer on the environment `signing`, sign-macos waits for the
+# approval. If it is rejected, a nightly comes out for Windows only and a release
+# not at all. Artifacts are gone after 14 days, so decide before that.
+#
+# Secrets it needs (in the environment `signing`; without it, those of the
+# repository are used):
+#   MACOS_CERT_P12       Developer ID Application certificate and private key, .p12 (base64)
+#   MACOS_CERT_PASSWORD  Password of that .p12
+#   APPLE_API_KEY        App Store Connect API key (the contents of the .p8)
+#   APPLE_API_KEY_ID     Its key ID
+#   APPLE_API_ISSUER     Issuer ID
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  # A release is not stopped halfway.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # A direct push to main does not get past the dependency check either.
+  deps:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deps.yml
+
+  check-tag:
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against Cargo.toml and main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $VERSION in Cargo.toml"
+            exit 1
+          fi
+          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_REF_NAME" --jq .status)"
+          case "$STATUS" in
+            identical | behind) ;;
+            *) echo "::error::$GITHUB_REF_NAME is not on main ($STATUS)"; exit 1 ;;
+          esac
+
+  build-macos:
+    needs: [deps, check-tag]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: ./scripts/ci-install-rust.sh aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create -output dist/yagura \
+            target/aarch64-apple-darwin/release/yagura \
+            target/x86_64-apple-darwin/release/yagura
+          lipo -info dist/yagura
+          ./macos/bundle.sh dist/yagura dist/yagura.app
+
+      # In a tar, because artifacts lose the executable bit.
+      # COPYFILE_DISABLE: do not add extended attributes as files named ._*.
+      - name: Pack
+        id: pack
+        run: |
+          COPYFILE_DISABLE=1 tar -cf yagura-macos-unsigned.tar -C dist yagura.app
+          SHA256="$(shasum -a 256 yagura-macos-unsigned.tar | cut -d' ' -f1)"
+          echo "sha256=$SHA256" | tee -a "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yagura-macos-unsigned
+          path: yagura-macos-unsigned.tar
+          if-no-files-found: error
+          retention-days: 14
+
+  # Checks out nothing, and runs no cargo, no dependency, no script of the
+  # repository and not the app it receives: only the steps below, with the
+  # commands macOS comes with.
+  sign-macos:
+    needs: build-macos
+    if: >-
+      ${{ !cancelled() && needs.build-macos.result == 'success'
+      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    # This environment has a required reviewer and is limited to main and v*.
+    environment: signing
+    permissions: {}
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: yagura-macos-unsigned
+          path: unsigned
+
+      # tar (bsdtar) refuses paths with .. and writing through a symlink.
+      - name: Verify and unpack
+        env:
+          EXPECTED_SHA256: ${{ needs.build-macos.outputs.sha256 }}
+        run: |
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          echo "$EXPECTED_SHA256  unsigned/yagura-macos-unsigned.tar" | shasum -a 256 -c -
+          mkdir dist
+          tar -xf unsigned/yagura-macos-unsigned.tar -C dist
+          # Only what is supposed to be there, and only files and directories: no links.
+          EXPECTED="yagura.app
+          yagura.app/Contents
+          yagura.app/Contents/Info.plist
+          yagura.app/Contents/MacOS
+          yagura.app/Contents/MacOS/yagura
+          yagura.app/Contents/Resources
+          yagura.app/Contents/Resources/LICENSE
+          yagura.app/Contents/Resources/THIRD-PARTY-LICENSES.txt
+          yagura.app/Contents/Resources/yagura.icns"
+          ACTUAL="$(cd dist && find . -mindepth 1 \( -type f -o -type d \) | sed 's|^\./||' | LC_ALL=C sort)"
+          ALL="$(cd dist && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)"
+          if [ "$ACTUAL" != "$EXPECTED" ] || [ "$ALL" != "$EXPECTED" ]; then
+            echo "::error::Unexpected contents in yagura-macos-unsigned.tar"
+            echo "$ALL"
+            exit 1
+          fi
+
+      - name: Import signing certificate
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          # SHA-256 of DeveloperIDG2CA.cer (the certificate's fingerprint; valid until 2031-09).
+          G2_SHA256: f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
+        run: |
+          if [ -z "$MACOS_CERT_P12" ]; then
+            echo "::error::MACOS_CERT_P12 secret is not set"
+            exit 1
+          fi
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PW="$(openssl rand -base64 24)"
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          # Pasting a secret tends to bring line breaks and spaces along: drop them.
+          printf '%s' "$MACOS_CERT_P12" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -T /usr/bin/codesign \
+            -P "$(printf '%s' "$MACOS_CERT_PASSWORD" | tr -d '\r\n')"
+          rm "$RUNNER_TEMP/cert.p12"
+          # The Developer ID G2 intermediate certificate, to complete the chain.
+          curl -sSfL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" \
+            https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          echo "$G2_SHA256  $RUNNER_TEMP/DeveloperIDG2CA.cer" | shasum -a 256 -c -
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
+          # The paths of the default keychains have no spaces.
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | awk '/Developer ID Application/ && !id { id = $2 } END { print id }')"
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::No Developer ID Application identity in MACOS_CERT_P12"
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      # Notarization requires the hardened runtime (--options runtime) and a timestamp.
+      - name: Sign
+        run: |
+          codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" dist/yagura.app
+          codesign --verify --deep --strict --verbose=2 dist/yagura.app
+
+      # With the ticket stapled to the .app, the first launch works offline too.
+      - name: Notarize
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ -z "$APPLE_API_KEY" ]; then
+            echo "::error::APPLE_API_KEY secret is not set"
+            exit 1
+          fi
+          strip() { printf '%s' "$1" | tr -d '[:space:]'; }
+          printf '%s\n' "$APPLE_API_KEY" | tr -d '\r' > "$RUNNER_TEMP/AuthKey.p8"
+          AUTH=(--key "$RUNNER_TEMP/AuthKey.p8"
+            --key-id "$(strip "$APPLE_API_KEY_ID")"
+            --issuer "$(strip "$APPLE_API_ISSUER")")
+          ditto -c -k --keepParent dist/yagura.app "$RUNNER_TEMP/notarize.zip"
+          OUT="$(xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" "${AUTH[@]}" \
+            --wait --timeout 30m --output-format json)" || true
+          echo "$OUT"
+          STATUS="$(echo "$OUT" | jq -r .status)"
+          if [ "$STATUS" != "Accepted" ]; then
+            xcrun notarytool log "$(echo "$OUT" | jq -r .id)" "${AUTH[@]}" || true
+            echo "::error::Notarization failed: $STATUS"
+            exit 1
+          fi
+          xcrun stapler staple dist/yagura.app
+          # The log is public: leave out `origin`, the name on the certificate.
+          # pipefail keeps the exit status of spctl.
+          spctl --assess --type execute --verbose=2 dist/yagura.app 2>&1 | sed '/^origin=/d'
+
+      - name: Clean up signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/AuthKey.p8"
+
+      # A zip made by ditto keeps the executable bit and the signature.
+      - name: Package
+        id: package
+        run: |
+          ditto -c -k --keepParent dist/yagura.app yagura-macos.zip
+          SHA256="$(shasum -a 256 yagura-macos.zip | cut -d' ' -f1)"
+          echo "sha256=$SHA256" | tee -a "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yagura-macos
+          path: yagura-macos.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows:
+    needs: [deps, check-tag]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: ./scripts/ci-install-rust.sh
+
+      # build.rs puts the icon and the version info into the exe. With --target,
+      # .cargo/config.toml applies to it only, not to build scripts.
+      - name: Build
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      # .cargo/config.toml links the C runtime in statically, so that yagura
+      # starts without the Visual C++ Redistributable. The names of the DLLs an
+      # exe needs are in it as plain text; kernel32.dll shows that they are found.
+      - name: Check that no C runtime DLL is needed
+        env:
+          LC_ALL: C
+        run: |
+          DLLS="$(grep -aoiE '[a-z0-9_.-]+\.dll' target/x86_64-pc-windows-msvc/release/yagura.exe | sort -fu)"
+          grep -i 'kernel32\.dll' <<< "$DLLS"
+          if grep -iE 'vcruntime|msvcp|ucrtbase|api-ms-win-crt-' <<< "$DLLS"; then
+            echo "::error::yagura.exe needs the C runtime DLLs above. Is .cargo/config.toml in effect?"
+            exit 1
+          fi
+
+      # The runner comes with Inno Setup 6. The version is read from the exe's
+      # resources (without them, the #error in the .iss stops this).
+      - name: Build installer
+        shell: pwsh
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" windows\yagura.iss'
+
+      - name: Hash
+        id: hash
+        run: |
+          SHA256="$(sha256sum dist/yagura-windows-setup.exe | cut -d' ' -f1)"
+          echo "sha256=$SHA256" | tee -a "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yagura-windows
+          path: dist/yagura-windows-setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: [build-windows, sign-macos]
+    # !cancelled(): nothing is published when a newer push stops this run.
+    if: >-
+      ${{ !cancelled() && needs.build-windows.result == 'success'
+      && (github.ref == 'refs/heads/main'
+      || (startsWith(github.ref, 'refs/tags/v') && needs.sign-macos.result == 'success')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # to make releases and tags
+      id-token: write # to sign attestations (only used when the repository is public)
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Choose the tag
+        id: plan
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "::error::$TAG is already released. Bump the version instead of replacing it."
+              exit 1
+            fi
+          else
+            # No nightly of an old commit. (Tagging one with changes to a
+            # workflow would also be a 403 with GITHUB_TOKEN.)
+            HEAD="$(gh api "repos/$GH_REPO/commits/main" --jq '.sha + " " + .commit.committer.date')"
+            if [ "${HEAD% *}" != "$GITHUB_SHA" ]; then
+              echo "::notice::main is now at ${HEAD::7}; skipping release for ${GITHUB_SHA::7}"
+              exit 0
+            fi
+            DATE="${HEAD#* }"
+            DATE="${DATE%%T*}"
+            TAG="nightly-${DATE//-/}-${GITHUB_SHA::7}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "::notice::$TAG is already released"
+              exit 0
+            fi
+          fi
+          echo "tag=$TAG" | tee -a "$GITHUB_OUTPUT"
+
+      - if: ${{ steps.plan.outputs.tag != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: yagura-windows
+          path: dist
+
+      - if: ${{ steps.plan.outputs.tag != '' && needs.sign-macos.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: yagura-macos
+          path: dist
+
+      # Compare with what the build and signing jobs said. Another job could
+      # replace an artifact, but not the outputs of a job.
+      - name: Verify checksums
+        if: ${{ steps.plan.outputs.tag != '' }}
+        env:
+          WINDOWS_SHA256: ${{ needs.build-windows.outputs.sha256 }}
+          MACOS_SHA256: ${{ needs.sign-macos.outputs.sha256 }}
+          MACOS_RESULT: ${{ needs.sign-macos.result }}
+        run: |
+          cd dist
+          {
+            [ "$MACOS_RESULT" != success ] || echo "$MACOS_SHA256  yagura-macos.zip"
+            echo "$WINDOWS_SHA256  yagura-windows-setup.exe"
+          } > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          # Let no empty or malformed value through.
+          if grep -qvE '^[0-9a-f]{64}  [a-z.-]+$' SHA256SUMS.txt; then
+            echo "::error::Malformed checksum from the build jobs"
+            exit 1
+          fi
+          sha256sum --strict -c SHA256SUMS.txt
+
+      # Proof of which workflow and commit the files come from. For a private
+      # repository that takes Enterprise Cloud, so only when it is public.
+      - name: Attest build provenance
+        if: ${{ steps.plan.outputs.tag != '' && !github.event.repository.private }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS.txt
+
+      # Given the assets, gh release create uploads them to a draft and then publishes it.
+      - name: Publish release
+        if: ${{ steps.plan.outputs.tag != '' }}
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          ATTESTED: ${{ !github.event.repository.private }}
+        run: |
+          SHORT="${GITHUB_SHA::7}"
+          ASSETS=(dist/yagura-windows-setup.exe dist/SHA256SUMS.txt)
+          [ ! -f dist/yagura-macos.zip ] || ASSETS+=(dist/yagura-macos.zip)
+          case "$TAG" in
+            nightly-*)
+              TITLE="yagura nightly (main $SHORT)"
+              FLAGS=(--target "$GITHUB_SHA" --prerelease --latest=false) ;;
+            v*-*)
+              TITLE="yagura $TAG"
+              FLAGS=(--verify-tag --prerelease --latest=false) ;;
+            *)
+              TITLE="yagura $TAG"
+              FLAGS=(--verify-tag --latest) ;;
+          esac
+          {
+            if [[ "$TAG" == nightly-* ]]; then
+              echo "A test build of main at \`$SHORT\`. Old ones are deleted. For everyday use, take the"
+              echo "[latest release](https://github.com/$GH_REPO/releases/latest)."
+              echo
+            fi
+            if [ -f dist/yagura-macos.zip ]; then
+              echo "- **macOS**: \`yagura-macos.zip\` (Apple silicon and Intel, signed with a Developer ID and"
+              echo "  notarized). Unzip it and move \`yagura.app\` to the Applications folder."
+            else
+              # Only nightlies get here. Point at the last one with a macOS build.
+              PREV="$(gh api "repos/$GH_REPO/releases?per_page=100" --jq '
+                [.[] | select(.prerelease and (.tag_name | startswith("nightly-"))
+                  and any(.assets[]; .name == "yagura-macos.zip"))]
+                | sort_by(.published_at) | last | .tag_name // empty')"
+              echo "- **macOS**: not included, as there was no signed build this time. The last one is in"
+              echo "  [${PREV:-latest}](https://github.com/$GH_REPO/releases/${PREV:+tag/}${PREV:-latest})."
+            fi
+            echo "- **Windows**: \`yagura-windows-setup.exe\` (x64, Windows 10 1809 or later). Installs for the"
+            echo "  current user by default, without administrator rights. The installer is not signed: if"
+            echo "  SmartScreen stops it, choose \"More info\" and then \"Run anyway\"."
+            echo
+            echo "SHA-256 checksums are in \`SHA256SUMS.txt\` (\`shasum -a 256 --ignore-missing -c SHA256SUMS.txt\`)."
+            if [ "$ATTESTED" = true ]; then
+              echo "To check that a file was built by GitHub Actions in this repository:"
+              echo "\`gh attestation verify <file> -R $GH_REPO\`"
+            fi
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" "${ASSETS[@]}" "${FLAGS[@]}" \
+            --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md"
+
+      # Keep the last 10 nightlies, and the last one with a macOS build. Only tags
+      # of the form given above are deleted, never releases or ones made by hand.
+      - name: Remove old nightlies
+        if: ${{ startsWith(steps.plan.outputs.tag, 'nightly-') }}
+        run: |
+          # $mac is a variable of jq.
+          # shellcheck disable=SC2016
+          gh api "repos/$GH_REPO/releases?per_page=100" --jq '
+            [.[] | select(.prerelease and (.draft | not)
+              and (.tag_name | test("^nightly-[0-9]{8}-[0-9a-f]{7}$")))]
+            | sort_by(.published_at) | reverse
+            | (map(select(any(.assets[]; .name == "yagura-macos.zip"))) | first | .tag_name) as $mac
+            | .[10:][] | .tag_name | select(. != $mac)' > "$RUNNER_TEMP/old.txt"
+          while read -r OLD; do
+            echo "removing $OLD"
+            gh release delete "$OLD" --cleanup-tag --yes
+          done < "$RUNNER_TEMP/old.txt"

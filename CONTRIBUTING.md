@@ -1,0 +1,169 @@
+# Contributing
+
+Bug reports and pull requests are welcome. For anything larger than a fix, please
+open an issue first, so that we can agree on it before you spend time on it. A
+security problem goes [in private](SECURITY.md).
+
+Pull requests, commit messages, documentation and comments are in English. What
+yagura shows its users is in English and Japanese, and all of it is in
+[`src/lang.rs`](src/lang.rs). If you cannot write one of the two, say so in the pull
+request.
+
+## Build
+
+The version of Rust is in [`mise.toml`](mise.toml). With
+[mise](https://mise.jdx.dev), everything uses it by itself:
+
+```sh
+make run        # release build, then start it
+make build      # debug build
+make help       # all targets
+```
+
+Without mise, install that version with [rustup](https://rustup.rs) and tell make
+to use it: `make run CARGO=cargo`, or just `cargo run --release`.
+
+- **Linux** needs a C compiler, which Rust uses for linking. The result is
+  `target/release/yagura`; copy it to wherever you like.
+- **macOS**: `make app` makes `target/release/yagura.app`, signed for your own
+  computer only.
+
+### Windows
+
+**From Linux or WSL**, without installing anything on Windows and without root:
+
+```sh
+make setup-windows   # once: cargo-xwin and lld-link, in ~/.local/bin
+make windows         # target/x86_64-pc-windows-msvc/release/yagura.exe
+make run-windows     # the same, then start it (from WSL)
+```
+
+The first `make windows` downloads the Windows SDK and C runtime from Microsoft
+(several GB) to `~/.cache/cargo-xwin`, which counts as accepting their license.
+
+**On Windows**, install Rust with [rustup](https://rustup.rs) (the MSVC toolchain)
+and the C++ workload of the Visual Studio Build Tools, then run
+`cargo build --release --target x86_64-pc-windows-msvc`. Use a checkout on a Windows
+drive: building on `\\wsl.localhost` is slow.
+
+Either way, the C runtime is linked into the exe
+([`.cargo/config.toml`](.cargo/config.toml)), so that yagura starts on a computer
+without the Visual C++ Redistributable.
+
+The installer is made by [`windows/yagura.iss`](windows/yagura.iss) with Inno
+Setup 6. The icons come from [`assets/make_icon.py`](assets/make_icon.py).
+
+## Test
+
+CI runs all of these for a pull request:
+
+```sh
+cargo test --locked    # or: mise x -- cargo test --locked
+make check-windows     # compiles for Windows, tests included, without linking
+make check-macos       # the same for macOS
+make check-deps        # needs `make setup-deny` once (Linux x86-64)
+make check-licenses    # needs `rustup component add rust-src` once
+```
+
+`check-windows` and `check-macos` work on any OS and need the target once:
+`rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin`.
+
+The tests only run on Linux in CI. If you change something for macOS or Windows,
+please say in the pull request what you tried there, and what you could not.
+
+### By hand
+
+What tests do not cover. Go through the parts your change touches. Keys are for
+macOS; [the README](README.md#keys) has the others.
+
+- **Input**: letters, Japanese through an IME, Option+B / Option+F at a prompt,
+  Ctrl keys.
+- **Width**: `echo "日本語 漢字 カナ 🦀 ┌─┐ ABC"` lines up with the text below it.
+- **Programs**: vim and htop, scrolling with the wheel, selecting, ⌘C and ⌘V.
+- **Throughput**: `make bigfile`, then `time cat /tmp/big.txt` in yagura.
+- **Tabs**: ⌘T starts in the same directory; ⌘W, ⌘1–9, ⌘{ and ⌘}, clicking,
+  dragging. `exit` closes the tab, and in the last tab, yagura.
+- **Panes**: ⌘D, ⌘⇧D, ⌘[ and ⌘], ⌘⌥ with an arrow, dragging the line between.
+- **Names of tabs** follow `cd`. While `sleep 10` or `top` runs, the tab has the
+  name of that program, even where the prompt sets a title (as bash on Ubuntu
+  does).
+- **Groups** in the sidebar: tabs in different repositories get different ones.
+- **Search**: ⌘F jumps to the latest match while you type; Enter, Shift+Enter,
+  Esc. Try it with Japanese too.
+- **Language**: with `language = "en"` and with `"ja"` under `[ui]`, nothing is cut
+  off in the list of keys, in the narrowest sidebar too, or when yagura asks before
+  it closes a tab in a small window.
+- **Settings**: save `size = 18.0` under `[font]`; it applies after about a second.
+  Save `size = "18"`, then `siez = 18`: each is shown at the bottom, goes away when
+  it is fixed or with a click on `×`, and the prompt stays visible.
+- **List of shells** (Windows): open a tab of each, then reorder
+  `[[shell.profiles]]` and remove one. Open tabs keep running, splitting them gives
+  the same shell, and new tabs and the list follow the file.
+- **Agents**: run `claude`. The tab has a blue ● while it works and a yellow ● when
+  it waits, with `(1m)` after a minute. In another tab, you get a notification.
+  - Quit it while you look at another tab: a green ✓, which goes away when you look
+    at the tab. Quit it while you watch: no ✓.
+  - ⌘J goes to the next tab that waits or is done.
+- **Losing the graphics card** (driver update, reset): start yagura with
+  `YAGURA_DEBUG_LOSE_GPU=6`. It loses the GPU every 6 seconds, and has to draw
+  again within a second or so. From WSL:
+
+  ```sh
+  YAGURA_DEBUG_LOSE_GPU=6 WSLENV=YAGURA_DEBUG_LOSE_GPU/w \
+    ./target/x86_64-pc-windows-msvc/release/yagura.exe
+  ```
+
+## Code
+
+The comment at the top of each file in `src/` says what it is for and how it works.
+Reasons belong there, next to the code, not in a separate document.
+
+Examples, tests, comments and images only have made-up names. Hosts, users, paths
+and projects are called something like `ubuntu`, `/home/me`, `C:\Users\me` and `app`,
+never what they are called on a real computer, yours included. Look for such names
+in logs and screenshots too before you put them in an issue or a pull request.
+
+A setting is a field in `src/config.rs` and a row in
+[`docs/configuration.md`](docs/configuration.md). A test checks that both have the
+same settings and defaults.
+
+## Dependencies
+
+**We do not add dependencies.** Each one is code from someone we do not know that
+runs on the computers of everyone who uses yagura. If the standard library or a
+small module of our own will do, use that. If you think there is no way around a
+new crate, open an issue first.
+
+- [`allowed-crates.txt`](allowed-crates.txt) lists every crate that may be in
+  `Cargo.lock`, indirect ones and those for other systems included. CI fails when
+  there is one more. `make allow-crates` updates the list, and the change to it is
+  what gets reviewed. Turning on a feature of a crate can bring in new ones too.
+- [`deny.toml`](deny.toml) stops known vulnerabilities, licenses we cannot ship,
+  and anything that does not come from crates.io.
+- [`THIRD-PARTY-LICENSES.txt`](THIRD-PARTY-LICENSES.txt) goes into the downloads.
+  Run `make licenses` after every change to a crate or to the version of Rust,
+  updates by Dependabot included, and commit the result.
+- GitHub Actions are pinned to a commit. Tools that a script downloads have a fixed
+  version and checksum (`scripts/fetch-tool.sh`).
+
+## Releases
+
+[`release.yml`](.github/workflows/release.yml) makes them, and explains the details
+at its top.
+
+- **Every push to `main` publishes a nightly**: a pre-release with a tag
+  `nightly-<date>-<commit>`. The last 10 are kept.
+- **A tag `v…` publishes a release.** Raise `version` in `Cargo.toml`, build once
+  so that `Cargo.lock` follows, and merge that. Then tag that commit on `main`; the
+  tag has to match the version:
+
+  ```sh
+  git tag v0.2.0 && git push origin v0.2.0
+  ```
+
+A published version is never replaced. If something is wrong with it, fix it in
+the next one.
+
+To try the workflow on a branch, start it by hand:
+`gh workflow run release.yml --ref <branch>`. The result is not signed and is only
+kept as an artifact of that run.

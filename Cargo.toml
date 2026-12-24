@@ -1,0 +1,67 @@
+[package]
+name = "yagura"
+version = "0.1.1"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/tattsun/yagura"
+# An application, not a library: keeps `cargo publish` from uploading it.
+publish = false
+
+[dependencies]
+# The default `serde` is for a config format of its own.
+alacritty_terminal = { version = "0.26.0", default-features = false }
+# Text only: the default `image-data` brings image decoders along.
+arboard = { version = "3.7.0", default-features = false }
+bytemuck = "1.25.2"
+cosmic-text = "0.19"
+# Backends are picked per OS below.
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+winit = "0.30.13"
+
+# wgpu takes the first backend with an adapter that can draw to the window, in
+# this order: Vulkan, Metal, DX12 (WARP, its software renderer, included), GL.
+[target.'cfg(windows)'.dependencies.wgpu]
+version = "30"
+default-features = false
+features = ["vulkan", "dx12", "gles"]
+
+[target.'cfg(target_os = "macos")'.dependencies.wgpu]
+version = "30"
+default-features = false
+features = ["metal"]
+
+# GL is what a machine without a Vulkan driver has: older GPUs, many VMs.
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies.wgpu]
+version = "30"
+default-features = false
+features = ["vulkan", "gles"]
+
+[target.'cfg(windows)'.dependencies]
+# Native Windows shells: process tree, PEB reads and the WSL-installed probe;
+# and where programs and DLLs are loaded from.
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSDockTile",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSLocale",
+    "NSString",
+] }

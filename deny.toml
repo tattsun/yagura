@@ -1,0 +1,59 @@
+# Configuration of cargo-deny, for `make check-deps` and CI
+# (.github/workflows/deps.yml). It looks at the dependencies of every platform
+# (no `targets` here).
+#
+# New crates are not stopped here but by allowed-crates.txt and
+# scripts/check-crates.sh.
+
+[advisories]
+# The default, "workspace", only looks at direct dependencies and says nothing
+# about the others.
+unmaintained = "all"
+unsound = "all"
+# Only a warning: a crate can be yanked at any time, and that should not hold up
+# a release.
+yanked = "warn"
+# An exception fails again once it expires. Before extending it, check that its
+# reason still holds. `allow` names what may depend on the crate directly;
+# anything else that starts to use it is a failure.
+ignore = [
+    # ttf-parser 0.25.1: unmaintained. This is not about a vulnerability.
+    # The crate is in use: at startup fontdb reads the names and weights of the
+    # fonts installed on the system, and on Wayland sctk-adwaita draws the title
+    # in the window frame with it.
+    # It only reads the system's fonts, which terminal output has no way to reach,
+    # and it forbids unsafe code (#![forbid(unsafe_code)]), so the worst a broken
+    # font can do is a panic.
+    # To review: update once there is a cosmic-text on fontdb 0.24, which does
+    # without ttf-parser. A vulnerability would get an ID of its own and fail, and
+    # is to be dealt with whatever the date here says.
+    { id = "RUSTSEC-2026-0192", allow = ["fontdb", "owned_ttf_parser"], expiry = "2027-06-30", reason = "only parses fonts installed on the system and forbids unsafe code; no cosmic-text release without it yet" },
+]
+
+[licenses]
+# Licenses that may go into what we distribute. No copyleft (GPL, LGPL, MPL...).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+# Not for yagura itself (publish = false in Cargo.toml).
+private = { ignore = true }
+
+[bans]
+# Several versions of one crate are up to the crates that ask for them.
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+# crates.io only: no other registries, no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
