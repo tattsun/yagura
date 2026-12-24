@@ -108,8 +108,8 @@ macOS; [the README](README.md#keys) has the others.
 - **Search**: ⌘F jumps to the latest match while you type; Enter, Shift+Enter,
   Esc. Try it with Japanese too.
 - **Language**: with `language = "en"` and with `"ja"` under `[ui]`, nothing is cut
-  off in the list of keys, in the narrowest sidebar too, or when yagura asks before
-  it closes a tab in a small window.
+  off in what Ctrl+B shows after a moment, in the list of keys after `?`, or when
+  yagura asks before it closes a tab in a small window.
 - **Settings**: save `size = 18.0` under `[font]`; it applies after about a second.
   Save `size = "18"`, then `siez = 18`: each is shown at the bottom, goes away when
   it is fixed or with a click on `×`, and the prompt stays visible.

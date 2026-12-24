@@ -8,7 +8,7 @@ use alacritty_terminal::index::Direction;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use super::{
-    CloseTarget, PANE_NUMBERS, Pane, SWITCHER_ROWS, SearchState, SwitcherMode, Tab, WinState,
+    CloseTarget, PANE_NUMBERS, Pane, Renaming, SWITCHER_ROWS, SearchState, SwitcherMode, Tab, WinState,
     build_pane_view, group_headers, new_tab_label,
 };
 use crate::agent::{self, State};
@@ -16,7 +16,8 @@ use crate::canvas::{Canvas, Font, Hit, Measure, Metrics, Picture};
 use crate::chrome::{BAR, Input, List, ListRow, Notice, Question, StatusLine, TopTabs, WaitingNote};
 use crate::config::Message;
 use crate::frames::{self, Framed, Frames};
-use crate::lang::Closing;
+use crate::keys::{Guide, Key, KeyList};
+use crate::lang::{Closing, Hints};
 use crate::pane::Rect;
 use crate::sidebar::{Group, Scroll, Sidebar, TabRow, Waiting};
 use crate::theme::{Theme, Tint};
@@ -72,6 +73,12 @@ impl Areas {
             main,
         }
     }
+
+    /// For what is open over everything else. The line at the bottom says what
+    /// can be done with it.
+    fn popups(&self) -> Rect {
+        Rect { h: self.status.y, ..self.window }
+    }
 }
 
 /// What everything around the terminals says. If it says the same as in the last
@@ -83,7 +90,9 @@ pub struct Words {
     status: StatusLine,
     panes: Vec<Framed>,
     notice: Option<Notice>,
+    guide: Option<Guide>,
     list: Option<List>,
+    key_list: Option<KeyList>,
     question: Option<Question>,
     preedit: Option<String>,
 }
@@ -115,7 +124,7 @@ impl Pane {
     }
 
     /// The name of its tab under the name of the project.
-    fn row_name(&self) -> String {
+    pub fn row_name(&self) -> String {
         let part = self.seen.part.as_ref().filter(|_| self.seen.program.is_none());
         let place = || Some(title::sanitize(part?)).filter(|part| !part.is_empty());
         self.topic().or_else(place).unwrap_or_else(|| self.program())
@@ -214,11 +223,6 @@ impl WinState {
         Frames::of(self.areas().main, &self.gfx.metrics())
     }
 
-    /// How many rows of a list fit into the window.
-    pub fn list_room(&self) -> usize {
-        List::room(self.gfx.size().1, &self.gfx.metrics())
-    }
-
     /// The agents that wait, but not the one in the focused pane, because that is
     /// where the user is already. First those that the user has not seen yet, and
     /// of these the one that has waited the longest.
@@ -240,6 +244,11 @@ impl WinState {
         let tab = &self.tabs[tab];
         let alone = tab.panes.len() == 1 || tab.speaker().id == pane.id;
         if alone { tab.row_name() } else { pane.row_name() }
+    }
+
+    /// The name of a tab where the user sees it all the time.
+    pub fn name_in_list(&self, tab: &Tab) -> String {
+        if self.sidebar_on { tab.row_name() } else { tab.top_name() }
     }
 
     fn tab_row(&self, index: usize, name: String, in_card: Option<u64>) -> TabRow {
@@ -269,9 +278,8 @@ impl WinState {
         let headers = group_headers(&named.collect::<Vec<_>>());
         let mut index = 0;
         let mut row = |tab: &Tab| {
-            let name = if self.sidebar_on { tab.row_name() } else { tab.top_name() };
             index += 1;
-            self.tab_row(index - 1, name, in_card)
+            self.tab_row(index - 1, self.name_in_list(tab), in_card)
         };
         let groups = groups.into_iter().zip(headers);
         groups
@@ -311,7 +319,6 @@ impl WinState {
             waiting,
             new_tab: new_tab_label(self.lang.new_tab()),
             new_tab_keys,
-            hints: self.key_hints(),
         }
     }
 
@@ -329,9 +336,9 @@ impl WinState {
                 texts: self.lang.waiting_notes(&self.name_of(tab, first), time, waiting.len()),
             }
         });
-        let input = |label: &str, text: &str| {
+        let input = |label: &str, text: &str, note: Option<&'static str>| {
             let text = format!("{text}{}", self.preedit.as_deref().unwrap_or_default());
-            Input { label: label.into(), text }
+            Input { label: label.into(), text, note }
         };
         let home = std::env::home_dir();
         StatusLine {
@@ -340,18 +347,52 @@ impl WinState {
             agents: self.lang.agents(count(State::Working), count(State::Done)),
             waiting: note,
             input: match (&self.renaming, &self.search) {
-                (Some(renaming), _) => Some(input(self.lang.tab_name(), &renaming.text)),
-                (None, Some(SearchState { toward: Some(toward), query, .. })) => {
-                    Some(input(self.lang.search_toward(*toward == Direction::Right), query))
+                (Some(Renaming { text, .. }), _) => {
+                    let empty = text.is_empty() && self.preedit.is_none();
+                    let note = empty.then(|| self.lang.automatic_name());
+                    Some(input(self.lang.tab_name(), text, note))
                 }
-                (None, Some(search)) => Some(input(self.lang.search(), &search.query)),
+                (None, Some(SearchState { toward: Some(toward), query, .. })) => {
+                    Some(input(self.lang.search_toward(*toward == Direction::Right), query, None))
+                }
+                (None, Some(search)) => {
+                    let missing = !search.query.is_empty() && search.focused.is_none();
+                    let note = missing.then(|| self.lang.no_match());
+                    Some(input(self.lang.search(), &search.query, note))
+                }
                 (None, None) => None,
             },
-            mode: self
-                .prefix
-                .chord
-                .filter(|_| self.prefix.waiting())
-                .map(|chord| (chord.label(), self.lang.prefix_way_out().into())),
+            mode: (self.prefix.chord)
+                .filter(|_| self.prefix.waiting() || self.prefix.repeating())
+                .map(|chord| chord.label()),
+            hints: self.hints(),
+        }
+    }
+
+    /// What can be done with what is open right now.
+    fn hints(&self) -> Hints {
+        if self.pending_close.is_some() {
+            // The buttons say it.
+            Hints::new()
+        } else if self.renaming.is_some() {
+            self.lang.rename_hints()
+        } else if self.key_list.is_some() {
+            self.lang.list_hints(self.picture.rows.last_top > 0)
+        } else if self.numbers_until.is_some() {
+            self.lang.number_hints()
+        } else if self.switcher.is_some() {
+            self.lang.switcher_hints()
+        } else if let Some(search) = &self.search {
+            match search.toward {
+                Some(_) => self.lang.copy_search_hints(),
+                None => self.lang.search_hints(),
+            }
+        } else if self.prefix.waiting() {
+            self.lang.prefix_hints()
+        } else if self.copying() {
+            self.lang.copy_hints()
+        } else {
+            Hints::new()
         }
     }
 
@@ -390,61 +431,51 @@ impl WinState {
     }
 
     fn list_words(&self) -> Option<List> {
-        if let Some(sw) = &self.switcher {
-            let row = |(k, &i): (usize, &usize)| {
-                let key = (i + 1).to_string();
-                let selected = k == sw.selected;
-                if sw.mode == SwitcherMode::Shells {
-                    let text = sw.shells[i].name.clone();
-                    let detail = String::new();
-                    return ListRow { key, text, detail, state: State::Idle, color: None, selected };
-                }
-                let tab = &self.tabs[i];
-                ListRow {
-                    key,
-                    text: tab.row_name(),
-                    detail: tab.project.name(),
-                    state: tab.state(),
-                    color: Some(tab.color()),
-                    selected,
-                }
-            };
-            return Some(List {
-                title: match sw.mode {
-                    SwitcherMode::Tabs => self.lang.find_tab(),
-                    SwitcherMode::Shells => self.lang.shell(),
-                }
-                .into(),
-                query: Some(sw.query.clone() + self.preedit.as_deref().unwrap_or_default()),
-                rows: sw.hits.iter().take(self.switcher_rows()).enumerate().map(row).collect(),
-            });
-        }
+        let sw = self.switcher.as_ref()?;
+        let row = |(k, &i): (usize, &usize)| {
+            let number = (i + 1).to_string();
+            let selected = k == sw.selected;
+            if sw.mode == SwitcherMode::Shells {
+                let text = sw.shells[i].name.clone();
+                let detail = String::new();
+                return ListRow { number, text, detail, state: State::Idle, color: None, selected };
+            }
+            let tab = &self.tabs[i];
+            ListRow {
+                number,
+                text: tab.row_name(),
+                detail: tab.project.name(),
+                state: tab.state(),
+                color: Some(tab.color()),
+                selected,
+            }
+        };
+        Some(List {
+            title: match sw.mode {
+                SwitcherMode::Tabs => self.lang.find_tab(),
+                SwitcherMode::Shells => self.lang.shell(),
+            }
+            .into(),
+            query: sw.query.clone() + self.preedit.as_deref().unwrap_or_default(),
+            rows: sw.hits.iter().take(self.switcher_rows()).enumerate().map(row).collect(),
+            nothing: self.lang.nothing_found(),
+        })
+    }
+
+    fn key_list_words(&self) -> Option<KeyList> {
         let top = self.key_list?;
         let prefix = self.prefix.chord.map(|chord| chord.label()).unwrap_or_default();
-        let send = self.lang.send_prefix(&prefix);
-        let mut keys = self.lang.prefix_keys();
-        keys.push((&prefix, &send));
-        let room = self.list_room();
-        let more = if keys.len() > room { "   ↑↓" } else { "" };
-        let rows = keys.iter().skip(top).take(room).map(|(key, does)| ListRow {
-            key: key.to_string(),
-            text: does.to_string(),
-            detail: String::new(),
-            state: State::Idle,
-            color: None,
-            selected: false,
-        });
-        Some(List {
-            title: self.lang.prefix_keys_title(&prefix) + more,
-            query: None,
-            rows: rows.collect(),
+        Some(KeyList {
+            title: self.lang.prefix_keys_title(&prefix),
+            groups: self.lang.all_keys(&prefix),
+            top,
         })
     }
 
     /// How many rows the popup to choose from has.
     pub fn switcher_rows(&self) -> usize {
         let hits = self.switcher.as_ref().map_or(0, |sw| sw.hits.len());
-        hits.min(SWITCHER_ROWS).min(self.list_room())
+        hits.min(SWITCHER_ROWS).min(List::room(self.areas().popups().h, &self.gfx.metrics()))
     }
 
     fn words(&self) -> Words {
@@ -460,7 +491,12 @@ impl WinState {
                 lines: self.notice.iter().map(|message| self.lang.message(message)).collect(),
                 severe: self.notice.iter().any(Message::severe),
             }),
+            guide: self.prefix.hesitates(Instant::now()).then(|| {
+                let split = self.tabs[self.active].panes.len() > 1;
+                Guide { keys: Key::all(self.lang.guide(split)) }
+            }),
             list: self.list_words(),
+            key_list: self.key_list_words(),
             question: self.pending_close.as_ref().map(|confirm| Question {
                 text: self.lang.confirm_close(
                     &confirm.running,
@@ -535,6 +571,10 @@ impl WinState {
             self.window.up_to_date();
         }
         self.words = Some(words);
+        if picture.rows != self.picture.rows {
+            // The line at the bottom says whether the list can be scrolled.
+            self.window.request_redraw();
+        }
         self.picture = picture;
         presented
     }
@@ -572,9 +612,17 @@ impl Words {
             c.fill(Rect { w, ..at }, theme.line);
             c.text(text, Font::NORMAL, theme.text, at.x, at.y + at.h / 2.0, w + 1.0);
         }
+        if let Some(guide) = &self.guide {
+            c.next_layer();
+            guide.draw(frames.frame(frames.layout(areas.main)), theme, &mut c);
+        }
         if let Some(list) = &self.list {
             c.next_layer();
-            list.draw(areas.window, tint, theme, &mut c);
+            list.draw(areas.popups(), tint, theme, &mut c);
+        }
+        if let Some(list) = &self.key_list {
+            c.next_layer();
+            list.draw(areas.popups(), tint, theme, &mut c);
         }
         if let Some(question) = &self.question {
             c.next_layer();

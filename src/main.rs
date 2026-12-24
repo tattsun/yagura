@@ -16,6 +16,7 @@ mod diag;
 mod error;
 mod frames;
 mod gfx;
+mod keys;
 mod lang;
 mod order;
 mod pane;
@@ -206,7 +207,7 @@ fn close_tab_guarded(ws: &mut WinState, index: usize) -> bool {
     if busy.is_empty() {
         return ws.close_tab(index);
     }
-    let title = tab.display_title();
+    let title = ws.name_in_list(tab);
     let tab_id = tab.id;
     ask_to_close(ws, CloseTarget::Tab(tab_id), busy, title);
     false
@@ -226,7 +227,7 @@ fn close_pane_guarded(ws: &mut WinState) -> bool {
         ws.close_pane(active, id);
         return false;
     };
-    let title = pane.display_title();
+    let title = pane.row_name();
     let pane_id = pane.id;
     ask_to_close(ws, CloseTarget::Pane(pane_id), vec![busy], title);
     false
@@ -995,30 +996,6 @@ impl WinState {
         self.mouse_last_cell = Some((pane_id, col, row));
     }
 
-    /// The keys for what is open right now, for the bottom of the sidebar.
-    fn key_hints(&self) -> Vec<&'static str> {
-        if self.renaming.is_some() {
-            self.lang.rename_hints()
-        } else if self.key_list.is_some() {
-            self.lang.list_hints()
-        } else if self.numbers_until.is_some() {
-            self.lang.number_hints()
-        } else if self.switcher.is_some() {
-            self.lang.switcher_hints()
-        } else if let Some(search) = &self.search {
-            match search.toward {
-                Some(_) => self.lang.copy_search_hints(),
-                None => self.lang.search_hints(),
-            }
-        } else if self.prefix.waiting() || self.prefix.repeating() {
-            self.lang.prefix_hints(self.tabs[self.active].panes.len() > 1)
-        } else if self.copying() {
-            self.lang.copy_hints()
-        } else {
-            Vec::new()
-        }
-    }
-
     /// The split divider under a window pixel position: the space between two
     /// frames.
     fn divider_at(&self, x: f64, y: f64) -> Option<pane::Divider> {
@@ -1533,9 +1510,7 @@ impl WinState {
 
     fn scroll_key_list(&mut self, rows: isize) {
         if let Some(top) = self.key_list {
-            // The last row is the prefix itself.
-            let len = self.lang.prefix_keys().len() + 1;
-            let last = len.saturating_sub(self.list_room());
+            let last = self.picture.rows.last_top;
             self.key_list = Some(top.saturating_add_signed(rows).min(last));
             self.window.request_redraw();
         }
@@ -2468,7 +2443,7 @@ fn do_action(ws: &mut WinState, action: Action, proxy: &EventLoopProxy<UserEvent
         Action::FindTab => ws.find_tab(""),
         Action::RenameTab => {
             let tab = &ws.tabs[ws.active];
-            ws.renaming = Some(Renaming { tab: tab.id, text: tab.display_title() });
+            ws.renaming = Some(Renaming { tab: tab.id, text: ws.name_in_list(tab) });
         }
         Action::CloseTab => return close_tab_guarded(ws, ws.active),
         Action::Split(dir) => ws.split_active(dir, proxy),
@@ -2575,7 +2550,7 @@ fn popup_press(ws: &mut WinState, event: &KeyEvent) -> bool {
         }
         ws.window.request_redraw();
     } else if ws.key_list.is_some() {
-        let page = ws.list_room() as isize;
+        let page = ws.picture.rows.visible as isize;
         match &event.logical_key {
             Key::Named(NamedKey::ArrowUp) => ws.scroll_key_list(-1),
             Key::Named(NamedKey::ArrowDown) => ws.scroll_key_list(1),
@@ -3655,8 +3630,9 @@ impl ApplicationHandler<UserEvent> for App {
         if ws.numbers_until.is_some_and(|until| until <= now) {
             ws.stop_waiting();
         }
-        if ws.prefix.expire(now) {
-            ws.window.request_redraw();
+        // Also when the user has waited for so long that the keys are shown.
+        if ws.prefix.expire(now) || ws.prefix.hesitates(now) {
+            ws.redraw_if_changed();
         }
         // The focus may have gone to a pane in copy mode, or left one.
         ws.sync_ime();
@@ -3684,7 +3660,7 @@ impl ApplicationHandler<UserEvent> for App {
         // timer that would fire again right away.
         let rebuild_wake = rebuild_due.filter(|due| *due > now);
         let turn_wake = turn_due.filter(|due| *due > now);
-        let key_due = [ws.prefix.deadline(), ws.numbers_until];
+        let key_due = [ws.prefix.deadline(now), ws.numbers_until];
         let due = [tick, cursor_due, rebuild_wake, turn_wake, ws.minute_due()];
         let due = due.into_iter().chain(key_due);
         match due.flatten().min() {

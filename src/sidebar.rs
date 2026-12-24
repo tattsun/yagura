@@ -56,8 +56,6 @@ pub struct Sidebar {
     pub new_tab: String,
     /// The keys for it, or empty.
     pub new_tab_keys: String,
-    /// Keys for what is open right now. They take the place of the button.
-    pub hints: Vec<&'static str>,
 }
 
 /// How far down the list is scrolled.
@@ -146,7 +144,7 @@ impl Sidebar {
         c.click(area, Hit::Nothing);
         let tabs: usize = self.groups.iter().map(|group| group.tabs.len()).sum();
         let columns = Columns::of(area.w, c, tabs);
-        let footer_h = self.footer_h(area.h, c);
+        let footer_h = c.px(FOOTER);
         let room = area.h - footer_h;
         let card = Card::for_room(self, room * 0.5, c);
         let list_top = card.as_ref().map_or(c.px(4.0), |card| c.px(12.0) + card.h + c.px(6.0));
@@ -157,7 +155,6 @@ impl Sidebar {
             let tab = c.px(LINE + 2.0 * spacing.padding);
             self.groups.len() as f32 * heading + tabs as f32 * tab
         };
-        // As with the card, it does not count that there are hints right now.
         let roomy = height(&ROOMY, c) <= area.h - c.px(FOOTER + USUAL_CARD);
         let spacing = if roomy { ROOMY } else { DENSE };
         let overflows = self.draw_list(list, &spacing, &columns, theme, scroll, c);
@@ -278,28 +275,10 @@ impl Sidebar {
         all > list.h
     }
 
-    /// `room` is the height of the sidebar, of which at least half is for the
-    /// tabs.
-    fn footer_h(&self, room: f32, c: &Canvas) -> f32 {
-        let lines = self.hints.len().max(1) as f32;
-        let most = (room / 2.0 / c.px(LINE)).floor().max(1.0);
-        c.px(FOOTER) + (lines.min(most) - 1.0) * c.px(LINE)
-    }
-
     fn draw_footer(&self, footer: Rect, padding: f32, theme: &Theme, c: &mut Canvas) {
         let left = footer.x + padding;
         let right = footer.x + footer.w - padding;
         let first = footer.y + c.px(8.0 + LINE / 2.0);
-        if !self.hints.is_empty() {
-            for (i, hint) in self.hints.iter().enumerate() {
-                let middle = first + i as f32 * c.px(LINE);
-                if middle > footer.y + footer.h {
-                    break;
-                }
-                c.text(hint, Font::SMALL, theme.soft_text, left, middle, right - left);
-            }
-            return;
-        }
         let keys = Font::SMALL;
         let (label_w, keys_w) = (c.width(&self.new_tab, keys), c.width(&self.new_tab_keys, keys));
         c.text(&self.new_tab, keys, theme.soft_text, left, first, right - left);
@@ -536,7 +515,6 @@ mod tests {
             groups: groups.collect(),
             new_tab: "New tab".into(),
             new_tab_keys: "Ctrl+B c".into(),
-            hints: Vec::new(),
         }
     }
 

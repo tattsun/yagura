@@ -5,7 +5,7 @@ coding agents side by side. A *yagura* (櫓) is a Japanese lookout tower: the
 sidebar lets you see at a glance which agent is working, which one is waiting for
 you, and which one is done.
 
-![Two projects in the sidebar, and a tab split into three panes](docs/screenshot.png)
+![Three projects in the sidebar, below the question of an agent that waits, and a tab split into three panes](docs/screenshot.png)
 
 *yagura on Linux. What the panes show is made up.*
 
@@ -168,7 +168,8 @@ Good to know:
 ### Keys of tmux
 
 If your fingers know tmux, press <kbd>Ctrl+B</kbd>, let it go, and then press one of
-these. The sidebar shows the most important ones while yagura waits for it.
+these. If you wait a moment, the most important ones are shown below the panes, and
+`?` lists them all.
 
 | After Ctrl+B | |
 |---|---|
@@ -192,7 +193,7 @@ these. The sidebar shows the most important ones while yagura waits for it.
 | Ctrl+O | Rotate the panes |
 | `[` | [Copy mode](#copy-mode): select and copy text with the keyboard |
 | `]` | Paste |
-| `?` | List all of these keys |
+| `?` | List all of these keys, and those of copy mode |
 | Ctrl+B | Send Ctrl+B to the program |
 
 - Programs that use <kbd>Ctrl+B</kbd> themselves now need it twice. Another key, or
