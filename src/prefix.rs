@@ -57,6 +57,7 @@ pub enum Action {
     Arrange(Arrangement),
     EvenOut,
     Rotate,
+    CopyMode,
     Paste,
     ListKeys,
 }
@@ -92,6 +93,7 @@ impl Action {
             '!' => Self::BreakPane,
             ' ' => Self::NextArrangement,
             'E' => Self::EvenOut,
+            '[' => Self::CopyMode,
             ']' => Self::Paste,
             '?' => Self::ListKeys,
             _ => return None,
@@ -398,6 +400,12 @@ impl Prefix {
     /// Stop waiting. Returns whether it did.
     pub fn cancel(&mut self) -> bool {
         std::mem::replace(&mut self.state, State::Idle) != State::Idle
+    }
+
+    /// Something that was open took this key and closed. If the user is slow to
+    /// let go of it, the rest is not for the program either.
+    pub fn hold(&mut self, press: &Press) {
+        self.held = Some((press.physical, None));
     }
 
     /// A key was pressed. `free`: nothing is open that takes the keys, so the
@@ -712,6 +720,16 @@ mod tests {
         assert_eq!(prefix.press(&ctrl_b(), true, now), Outcome::Drop);
         assert!(prefix.waiting());
         assert_eq!(prefix.press(&typed("c"), true, now), Outcome::Do(Action::NewTab));
+    }
+
+    #[test]
+    fn the_key_that_closed_something_is_used_up() {
+        let (mut prefix, now) = (Prefix::new(Setting::default()), Instant::now());
+        let enter = |repeat| Press { repeat, ..named(NamedKey::Enter, NONE) };
+        prefix.hold(&enter(false));
+        assert_eq!(prefix.press(&enter(true), true, now), Outcome::Drop);
+        assert_eq!(prefix.press(&enter(false), true, now), Outcome::Pass);
+        assert_eq!(prefix.press(&enter(true), true, now), Outcome::Pass);
     }
 
     #[test]

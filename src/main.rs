@@ -8,6 +8,7 @@
 mod color;
 mod config;
 mod config_watch;
+mod copy_mode;
 mod diag;
 mod error;
 mod gfx;
@@ -46,9 +47,10 @@ use alacritty_terminal::event::Event as TermEvent;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{Match, RegexSearch};
-use alacritty_terminal::term::{TermMode, point_to_viewport, viewport_to_point};
+use alacritty_terminal::term::{Term, TermMode, point_to_viewport, viewport_to_point};
 use alacritty_terminal::vte::ansi::CursorShape;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -63,6 +65,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 use color::Palette;
 use config::{Config, Loaded, Message};
 use config_watch::{ConfigWatcher, Outcome, Watch};
+use copy_mode::{Command, CopyMode};
 use gfx::{
     BadgeState, BarRow, CellDraw, ConfirmView, Gfx, NoticeView, OVERLAY_PAD, PaneView, Snapshot,
     SwitcherView, TabLabel,
@@ -71,7 +74,7 @@ use lang::{Closing, Lang};
 use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
 use prefix::{Action, Prefix, Press};
 use shell::Profile;
-use term::{CursorDamper, MouseRequest, TabId, TermSession};
+use term::{CursorDamper, EventProxy, MouseRequest, TabId, TermSession};
 use title::OscTitle;
 
 /// Show `count` on the Dock icon (empty when zero). Main thread only.
@@ -243,10 +246,15 @@ impl Project {
     }
 }
 
+/// A program's terminal, or the copy of one in copy mode.
+type Screen = FairMutex<Term<EventProxy>>;
+
 /// One terminal session inside a tab. The agent state machine runs per pane.
 struct Pane {
     id: u64,
     session: TermSession,
+    /// What is on the screen while the pane is in copy mode.
+    copy: Option<CopyMode<EventProxy>>,
     osc_title: OscTitle,
     /// Agent state, derived from the foreground process + output activity.
     state: BadgeState,
@@ -278,6 +286,7 @@ impl Pane {
         Self {
             id,
             session,
+            copy: None,
             profile,
             osc_title: OscTitle::default(),
             state: BadgeState::Idle,
@@ -290,6 +299,12 @@ impl Pane {
             cursor: CursorDamper::default(),
             mouse: MouseRequest::default(),
         }
+    }
+
+    /// The terminal that is on the screen: the program's, or in copy mode the
+    /// copy of it.
+    fn shown(&self) -> &Screen {
+        self.copy.as_ref().map_or(&*self.session.term, |copy| &copy.term)
     }
 
     fn record_output(&mut self) {
@@ -547,14 +562,18 @@ impl SwitcherState {
 const SWITCHER_ROWS: usize = 12;
 
 struct SearchState {
+    /// In copy mode: which way to go once the user has typed what to look for.
+    /// Otherwise the search follows the typing, from the bottom up.
+    toward: Option<Direction>,
     query: String,
     regex: Option<RegexSearch>,
     focused: Option<Match>,
 }
 
 impl SearchState {
-    fn new() -> Self {
+    fn new(toward: Option<Direction>) -> Self {
         Self {
+            toward,
             query: String::new(),
             regex: None,
             focused: None,
@@ -661,7 +680,7 @@ impl WinState {
         (cols, rows)
     }
 
-    fn resize_sessions(&self) {
+    fn resize_sessions(&mut self) {
         // A minimized window has no client area (Windows reports 0x0), and
         // sizing the PTYs to that squeezes every tab's shell down to 2x2.
         // The shell and ConPTY redraw for it, so when the window comes back
@@ -673,15 +692,19 @@ impl WinState {
             return;
         }
         let rect = self.content_rect();
-        for tab in &self.tabs {
+        for i in 0..self.tabs.len() {
             // The panes behind a zoomed one keep the size they had.
-            let (rects, _) = tab.layout.pane_rects(rect);
+            let (rects, _) = self.tabs[i].layout.pane_rects(rect);
             for (id, r) in rects {
+                let tab = &self.tabs[i];
                 let r = if tab.zoomed && id == tab.active_pane { rect } else { r };
-                if let Some(pane) = tab.pane(id) {
-                    let (cols, rows) = self.dims_of(r);
+                let (cols, rows) = self.dims_of(r);
+                if let Some(pane) = self.tabs[i].pane_mut(id) {
                     pane.session
                         .resize(cols, rows, self.gfx.cell_w as u16, self.gfx.cell_h as u16);
+                    if let Some(copy) = &mut pane.copy {
+                        copy.resize(cols, rows);
+                    }
                 }
             }
         }
@@ -718,10 +741,10 @@ impl WinState {
     }
 
     /// Session and rect of a pane in the active tab.
-    fn pane_session(&self, id: u64) -> Option<(&TermSession, Rect)> {
+    fn pane_with_rect(&self, id: u64) -> Option<(&Pane, Rect)> {
         let (rects, _) = self.active_layout();
         let rect = rects.into_iter().find(|(i, _)| *i == id)?.1;
-        Some((&self.tabs[self.active].pane(id)?.session, rect))
+        Some((self.tabs[self.active].pane(id)?, rect))
     }
 
     /// Report a button press to the app in the pane under the mouse when it
@@ -739,7 +762,7 @@ impl WinState {
         let Some(pane) = self.tabs[self.active].pane(pane_id) else {
             return false;
         };
-        let mode = *pane.session.term.lock().mode();
+        let mode = *pane.shown().lock().mode();
         if !mode.intersects(TermMode::MOUSE_MODE) {
             return false;
         }
@@ -762,7 +785,7 @@ impl WinState {
         };
         self.mouse_capture = None;
         let (x, y) = self.mouse_pos;
-        if let Some((session, rect)) = self.pane_session(cap.pane) {
+        if let Some((Pane { session, .. }, rect)) = self.pane_with_rect(cap.pane) {
             let mode = *session.term.lock().mode();
             if mode.intersects(TermMode::MOUSE_MODE) {
                 let (col, row) = self.cell_in(rect, x, y);
@@ -788,10 +811,10 @@ impl WinState {
                 None => return,
             },
         };
-        let Some((session, rect)) = self.pane_session(pane_id) else {
+        let Some((pane, rect)) = self.pane_with_rect(pane_id) else {
             return;
         };
-        let mode = *session.term.lock().mode();
+        let mode = *pane.shown().lock().mode();
         let wanted = if button == 3 {
             mode.contains(TermMode::MOUSE_MOTION)
         } else {
@@ -805,7 +828,7 @@ impl WinState {
             return;
         }
         let code = button | 32 | mouse_mods(self.modifiers);
-        session.write(mouse_report(mode, code, true, col, row));
+        pane.session.write(mouse_report(mode, code, true, col, row));
         self.mouse_last_cell = Some((pane_id, col, row));
     }
 
@@ -823,10 +846,15 @@ impl WinState {
             self.lang.number_hints()
         } else if self.switcher.is_some() {
             self.lang.switcher_hints()
-        } else if self.search.is_some() {
-            self.lang.search_hints()
+        } else if let Some(search) = &self.search {
+            match search.toward {
+                Some(_) => self.lang.copy_search_hints(),
+                None => self.lang.search_hints(),
+            }
         } else if self.prefix.waiting() || self.prefix.repeating() {
             self.lang.prefix_hints(split)
+        } else if self.copying() {
+            self.lang.copy_hints()
         } else {
             let waiting = self
                 .tabs
@@ -1000,6 +1028,63 @@ impl WinState {
     /// Session of the focused pane in the active tab.
     fn active_session(&self) -> &TermSession {
         &self.tabs[self.active].focused().session
+    }
+
+    /// The terminal on the screen in the focused pane.
+    fn shown(&self) -> &Screen {
+        self.tabs[self.active].focused().shown()
+    }
+
+    /// Whether the focused pane is in copy mode.
+    fn copying(&self) -> bool {
+        self.tabs[self.active].focused().copy.is_some()
+    }
+
+    fn enter_copy_mode(&mut self) {
+        let pane = self.tabs[self.active].focused_mut();
+        if pane.copy.is_none() {
+            let mut term = pane.session.term.lock();
+            term.selection = None;
+            pane.copy = Some(CopyMode::new(&term, pane.session.listener.clone()));
+        }
+    }
+
+    /// Back to what the program writes, at its end.
+    fn leave_copy_mode(&mut self) {
+        let pane = self.tabs[self.active].focused_mut();
+        if pane.copy.take().is_some() {
+            pane.session.scroll_to_bottom();
+            self.sync_ime();
+            self.window.request_redraw();
+        }
+    }
+
+    /// Open the line for what to search for, or close it.
+    fn toggle_search(&mut self) {
+        self.search = match self.search {
+            Some(_) => None,
+            // Up, as everywhere else.
+            None => Some(SearchState::new(self.copying().then_some(Direction::Left))),
+        };
+        self.sync_ime();
+        self.window.request_redraw();
+    }
+
+    /// Go to what the user has typed after `/` or `?` in copy mode.
+    fn search_in_copy(&mut self) {
+        let Some(SearchState { toward: Some(toward), query, .. }) = &self.search else {
+            return;
+        };
+        if !query.is_empty() {
+            // One that is not a regular expression yet can still be completed.
+            let Ok(regex) = RegexSearch::new(query) else { return };
+            if let Some(copy) = &mut self.tabs[self.active].focused_mut().copy {
+                copy.search(regex, *toward);
+            }
+        }
+        self.search = None;
+        self.sync_ime();
+        self.window.request_redraw();
     }
 
     /// Tab index owning the pane with the given id.
@@ -1231,8 +1316,11 @@ impl WinState {
     /// macOS and Windows only this window lets go of the input method. This
     /// has to happen before the next key is read, not with the next frame.
     fn sync_ime(&mut self) {
-        let allowed =
-            !self.prefix.waiting() && self.numbers_until.is_none() && self.key_list.is_none();
+        let typing = self.search.is_some() || self.renaming.is_some() || self.switcher.is_some();
+        let allowed = !self.prefix.waiting()
+            && self.numbers_until.is_none()
+            && self.key_list.is_none()
+            && (typing || !self.copying());
         if allowed != self.ime_allowed {
             self.ime_allowed = allowed;
             self.window.set_ime_allowed(allowed);
@@ -1483,6 +1571,10 @@ impl WinState {
     /// Rebuild the regex after a query edit and jump to the most recent match.
     fn search_refresh(&mut self) {
         if let Some(search) = self.search.as_mut() {
+            if search.toward.is_some() {
+                self.window.request_redraw();
+                return;
+            }
             search.focused = None;
             search.regex = if search.query.is_empty() {
                 None
@@ -1495,7 +1587,7 @@ impl WinState {
 
     /// Move to the next match: Left = older (into history), Right = newer.
     fn search_step(&mut self, direction: Direction, from_focused: bool) {
-        let session = &self.tabs[self.active].focused().session;
+        let term = self.tabs[self.active].focused().shown();
         let Some(search) = self.search.as_mut() else {
             return;
         };
@@ -1505,7 +1597,7 @@ impl WinState {
             return;
         };
 
-        let mut term = session.term.lock();
+        let mut term = term.lock();
         let rows = term.grid().screen_lines() as i32;
         let bottom = Point::new(Line(rows - 1), Column(term.grid().columns() - 1));
         let origin = if from_focused {
@@ -1703,7 +1795,7 @@ fn unreadable(path: &std::path::Path, err: &std::io::Error) -> Loaded {
 }
 
 fn build_pane_view(
-    session: &TermSession,
+    term: &Screen,
     damper: &mut CursorDamper,
     rect: Rect,
     active: bool,
@@ -1711,14 +1803,21 @@ fn build_pane_view(
     palette: &Palette,
     search_match: Option<Match>,
 ) -> PaneView {
-    let term = session.term.lock();
+    let term = term.lock();
     let content = term.renderable_content();
     let display_offset = content.display_offset;
 
     // A repaint drags the cursor across the screen on its way through, so draw
     // it where it has come to rest rather than where this frame caught it.
     let observed = (content.cursor.shape != CursorShape::Hidden).then_some(content.cursor.point);
-    let settled = damper.settle(observed, Instant::now());
+    let copying = content.mode.contains(TermMode::VI);
+    let settled = if copying {
+        // In copy mode it only moves when the user moves it.
+        *damper = CursorDamper::default();
+        observed
+    } else {
+        damper.settle(observed, Instant::now())
+    };
     // Only the focused pane shows a cursor.
     let cursor = if !active {
         None
@@ -1756,9 +1855,9 @@ fn build_pane_view(
         if selected {
             bg = palette.selection_bg;
         }
-        if search_match
-            .as_ref()
-            .is_some_and(|m| m.contains(&indexed.point))
+        // In copy mode a selection often starts at a match, and has to be seen.
+        if !(selected && copying)
+            && search_match.as_ref().is_some_and(|m| m.contains(&indexed.point))
         {
             bg = palette.search_match_bg;
             fg = palette.bg;
@@ -1769,6 +1868,12 @@ fn build_pane_view(
         } else {
             indexed.c
         };
+        // The other half of a wide character that the cursor is on.
+        if flags.contains(Flags::WIDE_CHAR_SPACER)
+            && cursor.is_some_and(|(x, y)| (x + 1, y) == (col, row))
+        {
+            bg = palette.cursor;
+        }
         let bg = if bg != palette.bg { Some(bg) } else { None };
 
         if ch == ' ' && bg.is_none() && !is_cursor {
@@ -1794,6 +1899,24 @@ fn build_pane_view(
         state,
         number: None,
     }
+}
+
+/// Write over the top right corner of a pane, as tmux does with the position in
+/// copy mode.
+fn write_corner(view: &mut PaneView, cols: usize, text: &str, palette: &Palette) {
+    let Some(left) = cols.checked_sub(text.len()) else {
+        return;
+    };
+    view.cells.retain(|cell| cell.row != 0 || cell.col < left);
+    view.cells.extend(text.chars().enumerate().map(|(i, ch)| CellDraw {
+        col: left + i,
+        row: 0,
+        ch,
+        fg: palette.bg,
+        bg: Some(palette.search_match_bg),
+        bold: false,
+        italic: false,
+    }));
 }
 
 fn key_bytes(
@@ -2046,8 +2169,8 @@ fn group_headers(groups: &[(&Project, &str)]) -> Vec<String> {
 }
 
 /// Convert a content-area pixel position to a grid point (+ cell side).
-fn grid_point(session: &TermSession, cell_w: f32, cell_h: f32, x: f64, y: f64) -> (Point, Side) {
-    let term = session.term.lock();
+fn grid_point(term: &Screen, cell_w: f32, cell_h: f32, x: f64, y: f64) -> (Point, Side) {
+    let term = term.lock();
     let grid = term.grid();
     let col = ((x.max(0.0) / cell_w as f64) as usize).min(grid.columns().saturating_sub(1));
     let line = ((y.max(0.0) / cell_h as f64) as usize).min(grid.screen_lines().saturating_sub(1));
@@ -2062,7 +2185,7 @@ fn grid_point(session: &TermSession, cell_w: f32, cell_h: f32, x: f64, y: f64) -
 }
 
 fn copy_selection(ws: &mut WinState) {
-    let text = ws.active_session().term.lock().selection_to_string();
+    let text = ws.shown().lock().selection_to_string();
     if let (Some(text), Some(clipboard)) = (text.filter(|t| !t.is_empty()), ws.clipboard.as_mut()) {
         let _ = clipboard.set_text(text);
     }
@@ -2099,6 +2222,7 @@ fn paste(ws: &mut WinState) {
     let Some(text) = ws.clipboard.as_mut().and_then(clipboard_paste_text) else {
         return;
     };
+    ws.leave_copy_mode();
     let session = ws.active_session();
     let bracketed = session
         .term
@@ -2211,6 +2335,7 @@ fn do_action(ws: &mut WinState, action: Action, proxy: &EventLoopProxy<UserEvent
                 tab.focus_pane(id);
             }
         }),
+        Action::CopyMode => ws.enter_copy_mode(),
         Action::Paste => paste(ws),
         Action::ListKeys => ws.key_list = Some(0),
     }
@@ -2239,6 +2364,8 @@ fn prefix_press(
             return false;
         }
         prefix::Outcome::Drop => ws.window.request_redraw(),
+        // In copy mode, no key gets to the program.
+        prefix::Outcome::Send(_) if ws.copying() => ws.window.request_redraw(),
         prefix::Outcome::Send(chord) => {
             let mode = *ws.active_session().term.lock().mode();
             type_bytes(ws, chord.bytes(mode));
@@ -2296,6 +2423,31 @@ fn popup_press(ws: &mut WinState, event: &KeyEvent) -> bool {
     }
     ws.sync_ime();
     true
+}
+
+/// A key press while the focused pane is in copy mode. None of them gets to
+/// the program.
+fn copy_press(ws: &mut WinState, press: &Press) {
+    let Some(copy) = &mut ws.tabs[ws.active].focused_mut().copy else {
+        return;
+    };
+    let command = Command::of(press);
+    match command {
+        Some(Command::Go(to)) => copy.go(to),
+        Some(Command::Select) => copy.select(),
+        Some(Command::Again { back }) => copy.search_again(back),
+        Some(Command::Search(toward)) => ws.search = Some(SearchState::new(Some(toward))),
+        Some(Command::Copy | Command::Leave) => {
+            if command == Some(Command::Copy) {
+                copy_selection(ws);
+            }
+            ws.leave_copy_mode();
+            ws.prefix.hold(press);
+        }
+        None => {}
+    }
+    ws.sync_ime();
+    ws.window.request_redraw();
 }
 
 /// Send what the user types to the program in the focused pane.
@@ -2583,7 +2735,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let press = Press::new(&event, ws.modifiers);
-                if prefix_press(ws, &press, &self.proxy, event_loop) || popup_press(ws, &event) {
+                if prefix_press(ws, &press, &self.proxy, event_loop) {
+                    return;
+                }
+                if popup_press(ws, &event) {
+                    if !ws.keys_are_taken() {
+                        ws.prefix.hold(&press);
+                    }
                     return;
                 }
                 if ws.pending_close.is_some() {
@@ -2630,12 +2788,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 return;
                             }
                             "f" => {
-                                if ws.search.is_some() {
-                                    ws.search = None;
-                                } else {
-                                    ws.search = Some(SearchState::new());
-                                }
-                                ws.window.request_redraw();
+                                ws.toggle_search();
                                 return;
                             }
                             "t" | "T" => {
@@ -2847,9 +3000,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if ws.search.is_some() {
                     match &event.logical_key {
-                        Key::Named(NamedKey::Escape) => {
-                            ws.search = None;
-                            ws.window.request_redraw();
+                        Key::Named(NamedKey::Escape) => ws.toggle_search(),
+                        Key::Named(NamedKey::Enter)
+                            if ws.search.as_ref().is_some_and(|s| s.toward.is_some()) =>
+                        {
+                            ws.search_in_copy();
                         }
                         Key::Named(NamedKey::Enter) => {
                             let direction = if ws.modifiers.shift_key() {
@@ -2876,6 +3031,9 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                         }
                     }
+                    if ws.search.is_none() {
+                        ws.prefix.hold(&press);
+                    }
                     return;
                 }
                 // Plain Ctrl+C / Ctrl+V, Windows-Terminal style: Ctrl+C
@@ -2894,8 +3052,7 @@ impl ApplicationHandler<UserEvent> for App {
                     match s.as_str() {
                         "c" => {
                             let has_selection = ws
-                                .active_session()
-                                .term
+                                .shown()
                                 .lock()
                                 .selection_to_string()
                                 .filter(|t| !t.is_empty())
@@ -2904,7 +3061,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 copy_selection(ws);
                                 // Drop the selection so a repeat Ctrl+C
                                 // interrupts as usual.
-                                ws.active_session().term.lock().selection = None;
+                                ws.shown().lock().selection = None;
                                 ws.window.request_redraw();
                                 return;
                             }
@@ -2923,6 +3080,10 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         _ => {}
                     }
+                }
+                if ws.copying() {
+                    copy_press(ws, &press);
+                    return;
                 }
                 let mode = {
                     let session = ws.active_session();
@@ -2963,7 +3124,9 @@ impl ApplicationHandler<UserEvent> for App {
                         ws.search_refresh();
                         return;
                     }
-                    type_bytes(ws, text.into_bytes());
+                    if !ws.copying() {
+                        type_bytes(ws, text.into_bytes());
+                    }
                 }
                 Ime::Preedit(text, _) => {
                     if ws.pending_close.is_some() {
@@ -3014,16 +3177,17 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if ws.dragging {
                     let rect = ws.active_pane_rect();
                     let (point, side) = grid_point(
-                        ws.active_session(),
+                        ws.shown(),
                         ws.gfx.cell_w,
                         ws.gfx.cell_h,
                         position.x - rect.x as f64,
                         position.y - rect.y as f64,
                     );
-                    let mut term = ws.active_session().term.lock();
+                    let mut term = ws.shown().lock();
                     if let Some(selection) = term.selection.as_mut() {
                         selection.update(point, side);
                     }
+                    term.vi_mode_cursor.point = point;
                     drop(term);
                     ws.window.request_redraw();
                 } else {
@@ -3142,14 +3306,17 @@ impl ApplicationHandler<UserEvent> for App {
                         // Clicking a pane focuses it; the drag selects in it.
                         ws.focus_pane(pane_id);
                         let (point, side) = grid_point(
-                            ws.active_session(),
+                            ws.shown(),
                             ws.gfx.cell_w,
                             ws.gfx.cell_h,
                             x - rect.x as f64,
                             y - rect.y as f64,
                         );
-                        ws.active_session().term.lock().selection =
-                            Some(Selection::new(SelectionType::Simple, point, side));
+                        let mut term = ws.shown().lock();
+                        term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+                        // Only has a meaning in copy mode.
+                        term.vi_mode_cursor.point = point;
+                        drop(term);
                         ws.dragging = true;
                         ws.window.request_redraw();
                     }
@@ -3238,11 +3405,9 @@ impl ApplicationHandler<UserEvent> for App {
                         .pane_at(x, y)
                         .unwrap_or_else(|| (ws.tabs[ws.active].active_pane, ws.active_pane_rect()));
                     let tab = &ws.tabs[ws.active];
-                    let session = tab
-                        .pane(pane_id)
-                        .map(|p| &p.session)
-                        .unwrap_or(&tab.focused().session);
-                    let mode = *session.term.lock().mode();
+                    let pane = tab.pane(pane_id).unwrap_or(tab.focused());
+                    let session = &pane.session;
+                    let mode = *pane.shown().lock().mode();
                     let n = lines.unsigned_abs().min(30) as usize;
                     // Shift bypasses app mouse handling, as in other terminals.
                     let shift = ws.modifiers.shift_key();
@@ -3274,7 +3439,7 @@ impl ApplicationHandler<UserEvent> for App {
                         };
                         session.write(seq.repeat(n).into_bytes());
                     } else {
-                        session.scroll(lines);
+                        pane.shown().lock().scroll_display(Scroll::Delta(lines));
                     }
                     ws.window.request_redraw();
                 }
@@ -3448,16 +3613,15 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 let mut pane_views = Vec::with_capacity(pane_rects.len());
                 for (id, rect) in &pane_rects {
+                    let dims = ws.dims_of(*rect);
                     let tab = &mut ws.tabs[ws.active];
                     let is_focused = *id == tab.active_pane;
                     let Some(pane) = tab.pane_mut(*id) else { continue };
-                    let m = if is_focused {
-                        focused_match.clone()
-                    } else {
-                        None
-                    };
+                    let found = pane.copy.as_ref().and_then(|copy| copy.found.clone());
+                    let m = focused_match.clone().filter(|_| is_focused).or(found);
+                    let term = pane.copy.as_ref().map_or(&*pane.session.term, |copy| &copy.term);
                     let mut view = build_pane_view(
-                        &pane.session,
+                        term,
                         &mut pane.cursor,
                         *rect,
                         is_focused,
@@ -3466,6 +3630,10 @@ impl ApplicationHandler<UserEvent> for App {
                         m,
                     );
                     view.number = ws.numbers_until.and_then(|_| number_of(*id));
+                    if let Some(copy) = &pane.copy {
+                        let (cols, _) = dims;
+                        write_corner(&mut view, cols, &copy.position(), &ws.palette);
+                    }
                     pane_views.push(view);
                 }
 
@@ -3476,7 +3644,11 @@ impl ApplicationHandler<UserEvent> for App {
                 let bottom_bar = if let Some(renaming) = &ws.renaming {
                     bar(ws.lang.tab_name(), &renaming.text)
                 } else if let Some(search) = &ws.search {
-                    bar(ws.lang.search(), &search.query)
+                    let label = match search.toward {
+                        Some(toward) => ws.lang.search_toward(toward == Direction::Right),
+                        None => ws.lang.search(),
+                    };
+                    bar(label, &search.query)
                 } else {
                     let chord = ws.prefix.chord.filter(|_| ws.has_bottom_bar());
                     chord.map(|chord| ws.lang.prefix_bar(&chord.to_string()))
@@ -3599,6 +3771,8 @@ impl ApplicationHandler<UserEvent> for App {
         if ws.prefix.expire(now) {
             ws.window.request_redraw();
         }
+        // The focus may have gone to a pane in copy mode, or left one.
+        ws.sync_ime();
         // A cursor that has been waiting long enough to be drawn needs one
         // more frame, which the PTY may no longer be around to ask for.
         let cursor_due = ws.tabs[ws.active].panes.iter().filter_map(|p| p.cursor.deadline()).min();

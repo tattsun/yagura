@@ -91,6 +91,9 @@ macOS; [the README](README.md#keys) has the others.
     Ctrl+B and `,` takes a name in Japanese.
   - With a Japanese keyboard, `%`, `"`, `{` and `&` are the keys that say so.
   - While a pane is zoomed: split it, go to another pane, close it and change tabs.
+- **Copy mode**: Ctrl+B and `[` while `yes` runs. The picture stands still, `v`, some
+  moving and `y` copy the text, and `yes` is still running after that. With Japanese
+  input on, `j` moves down and `/` takes Japanese.
 - **Names of tabs** follow `cd`. While `sleep 10` or `top` runs, the tab has the
   name of that program, even where the prompt sets a title (as bash on Ubuntu
   does).

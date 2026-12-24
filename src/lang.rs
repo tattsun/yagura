@@ -99,6 +99,14 @@ impl Lang {
         self.pick("Name of the tab:", "タブの名前:")
     }
 
+    /// The same for what to search for in copy mode.
+    pub fn search_toward(self, down: bool) -> &'static str {
+        match down {
+            true => self.pick("Search down:", "下へ検索:"),
+            false => self.pick("Search up:", "上へ検索:"),
+        }
+    }
+
     /// The two answers to that question, with their keys.
     pub fn cancel_button(self) -> &'static str {
         self.pick("Esc  Cancel", "Esc  キャンセル")
@@ -164,7 +172,7 @@ impl Lang {
             (split, self.pick("^Arrow Resize  E Even", "^矢印 大きさ  E 均等")),
             (split, self.pick("{ } Swap  Space Arrange", "{ } 入れ替え  Space 並べ方")),
             (split, self.pick("! To new tab  q Numbers", "! 別のタブに  q 番号")),
-            (true, self.pick("] Paste", "] 貼り付け")),
+            (true, self.pick("[ Copy mode  ] Paste", "[ コピーモード  ] 貼り付け")),
         ];
         hints.into_iter().filter(|(shown, _)| *shown).map(|(_, hint)| hint).collect()
     }
@@ -230,6 +238,7 @@ impl Lang {
             ("Alt+5", self.pick("- tiled", "・タイル状")),
             ("E", self.pick("Make the panes the same size", "ペインの大きさをそろえる")),
             ("Ctrl+o", self.pick("Rotate the panes", "ペインの位置を順に送る")),
+            ("[", self.pick("Copy mode: select and copy text", "コピーモード(文字を選んでコピー)")),
             ("]", self.pick("Paste", "貼り付け")),
             ("?", self.pick("This list", "この一覧")),
         ]
@@ -254,6 +263,25 @@ impl Lang {
             self.pick("⏎ Previous   ⇧⏎ Next", "⏎ 上へ   ⇧⏎ 下へ"),
             self.pick("esc Close", "esc 閉じる"),
         ]
+    }
+
+    /// The same in copy mode.
+    pub fn copy_hints(self) -> Vec<&'static str> {
+        vec![
+            self.pick("Copy mode  esc Leave", "コピーモード  esc 終了"),
+            self.pick("Space Select  ⏎ Copy", "Space 選択  ⏎ コピー"),
+            self.pick("h j k l Move  w b Words", "h j k l 移動  w b 単語"),
+            self.pick("0 $ Ends of the line", "0 $ 行頭、行末"),
+            self.pick("^U ^D Half a page", "^U ^D 半ページ"),
+            self.pick("g G Top, bottom", "g G 先頭、末尾"),
+            self.pick("/ ? Search down, up", "/ ? 下へ、上へ検索"),
+            self.pick("n N Next, previous", "n N 次、前の一致"),
+        ]
+    }
+
+    /// The same while typing what to search for in copy mode.
+    pub fn copy_search_hints(self) -> Vec<&'static str> {
+        vec![self.pick("⏎ Search  esc Cancel", "⏎ 検索  esc やめる")]
     }
 
     /// One line about the settings file. In a narrow window its end is cut off,
@@ -495,6 +523,8 @@ mod tests {
             en.number_hints(),
             en.rename_hints(),
             en.list_hints(),
+            en.copy_hints(),
+            en.copy_search_hints(),
         ]
         .concat();
         for macos in [true, false] {

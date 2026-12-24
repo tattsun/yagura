@@ -180,6 +180,7 @@ these. The sidebar shows the most important ones while yagura waits for it.
 | `Space`, or Alt+1 – Alt+5 | The next layout, or one of the five: side by side, stacked, a large pane at the top, a large pane on the left, tiled |
 | `E` | Make the panes next to each other the same size |
 | Ctrl+O | Rotate the panes |
+| `[` | [Copy mode](#copy-mode): select and copy text with the keyboard |
 | `]` | Paste |
 | `?` | List all of these keys |
 | Ctrl+B | Send Ctrl+B to the program |
@@ -200,13 +201,37 @@ What is not like in tmux:
 - The windows of tmux are tabs here, and have the numbers you see, from 1. Panes
   are counted from 1 as well, and the tenth is `0`.
 - There are no sessions. `d` and the other keys for them do nothing, and neither do
-  the rest of tmux's keys that are not in the table, such as `[` and `:`.
+  the rest of tmux's keys that are not in the table, such as `:` and `t`.
 - `x` and `&` only ask when a program is running.
 - After you close a tab, you are in the one next to it.
 - `!` does nothing if the tab has only one pane.
 - A pane that you make smaller keeps at least 8 columns and 3 rows.
 - `Space` goes through five layouts; the two mirrored ones of newer versions do not
   exist.
+- Copy mode always has the keys of vi, and not all of them. `v` starts a selection
+  like `Space`, `y` copies like <kbd>Enter</kbd>, and <kbd>Esc</kbd> leaves.
+
+### Copy mode
+
+<kbd>Ctrl+B</kbd> `[` stops the picture in a pane, so that you can go through it and
+copy from it. The program goes on meanwhile. The numbers in the corner say how many
+lines you have scrolled up, and how many there are.
+
+| In copy mode | |
+|---|---|
+| Arrows, or `h` `j` `k` `l` | Move |
+| `w` / `b` | Next word / start of this or the previous word |
+| `0` / `$` | Start / end of the line |
+| Page Up, Page Down / Ctrl+U, Ctrl+D | A page / half a page up, down |
+| `g` / `G` | Start of the history / end |
+| `Space` or `v` | Start selecting |
+| Enter or `y` | Copy to the clipboard, and leave |
+| `/` / `?` | Search down / up, with regular expressions |
+| `n` / `N` | Next match / the one in the other direction |
+| `q`, Esc or Ctrl+C | Leave |
+
+You can select with the mouse as well, and use the prefix, for example to go to
+another pane and come back.
 
 ## Known limits
 
@@ -218,7 +243,7 @@ What is not like in tmux:
 - Links cannot be clicked, and a double click does not select a word.
 - Linux: no notifications. Copy and paste go through X11, so a Wayland session
   needs XWayland for them. With X11, the prefix of [the keys of
-  tmux](#keys-of-tmux) can turn off Japanese input.
+  tmux](#keys-of-tmux) and copy mode can turn off Japanese input.
 - Windows:
   - The taskbar does not show how many agents are waiting; the Dock on macOS does.
   - Notifications appear as coming from "Windows PowerShell".
