@@ -13,6 +13,7 @@ mod error;
 mod gfx;
 mod lang;
 mod pane;
+mod prefix;
 mod procinfo;
 mod shell;
 mod term;
@@ -67,7 +68,8 @@ use gfx::{
     SwitcherView, TabLabel,
 };
 use lang::{Closing, Lang};
-use pane::{Layout, Rect, SplitDir};
+use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
+use prefix::{Action, Prefix, Press};
 use shell::Profile;
 use term::{CursorDamper, MouseRequest, TabId, TermSession};
 use title::OscTitle;
@@ -173,6 +175,9 @@ fn busy_process(pane: &Pane) -> Option<String> {
 }
 
 fn ask_to_close(ws: &mut WinState, target: CloseTarget, running: Vec<String>, title: String) {
+    ws.renaming = None;
+    ws.key_list = None;
+    ws.stop_waiting();
     ws.search = None;
     ws.switcher = None;
     ws.dragging = false;
@@ -363,6 +368,14 @@ struct Tab {
     panes: Vec<Pane>,
     /// Id of the focused pane (keyboard input, cursor, IME).
     active_pane: u64,
+    /// The panes that had the focus before it.
+    recent_panes: Recent,
+    /// The focused pane has the tab to itself for now.
+    zoomed: bool,
+    /// The last of the ready-made layouts the tab got.
+    arrangement: Option<Arrangement>,
+    /// What the user has called the tab. None: it is named after what runs.
+    name: Option<String>,
     /// Title as of the last `evaluate_states`, to notice it changing.
     last_title: String,
 }
@@ -377,14 +390,49 @@ fn state_rank(state: BadgeState) -> u8 {
 }
 
 impl Tab {
-    fn new(id: TabId, pane_id: u64, session: TermSession, profile: Arc<Profile>) -> Self {
+    fn new(id: TabId, pane: Pane) -> Self {
         Self {
             id,
-            layout: Layout::Leaf(pane_id),
-            panes: vec![Pane::new(pane_id, session, profile)],
-            active_pane: pane_id,
+            layout: Layout::Leaf(pane.id),
+            active_pane: pane.id,
+            panes: vec![pane],
+            recent_panes: Recent::default(),
+            zoomed: false,
+            arrangement: None,
+            name: None,
             last_title: String::new(),
         }
+    }
+
+    /// The panes on the screen and the dividers between them, in `rect`.
+    fn pane_rects(&self, rect: Rect) -> (Vec<(u64, Rect)>, Vec<pane::Divider>) {
+        if self.zoomed {
+            return (vec![(self.active_pane, rect)], Vec::new());
+        }
+        self.layout.pane_rects(rect)
+    }
+
+    /// Move the focus to another pane of the tab.
+    fn focus_pane(&mut self, id: u64) {
+        if id != self.active_pane {
+            self.recent_panes.moved(self.active_pane, id);
+            self.active_pane = id;
+        }
+    }
+
+    /// Take a pane out of the tab. The focus goes back to where it was before,
+    /// and what was zoomed makes room for the rest. None if it is the only one.
+    fn take_pane(&mut self, id: u64) -> Option<Pane> {
+        let at = self.panes.iter().position(|p| p.id == id)?;
+        self.layout.break_out(id)?;
+        self.zoomed = false;
+        self.recent_panes.forget(id);
+        if self.active_pane == id {
+            let last = self.recent_panes.last();
+            self.active_pane = last.unwrap_or_else(|| self.layout.first());
+            self.recent_panes.forget(self.active_pane);
+        }
+        Some(self.panes.remove(at))
     }
 
     fn pane(&self, id: u64) -> Option<&Pane> {
@@ -424,9 +472,9 @@ impl Tab {
             .min()
     }
 
-    /// Tab bar title: the focused pane's title.
+    /// Tab bar title: the name the user gave it, or the focused pane's title.
     fn display_title(&self) -> String {
-        self.focused().display_title()
+        self.name.clone().unwrap_or_else(|| self.focused().display_title())
     }
 
     /// Project of the focused pane, for sidebar grouping.
@@ -514,6 +562,19 @@ impl SearchState {
     }
 }
 
+/// A tab that is being renamed.
+struct Renaming {
+    tab: TabId,
+    text: String,
+}
+
+/// How long the panes show their numbers (tmux's `display-panes-time`).
+const NUMBERS_SHOWN: Duration = Duration::from_secs(1);
+
+/// The keys that select the panes, in visual order. Like the tabs, they are
+/// counted from 1, and 0 is the tenth.
+const PANE_NUMBERS: &str = "1234567890abcdefghijklmnopqrstuvwxyz";
+
 struct WinState {
     window: Arc<Window>,
     gfx: Gfx,
@@ -523,11 +584,21 @@ struct WinState {
     search: Option<SearchState>,
     switcher: Option<SwitcherState>,
     pending_close: Option<CloseConfirmation>,
+    prefix: Prefix,
+    renaming: Option<Renaming>,
+    /// The panes show their numbers until then.
+    numbers_until: Option<Instant>,
+    /// The list of keys is open, and scrolled down by that many rows.
+    key_list: Option<usize>,
+    /// Whether the input method may take keys, as last told to the window.
+    ime_allowed: bool,
     config_watcher: Option<ConfigWatcher>,
     /// What is wrong with the settings file, until it is fixed or dismissed.
     notice: Vec<Message>,
     tabs: Vec<Tab>,
     active: usize,
+    /// The tabs that were selected before it.
+    recent_tabs: Recent,
     /// Id source for both tabs and panes.
     next_id: u64,
     focused: bool,
@@ -603,8 +674,10 @@ impl WinState {
         }
         let rect = self.content_rect();
         for tab in &self.tabs {
+            // The panes behind a zoomed one keep the size they had.
             let (rects, _) = tab.layout.pane_rects(rect);
             for (id, r) in rects {
+                let r = if tab.zoomed && id == tab.active_pane { rect } else { r };
                 if let Some(pane) = tab.pane(id) {
                     let (cols, rows) = self.dims_of(r);
                     pane.session
@@ -616,9 +689,7 @@ impl WinState {
 
     /// Pane rects + dividers of the active tab.
     fn active_layout(&self) -> (Vec<(u64, Rect)>, Vec<pane::Divider>) {
-        self.tabs[self.active]
-            .layout
-            .pane_rects(self.content_rect())
+        self.tabs[self.active].pane_rects(self.content_rect())
     }
 
     /// Pixel rect of the focused pane in the active tab.
@@ -676,10 +747,7 @@ impl WinState {
         let code = button | mouse_mods(self.modifiers);
         pane.session.term.lock().selection = None;
         pane.session.write(mouse_report(mode, code, true, col, row));
-        if self.tabs[self.active].active_pane != pane_id {
-            self.tabs[self.active].active_pane = pane_id;
-            self.after_pane_focus();
-        }
+        self.focus_pane(pane_id);
         self.mouse_capture = Some(MouseCapture { pane: pane_id, button });
         self.mouse_last_cell = Some((pane_id, col, row));
         self.window.request_redraw();
@@ -746,12 +814,20 @@ impl WinState {
         if !self.sidebar_on {
             return None;
         }
-        Some(if self.switcher.is_some() {
+        let split = self.tabs[self.active].panes.len() > 1;
+        Some(if self.renaming.is_some() {
+            self.lang.rename_hints()
+        } else if self.key_list.is_some() {
+            self.lang.list_hints()
+        } else if self.numbers_until.is_some() {
+            self.lang.number_hints()
+        } else if self.switcher.is_some() {
             self.lang.switcher_hints()
         } else if self.search.is_some() {
             self.lang.search_hints()
+        } else if self.prefix.waiting() || self.prefix.repeating() {
+            self.lang.prefix_hints(split)
         } else {
-            let split = self.tabs[self.active].panes.len() > 1;
             let waiting = self
                 .tabs
                 .iter()
@@ -798,6 +874,7 @@ impl WinState {
         for i in 0..self.tabs.len() {
             // Every pane of the active tab is on screen.
             let is_visible = i == self.active && self.focused;
+            let name = self.tabs[i].name.clone();
             for pane in &mut self.tabs[i].panes {
                 if let Some(at) = pane.session.shell_seen() {
                     pane.shell_seen(at);
@@ -836,7 +913,7 @@ impl WinState {
                 };
                 if new_state != pane.state {
                     changed = true;
-                    let title = pane.display_title();
+                    let title = name.clone().unwrap_or_else(|| pane.display_title());
                     match new_state {
                         BadgeState::NeedsInput => {
                             if pane.needs_since.is_none() {
@@ -970,7 +1047,14 @@ impl WinState {
             return;
         }
         self.search = None;
+        self.renaming = None;
         self.switcher = Some(SwitcherState::new(SwitcherMode::Shells));
+        self.switcher_refresh();
+    }
+
+    fn find_tab(&mut self) {
+        self.switcher = Some(SwitcherState::new(SwitcherMode::Tabs));
+        self.search = None;
         self.switcher_refresh();
     }
 
@@ -992,7 +1076,7 @@ impl WinState {
         self.next_id += 2;
         match self.spawn_session(proxy, pane_id, self.content_rect(), &profile) {
             Ok(session) => {
-                self.tabs.push(Tab::new(tab_id, pane_id, session, profile));
+                self.tabs.push(Tab::new(tab_id, Pane::new(pane_id, session, profile)));
                 self.select_tab(self.tabs.len() - 1);
             }
             // Without a console this is the only trace of a profile that
@@ -1007,6 +1091,7 @@ impl WinState {
 
     /// Split the focused pane of the active tab; the new pane gets focus.
     fn split_active(&mut self, dir: SplitDir, proxy: &EventLoopProxy<UserEvent>) {
+        self.unzoom();
         // Don't create panes too small to be useful.
         let rect = self.active_pane_rect();
         let fits = match dir {
@@ -1034,7 +1119,7 @@ impl WinState {
                 let tab = &mut self.tabs[self.active];
                 tab.layout.split(tab.active_pane, pane_id, dir);
                 tab.panes.push(Pane::new(pane_id, session, profile));
-                tab.active_pane = pane_id;
+                tab.focus_pane(pane_id);
                 self.resize_sessions();
                 self.last_ime_pos = None;
                 self.window.request_redraw();
@@ -1047,29 +1132,159 @@ impl WinState {
     }
 
     /// Cycle pane focus within the active tab (visual order).
-    fn cycle_pane(&mut self, delta: i32) {
-        let tab = &mut self.tabs[self.active];
-        let leaves = tab.layout.leaves();
-        if leaves.len() < 2 {
-            return;
+    fn cycle_pane(&mut self, delta: isize) {
+        let tab = &self.tabs[self.active];
+        if let Some(id) = tab.layout.after(tab.active_pane, delta) {
+            self.focus_pane(id);
         }
-        let pos = leaves
-            .iter()
-            .position(|&l| l == tab.active_pane)
-            .unwrap_or(0);
-        let n = leaves.len() as i32;
-        tab.active_pane = leaves[(pos as i32 + delta).rem_euclid(n) as usize];
-        self.after_pane_focus();
     }
 
     /// Move pane focus directionally (Cmd+Opt+arrows).
     fn focus_direction(&mut self, dx: i32, dy: i32) {
-        let (rects, _) = self.active_layout();
-        let tab = &mut self.tabs[self.active];
+        let tab = &self.tabs[self.active];
+        let (rects, _) = tab.layout.pane_rects(self.content_rect());
         if let Some(id) = pane::neighbor(&rects, tab.active_pane, dx, dy) {
-            tab.active_pane = id;
+            self.focus_pane(id);
+        }
+    }
+
+    /// The same for the arrows of tmux, which go around the edges.
+    fn focus_toward(&mut self, toward: Toward) {
+        let (tab, area) = (&self.tabs[self.active], self.content_rect());
+        let (rects, _) = tab.layout.pane_rects(area);
+        let recent = tab.recent_panes.ids();
+        if let Some(id) = pane::pane_toward(&rects, area, tab.active_pane, toward, recent) {
+            self.focus_pane(id);
+        }
+    }
+
+    /// Give a pane of the active tab the focus. As in tmux, a zoomed pane that
+    /// loses it is no longer zoomed.
+    fn focus_pane(&mut self, id: u64) {
+        let tab = &mut self.tabs[self.active];
+        if id != tab.active_pane {
+            tab.focus_pane(id);
+            self.unzoom();
             self.after_pane_focus();
         }
+    }
+
+    /// Show all panes of the active tab again.
+    fn unzoom(&mut self) {
+        if std::mem::take(&mut self.tabs[self.active].zoomed) {
+            self.panes_moved();
+        }
+    }
+
+    fn toggle_zoom(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        if tab.panes.len() > 1 {
+            tab.zoomed = !tab.zoomed;
+            self.panes_moved();
+        }
+    }
+
+    /// Change where the panes of the active tab are. Like tmux, this ends the
+    /// zoom first.
+    fn change_layout(&mut self, change: impl FnOnce(&mut Tab, &Room)) {
+        let room = Room {
+            area: self.content_rect(),
+            cell: (self.gfx.cell_w, self.gfx.cell_h),
+        };
+        let tab = &mut self.tabs[self.active];
+        tab.zoomed = false;
+        change(tab, &room);
+        self.panes_moved();
+    }
+
+    fn panes_moved(&mut self) {
+        // The line that is dragged may be another one now, or none.
+        self.resizing_split = None;
+        self.resize_sessions();
+        self.after_pane_focus();
+    }
+
+    /// Move the focused pane to a new tab at the end of the list.
+    fn break_pane(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        let Some(pane) = tab.take_pane(tab.active_pane) else {
+            return;
+        };
+        self.tabs.push(Tab::new(self.next_id, pane));
+        self.next_id += 1;
+        self.select_tab(self.tabs.len() - 1);
+        self.panes_moved();
+    }
+
+    /// Stop waiting for a key after the prefix, or for the number of a pane.
+    fn stop_waiting(&mut self) {
+        let numbers = self.numbers_until.take().is_some();
+        if self.prefix.cancel() || numbers {
+            self.window.request_redraw();
+        }
+        self.sync_ime();
+    }
+
+    /// While single keys are waited for, the input method must not get them:
+    /// with Japanese input on, `c` would start a word there instead of opening
+    /// a tab. Whether input is on or off stays as the user has it, because on
+    /// macOS and Windows only this window lets go of the input method. This
+    /// has to happen before the next key is read, not with the next frame.
+    fn sync_ime(&mut self) {
+        let allowed =
+            !self.prefix.waiting() && self.numbers_until.is_none() && self.key_list.is_none();
+        if allowed != self.ime_allowed {
+            self.ime_allowed = allowed;
+            self.window.set_ime_allowed(allowed);
+        }
+    }
+
+    /// Whether there is a line of text at the bottom, over the panes. The prefix
+    /// only needs one without the sidebar, which has a list of keys to change.
+    fn has_bottom_bar(&self) -> bool {
+        self.renaming.is_some()
+            || self.search.is_some()
+            || (self.prefix.waiting() && !self.sidebar_on)
+    }
+
+    /// Something is open that takes the keys, or a word is being composed.
+    fn keys_are_taken(&self) -> bool {
+        self.pending_close.is_some()
+            || self.renaming.is_some()
+            || self.key_list.is_some()
+            || self.numbers_until.is_some()
+            || self.switcher.is_some()
+            || self.search.is_some()
+            || self.preedit.is_some()
+    }
+
+    fn go_to_pane_number(&mut self, number: char) {
+        let leaves = self.tabs[self.active].layout.leaves();
+        let index = PANE_NUMBERS.chars().position(|c| c == number);
+        if let Some(&id) = index.and_then(|index| leaves.get(index)) {
+            self.focus_pane(id);
+        }
+    }
+
+    fn scroll_key_list(&mut self, rows: isize) {
+        if let Some(top) = self.key_list {
+            // The last row is the prefix itself.
+            let len = self.lang.prefix_keys().len() + 1;
+            let last = len.saturating_sub(self.gfx.switcher_room());
+            self.key_list = Some(top.saturating_add_signed(rows).min(last));
+            self.window.request_redraw();
+        }
+    }
+
+    fn finish_renaming(&mut self) {
+        let Some(Renaming { tab, text }) = self.renaming.take() else {
+            return;
+        };
+        let name = title::sanitize(&text);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab) {
+            tab.name = (!name.is_empty()).then_some(name);
+        }
+        self.after_pane_focus();
     }
 
     fn after_pane_focus(&mut self) {
@@ -1085,14 +1300,8 @@ impl WinState {
         if self.tabs[tab_index].panes.len() <= 1 {
             return self.close_tab(tab_index);
         }
-        let tab = &mut self.tabs[tab_index];
-        tab.layout.remove(pane_id);
-        if let Some(pos) = tab.panes.iter().position(|p| p.id == pane_id) {
-            let pane = tab.panes.remove(pos);
+        if let Some(pane) = self.tabs[tab_index].take_pane(pane_id) {
             pane.session.shutdown();
-        }
-        if tab.active_pane == pane_id {
-            tab.active_pane = tab.layout.first();
         }
         self.update_dock_badge();
         self.resize_sessions();
@@ -1118,6 +1327,8 @@ impl WinState {
         // Tab indices cached in the switcher are stale now; just dismiss it.
         self.switcher = None;
         self.drag_tab = None;
+        self.renaming.take_if(|renaming| renaming.tab == tab.id);
+        self.recent_tabs.forget(tab.id);
         if self.tabs.is_empty() {
             return true;
         }
@@ -1127,6 +1338,7 @@ impl WinState {
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
+        self.recent_tabs.forget(self.tabs[self.active].id);
         self.window
             .set_title(&self.tabs[self.active].display_title());
         self.window.request_redraw();
@@ -1156,10 +1368,19 @@ impl WinState {
 
     fn select_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
+            if index != self.active {
+                self.recent_tabs.moved(self.tabs[self.active].id, self.tabs[index].id);
+            }
             self.active = index;
             self.window.set_title(&self.tabs[index].display_title());
             self.window.request_redraw();
         }
+    }
+
+    /// Select the tab that many places further down the list, around the end.
+    fn step_tab(&mut self, delta: isize) {
+        let n = self.tabs.len() as isize;
+        self.select_tab((self.active as isize + delta).rem_euclid(n) as usize);
     }
 
     /// Move a tab to a new position, keeping the selection on the same tab.
@@ -1376,6 +1597,11 @@ impl WinState {
             }
         }
         self.lang = Lang::new(&config.ui.language, self.gfx.os_locale());
+        // One that waits for a key goes on waiting if nothing has changed.
+        if self.prefix.chord != config.keys.prefix.0 {
+            self.prefix = Prefix::new(config.keys.prefix);
+            self.sync_ime();
+        }
         #[cfg(target_os = "macos")]
         translate_menu(self.lang);
         self.config = config;
@@ -1566,6 +1792,7 @@ fn build_pane_view(
         cursor,
         active,
         state,
+        number: None,
     }
 }
 
@@ -1925,6 +2152,162 @@ fn osc52_allowed(
     enabled && window_focused && pane == selected
 }
 
+/// Do what the key after the prefix asks for. Returns true if the app should
+/// exit.
+fn do_action(ws: &mut WinState, action: Action, proxy: &EventLoopProxy<UserEvent>) -> bool {
+    match action {
+        Action::NewTab => ws.new_tab(proxy, shell::default_profile()),
+        Action::NextTab => ws.step_tab(1),
+        Action::PreviousTab => ws.step_tab(-1),
+        Action::LastTab => {
+            let last = ws.recent_tabs.last();
+            if let Some(index) = ws.tabs.iter().position(|tab| Some(tab.id) == last) {
+                ws.select_tab(index);
+            }
+        }
+        Action::GoToTab(index) => ws.select_tab(index),
+        Action::FindTab => ws.find_tab(),
+        Action::RenameTab => {
+            let tab = &ws.tabs[ws.active];
+            ws.renaming = Some(Renaming { tab: tab.id, text: tab.display_title() });
+        }
+        Action::CloseTab => return close_tab_guarded(ws, ws.active),
+        Action::Split(dir) => ws.split_active(dir, proxy),
+        Action::Focus(toward) => ws.focus_toward(toward),
+        Action::NextPane => ws.cycle_pane(1),
+        Action::LastPane => {
+            if let Some(id) = ws.tabs[ws.active].recent_panes.last() {
+                ws.focus_pane(id);
+            }
+        }
+        Action::NumberPanes => ws.numbers_until = Some(Instant::now() + NUMBERS_SHOWN),
+        Action::ClosePane => return close_pane_guarded(ws),
+        Action::Zoom => ws.toggle_zoom(),
+        Action::SwapWithPrevious | Action::SwapWithNext => {
+            let delta = if action == Action::SwapWithNext { 1 } else { -1 };
+            ws.change_layout(|tab, _| {
+                if let Some(other) = tab.layout.after(tab.active_pane, delta) {
+                    tab.layout.swap(tab.active_pane, other);
+                }
+            });
+        }
+        Action::BreakPane => ws.break_pane(),
+        Action::Resize(toward, cells) => ws.change_layout(|tab, room| {
+            tab.layout.move_edge(tab.active_pane, toward, cells, room);
+        }),
+        Action::NextArrangement | Action::Arrange(_) => ws.change_layout(|tab, room| {
+            let arrangement = match action {
+                Action::Arrange(arrangement) => arrangement,
+                _ => Arrangement::next(tab.arrangement),
+            };
+            tab.arrangement = Some(arrangement);
+            tab.layout.arrange(arrangement, room);
+        }),
+        Action::EvenOut => ws.change_layout(|tab, _| tab.layout.even_out(tab.active_pane)),
+        Action::Rotate => ws.change_layout(|tab, _| {
+            // The focus stays in its place, and gets the pane that comes there.
+            if let Some(id) = tab.layout.after(tab.active_pane, 1) {
+                tab.layout.rotate();
+                tab.focus_pane(id);
+            }
+        }),
+        Action::Paste => paste(ws),
+        Action::ListKeys => ws.key_list = Some(0),
+    }
+    ws.sync_ime();
+    ws.window.request_redraw();
+    false
+}
+
+/// A key press that may be the prefix or come after it. Returns whether it is
+/// dealt with.
+fn prefix_press(
+    ws: &mut WinState,
+    press: &Press,
+    proxy: &EventLoopProxy<UserEvent>,
+    event_loop: &ActiveEventLoop,
+) -> bool {
+    let free = !ws.keys_are_taken();
+    let repeating = ws.prefix.repeating();
+    let outcome = ws.prefix.press(press, free, Instant::now());
+    ws.sync_ime();
+    match outcome {
+        prefix::Outcome::Pass => {
+            if repeating && !ws.prefix.repeating() {
+                ws.window.request_redraw();
+            }
+            return false;
+        }
+        prefix::Outcome::Drop => ws.window.request_redraw(),
+        prefix::Outcome::Send(chord) => {
+            let mode = *ws.active_session().term.lock().mode();
+            type_bytes(ws, chord.bytes(mode));
+        }
+        prefix::Outcome::Do(action) => {
+            if do_action(ws, action, proxy) {
+                event_loop.exit();
+            }
+        }
+    }
+    true
+}
+
+/// A key press while the panes show their numbers, the list of keys is open or
+/// a tab is renamed. Returns whether it is dealt with.
+fn popup_press(ws: &mut WinState, event: &KeyEvent) -> bool {
+    let press = Press::new(event, ws.modifiers);
+    let command = ws.modifiers.control_key() || ws.modifiers.super_key();
+    if let Some(renaming) = ws.renaming.as_mut() {
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => ws.renaming = None,
+            Key::Named(NamedKey::Enter) => ws.finish_renaming(),
+            Key::Named(NamedKey::Backspace) => {
+                renaming.text.pop();
+            }
+            _ if ws.modifiers.control_key() && press.typed() == Some('u') => renaming.text.clear(),
+            _ if !command && ws.preedit.is_none() => {
+                let text = event.text.as_deref().unwrap_or_default();
+                renaming.text.extend(text.chars().filter(|c| !c.is_control()));
+            }
+            _ => {}
+        }
+        ws.window.request_redraw();
+    } else if ws.key_list.is_some() {
+        let page = ws.gfx.switcher_room() as isize;
+        match &event.logical_key {
+            Key::Named(NamedKey::ArrowUp) => ws.scroll_key_list(-1),
+            Key::Named(NamedKey::ArrowDown) => ws.scroll_key_list(1),
+            Key::Named(NamedKey::PageUp) => ws.scroll_key_list(-page),
+            Key::Named(NamedKey::PageDown) => ws.scroll_key_list(page),
+            Key::Named(NamedKey::Escape | NamedKey::Enter) => ws.key_list = None,
+            _ if press.typed() == Some('q') => ws.key_list = None,
+            _ => {}
+        }
+        ws.window.request_redraw();
+    } else if ws.numbers_until.is_some() {
+        if !press.is_modifier() {
+            ws.stop_waiting();
+            if let Some(number) = press.typed().filter(|_| !command) {
+                ws.go_to_pane_number(number);
+            }
+        }
+    } else {
+        return false;
+    }
+    ws.sync_ime();
+    true
+}
+
+/// Send what the user types to the program in the focused pane.
+fn type_bytes(ws: &mut WinState, bytes: Vec<u8>) {
+    let session = ws.active_session();
+    session.term.lock().selection = None;
+    session.scroll_to_bottom();
+    session.write(bytes);
+    ws.tabs[ws.active].focused_mut().mark_responded();
+    ws.window.request_redraw();
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.win.is_some() {
@@ -1997,6 +2380,7 @@ impl ApplicationHandler<UserEvent> for App {
         let lang = Lang::new(&config.ui.language, gfx.os_locale());
         #[cfg(target_os = "macos")]
         translate_menu(lang);
+        let prefix = Prefix::new(config.keys.prefix);
         let mut ws = WinState {
             window,
             gfx,
@@ -2006,10 +2390,16 @@ impl ApplicationHandler<UserEvent> for App {
             search: None,
             switcher: None,
             pending_close: None,
+            prefix,
+            renaming: None,
+            numbers_until: None,
+            key_list: None,
+            ime_allowed: true,
             config_watcher,
             notice,
             tabs: Vec::new(),
             active: 0,
+            recent_tabs: Recent::default(),
             next_id: 0,
             focused: true,
             sidebar_on,
@@ -2180,6 +2570,8 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(watcher) = &ws.config_watcher {
                         watcher.look_now();
                     }
+                } else {
+                    ws.stop_waiting();
                 }
                 ws.window.request_redraw();
             }
@@ -2190,6 +2582,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let press = Press::new(&event, ws.modifiers);
+                if prefix_press(ws, &press, &self.proxy, event_loop) || popup_press(ws, &event) {
+                    return;
+                }
                 if ws.pending_close.is_some() {
                     match event.logical_key {
                         Key::Named(NamedKey::Escape) => {
@@ -2296,9 +2692,7 @@ impl ApplicationHandler<UserEvent> for App {
                                     ws.switcher = None;
                                     ws.window.request_redraw();
                                 } else {
-                                    ws.switcher = Some(SwitcherState::new(SwitcherMode::Tabs));
-                                    ws.search = None;
-                                    ws.switcher_refresh();
+                                    ws.find_tab();
                                 }
                                 return;
                             }
@@ -2318,22 +2712,20 @@ impl ApplicationHandler<UserEvent> for App {
                                             )
                                         }) {
                                             let id = p.id;
-                                            ws.tabs[i].active_pane = id;
+                                            ws.select_tab(i);
+                                            ws.focus_pane(id);
                                         }
-                                        ws.select_tab(i);
                                         break;
                                     }
                                 }
                                 return;
                             }
                             "{" => {
-                                let n = ws.tabs.len();
-                                ws.select_tab((ws.active + n - 1) % n);
+                                ws.step_tab(-1);
                                 return;
                             }
                             "}" => {
-                                let n = ws.tabs.len();
-                                ws.select_tab((ws.active + 1) % n);
+                                ws.step_tab(1);
                                 return;
                             }
                             _ => {
@@ -2376,13 +2768,7 @@ impl ApplicationHandler<UserEvent> for App {
                     && matches!(event.logical_key, Key::Named(NamedKey::Tab))
                     && ws.switcher.is_none()
                 {
-                    let n = ws.tabs.len();
-                    let i = if ws.modifiers.shift_key() {
-                        (ws.active + n - 1) % n
-                    } else {
-                        (ws.active + 1) % n
-                    };
-                    ws.select_tab(i);
+                    ws.step_tab(if ws.modifiers.shift_key() { -1 } else { 1 });
                     return;
                 }
                 if ws.switcher.is_some() {
@@ -2544,14 +2930,7 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 let composing = ws.preedit.is_some();
                 if let Some(bytes) = key_bytes(&event, ws.modifiers, mode, composing) {
-                    {
-                        let session = ws.active_session();
-                        session.term.lock().selection = None;
-                        session.scroll_to_bottom();
-                        session.write(bytes);
-                    }
-                    ws.tabs[ws.active].focused_mut().mark_responded();
-                    ws.window.request_redraw();
+                    type_bytes(ws, bytes);
                 }
             }
             WindowEvent::Ime(ime) => match ime {
@@ -2560,6 +2939,16 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                     ws.preedit = None;
+                    // Composed before the input method was told to stop.
+                    if ws.prefix.waiting() {
+                        prefix_press(ws, &Press::of_text(&text), &self.proxy, event_loop);
+                        return;
+                    }
+                    if let Some(renaming) = ws.renaming.as_mut() {
+                        renaming.text.push_str(&text);
+                        ws.window.request_redraw();
+                        return;
+                    }
                     if ws.switcher.is_some() {
                         if let Some(sw) = ws.switcher.as_mut() {
                             sw.query.push_str(&text);
@@ -2574,14 +2963,7 @@ impl ApplicationHandler<UserEvent> for App {
                         ws.search_refresh();
                         return;
                     }
-                    {
-                        let session = ws.active_session();
-                        session.term.lock().selection = None;
-                        session.scroll_to_bottom();
-                        session.write(text.into_bytes());
-                    }
-                    ws.tabs[ws.active].focused_mut().mark_responded();
-                    ws.window.request_redraw();
+                    type_bytes(ws, text.into_bytes());
                 }
                 Ime::Preedit(text, _) => {
                     if ws.pending_close.is_some() {
@@ -2605,13 +2987,13 @@ impl ApplicationHandler<UserEvent> for App {
                             position.x as f32,
                             div.region.x,
                             div.region.w,
-                            ws.gfx.cell_w * 8.0,
+                            ws.gfx.cell_w * MIN_PANE.0,
                         ),
                         SplitDir::Stacked => (
                             position.y as f32,
                             div.region.y,
                             div.region.h,
-                            ws.gfx.cell_h * 3.0,
+                            ws.gfx.cell_h * MIN_PANE.1,
                         ),
                     };
                     let lo = (min_px / size).min(0.5);
@@ -2663,12 +3045,23 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            // Any click ends the wait for a key, and closes the list of keys.
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. }
+                if ws.key_list.is_some() =>
+            {
+                ws.key_list = None;
+                ws.sync_ime();
+                ws.window.request_redraw();
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
             } => match state {
                 ElementState::Pressed => {
+                    // As it was drawn, for the click on the notice above it.
+                    let bar = ws.has_bottom_bar();
+                    ws.stop_waiting();
                     let (x, y) = ws.mouse_pos;
                     if ws.pending_close.is_some() {
                         if let Some(approve) = ws.gfx.confirm_action_at(x, y) {
@@ -2712,8 +3105,7 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         return;
                     }
-                    let (told, searching) = (ws.notice.len(), ws.search.is_some());
-                    if ws.gfx.notice_close_at(told, ws.sidebar_on, searching, x, y) {
+                    if ws.gfx.notice_close_at(ws.notice.len(), ws.sidebar_on, bar, x, y) {
                         ws.notice.clear();
                         ws.resize_sessions();
                         ws.window.request_redraw();
@@ -2748,10 +3140,7 @@ impl ApplicationHandler<UserEvent> for App {
                         // The app in the pane handles the click.
                     } else if let Some((pane_id, rect)) = ws.pane_at(x, y) {
                         // Clicking a pane focuses it; the drag selects in it.
-                        if ws.tabs[ws.active].active_pane != pane_id {
-                            ws.tabs[ws.active].active_pane = pane_id;
-                            ws.after_pane_focus();
-                        }
+                        ws.focus_pane(pane_id);
                         let (point, side) = grid_point(
                             ws.active_session(),
                             ws.gfx.cell_w,
@@ -2788,6 +3177,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if ws.pending_close.is_some() {
                     return;
                 }
+                ws.stop_waiting();
                 // Middle click on a tab closes it (with a confirm dialog when
                 // something other than a bare shell is running).
                 let (x, y) = ws.mouse_pos;
@@ -2819,6 +3209,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(b) = xterm_button(button) {
                     match state {
                         ElementState::Pressed => {
+                            ws.stop_waiting();
                             ws.mouse_press(b);
                         }
                         ElementState::Released => {
@@ -2837,7 +3228,9 @@ impl ApplicationHandler<UserEvent> for App {
                     ws.wheel_carry = 0.0;
                 }
                 let lines = wheel_lines(&mut ws.wheel_carry, delta, ws.gfx.cell_h as f64);
-                if lines != 0 {
+                if ws.key_list.is_some() {
+                    ws.scroll_key_list(-lines as isize);
+                } else if lines != 0 {
                     // Target the pane under the cursor (the focused one as a
                     // fallback), like other split-capable terminals.
                     let (x, y) = ws.mouse_pos;
@@ -2892,7 +3285,8 @@ impl ApplicationHandler<UserEvent> for App {
                 let search_active = ws.search.is_some();
                 let switcher_active = ws.switcher.is_some();
                 let confirm_active = ws.pending_close.is_some();
-                let term_preedit = if search_active || switcher_active || confirm_active {
+                let bar_active = search_active || ws.renaming.is_some();
+                let term_preedit = if bar_active || switcher_active || confirm_active {
                     None
                 } else {
                     ws.preedit.clone()
@@ -2904,6 +3298,8 @@ impl ApplicationHandler<UserEvent> for App {
                     let mut title = format!("{}  {}", i + 1, tab.display_title());
                     if tab.panes.len() > 1 {
                         title.push_str(&format!(" ⊞{}", tab.panes.len()));
+                        // As in the status line of tmux.
+                        title.push_str(if tab.zoomed { "Z" } else { "" });
                     }
                     if state == BadgeState::NeedsInput {
                         if let Some(since) = tab.needs_since() {
@@ -3013,6 +3409,29 @@ impl ApplicationHandler<UserEvent> for App {
                         });
                     }
                     Some(SwitcherView { query, rows })
+                } else if let Some(top) = ws.key_list {
+                    let prefix = ws.prefix.chord.map(|c| c.to_string()).unwrap_or_default();
+                    let send = ws.lang.send_prefix(&prefix);
+                    let mut keys = ws.lang.prefix_keys();
+                    keys.push((&prefix, &send));
+                    let room = ws.gfx.switcher_room();
+                    let more = if keys.len() > room { "   ↑↓" } else { "" };
+                    let rows = keys.iter().skip(top).take(room);
+                    Some(SwitcherView {
+                        query: ws.lang.prefix_keys_title(&prefix) + more,
+                        rows: rows
+                            .map(|(key, does)| {
+                                // What is not ASCII here is two cells wide.
+                                let wide = key.chars().filter(|c| !c.is_ascii()).count();
+                                let width = 11 - wide;
+                                TabLabel {
+                                    title: format!("{key:<width$} {does}"),
+                                    active: false,
+                                    state: BadgeState::Idle,
+                                }
+                            })
+                            .collect(),
+                    })
                 } else {
                     None
                 };
@@ -3022,6 +3441,11 @@ impl ApplicationHandler<UserEvent> for App {
 
                 // Per-pane content of the active tab.
                 let (pane_rects, layout_divs) = ws.active_layout();
+                let leaves = ws.tabs[ws.active].layout.leaves();
+                let number_of = |id: u64| {
+                    let index = leaves.iter().position(|&leaf| leaf == id)?;
+                    PANE_NUMBERS.chars().nth(index)
+                };
                 let mut pane_views = Vec::with_capacity(pane_rects.len());
                 for (id, rect) in &pane_rects {
                     let tab = &mut ws.tabs[ws.active];
@@ -3032,7 +3456,7 @@ impl ApplicationHandler<UserEvent> for App {
                     } else {
                         None
                     };
-                    pane_views.push(build_pane_view(
+                    let mut view = build_pane_view(
                         &pane.session,
                         &mut pane.cursor,
                         *rect,
@@ -3040,8 +3464,23 @@ impl ApplicationHandler<UserEvent> for App {
                         pane.state,
                         &ws.palette,
                         m,
-                    ));
+                    );
+                    view.number = ws.numbers_until.and_then(|_| number_of(*id));
+                    pane_views.push(view);
                 }
+
+                let bar = |label: &str, text: &str| {
+                    let preedit = ws.preedit.as_deref().unwrap_or_default();
+                    Some(format!("{label} {text}{preedit}█"))
+                };
+                let bottom_bar = if let Some(renaming) = &ws.renaming {
+                    bar(ws.lang.tab_name(), &renaming.text)
+                } else if let Some(search) = &ws.search {
+                    bar(ws.lang.search(), &search.query)
+                } else {
+                    let chord = ws.prefix.chord.filter(|_| ws.has_bottom_bar());
+                    chord.map(|chord| ws.lang.prefix_bar(&chord.to_string()))
+                };
 
                 let snap = Snapshot {
                     panes: pane_views,
@@ -3059,14 +3498,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // The button at the top is too small for words.
                     new_tab: (!ws.sidebar_on).then(|| new_tab_label(None, true)),
                     palette: ws.palette.clone(),
-                    search: ws.search.as_ref().map(|s| {
-                        format!(
-                            "{} {}{}█",
-                            ws.lang.search(),
-                            s.query,
-                            ws.preedit.as_deref().unwrap_or_default()
-                        )
-                    }),
+                    search: bottom_bar,
                     sidebar,
                     cheatsheet,
                     notice: (!ws.notice.is_empty()).then(|| NoticeView {
@@ -3098,7 +3530,7 @@ impl ApplicationHandler<UserEvent> for App {
                         PhysicalPosition::new(px as f64, py as f64),
                         PhysicalSize::new(ws.gfx.cell_w as f64, ws.gfx.row_h() as f64),
                     );
-                } else if search_active {
+                } else if bar_active {
                     let h = ws.window.inner_size().height as f64;
                     ws.last_ime_pos = None;
                     ws.window.set_ime_cursor_area(
@@ -3160,12 +3592,18 @@ impl ApplicationHandler<UserEvent> for App {
         if ws.evaluate_states(false) {
             ws.window.request_redraw();
         }
+        let now = Instant::now();
+        if ws.numbers_until.is_some_and(|until| until <= now) {
+            ws.stop_waiting();
+        }
+        if ws.prefix.expire(now) {
+            ws.window.request_redraw();
+        }
         // A cursor that has been waiting long enough to be drawn needs one
         // more frame, which the PTY may no longer be around to ask for.
         let cursor_due = ws.tabs[ws.active].panes.iter().filter_map(|p| p.cursor.deadline()).min();
         // A postponed GPU rebuild (after a device loss) is retried on a timer.
         let rebuild_due = ws.gfx.rebuild_due();
-        let now = Instant::now();
         if [cursor_due, rebuild_due]
             .into_iter()
             .flatten()
@@ -3180,7 +3618,9 @@ impl ApplicationHandler<UserEvent> for App {
         // A rebuild already due waits on the redraw requested above, not on a
         // timer that would fire again right away.
         let rebuild_wake = rebuild_due.filter(|due| *due > now);
-        match [tick, cursor_due, rebuild_wake].into_iter().flatten().min() {
+        let key_due = [ws.prefix.deadline(), ws.numbers_until];
+        let due = [tick, cursor_due, rebuild_wake].into_iter().chain(key_due);
+        match due.flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

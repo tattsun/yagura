@@ -157,6 +157,8 @@ pub struct PaneView {
     pub active: bool,
     /// Pane-level agent state, badged at the pane's top-right corner.
     pub state: BadgeState,
+    /// The key that selects it, large, while the user is asked for one.
+    pub number: Option<char>,
 }
 
 pub struct Snapshot {
@@ -167,7 +169,8 @@ pub struct Snapshot {
     pub preedit: Option<String>,
     pub tabs: Vec<TabLabel>,
     pub palette: Palette,
-    /// Text for the search bar overlay at the bottom, when search is open.
+    /// Text for the bar at the bottom: what is searched for, or the new name
+    /// of a tab.
     pub search: Option<String>,
     /// When Some, the tab list renders as a grouped sidebar instead of the
     /// top tab bar, and `tabs` is ignored.
@@ -183,6 +186,9 @@ pub struct Snapshot {
     /// Modal close confirmation shared by all supported platforms.
     pub confirm: Option<ConfirmView>,
 }
+
+/// How much larger than the terminal's text the numbers of the panes are.
+const LARGE: f32 = 3.0;
 
 /// Inner padding of popup panels (physical px).
 pub const OVERLAY_PAD: f32 = 6.0;
@@ -630,6 +636,12 @@ impl Gfx {
         self.sidebar_bottom
     }
 
+    /// How many rows fit into that popup.
+    pub fn switcher_room(&self) -> usize {
+        let room = self.height as f32 - self.cell_h * 2.0 - OVERLAY_PAD * 2.0;
+        ((room / self.row_h()) as usize).saturating_sub(1).max(1)
+    }
+
     /// Panel rect (x, y, w, h) of the tab switcher popup for `rows` result
     /// rows. The panel holds a query line plus the rows, with OVERLAY_PAD of
     /// inner padding.
@@ -720,11 +732,23 @@ impl Gfx {
 
     /// Wraps the text if it is wider than `width`.
     fn make_buffer(&mut self, text: &str, width: Option<f32>) -> Buffer {
-        let family = self.font_family.clone();
         let mut buf = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_px, self.cell_h),
         );
+        self.fill_buffer(&mut buf, text, width);
+        buf
+    }
+
+    fn make_large_buffer(&mut self, c: char) -> Buffer {
+        let metrics = Metrics::new(self.font_px * LARGE, self.cell_h * LARGE);
+        let mut buf = Buffer::new(&mut self.font_system, metrics);
+        self.fill_buffer(&mut buf, c.encode_utf8(&mut [0; 4]), None);
+        buf
+    }
+
+    fn fill_buffer(&mut self, buf: &mut Buffer, text: &str, width: Option<f32>) {
+        let family = self.font_family.clone();
         buf.set_size(width, None);
         buf.set_text(
             text,
@@ -733,7 +757,6 @@ impl Gfx {
             None,
         );
         buf.shape_until_scroll(&mut self.font_system, false);
-        buf
     }
 
     /// Lays the key hints out for a sidebar with room for text `width` wide,
@@ -1118,6 +1141,18 @@ impl Gfx {
                 }
             }
         }
+        // The numbers of the panes, each on a plate in the middle of its pane.
+        let mut numbers: Vec<(Buffer, f32, f32, [u8; 3])> = Vec::new();
+        for p in &snap.panes {
+            let Some(number) = p.number else { continue };
+            let (w, h) = (self.cell_w * (LARGE + 2.0), self.cell_h * LARGE);
+            let x = (p.origin.0 + (p.size.0 - w) / 2.0).round();
+            let y = (p.origin.1 + (p.size.1 - h) / 2.0).round();
+            push_rect(&mut overlay, x, y, w, h, snap.palette.tab_bar_bg);
+            // tmux: red for the one that has the focus, blue for the others.
+            let color = snap.palette.ansi[if p.active { 1 } else { 4 }];
+            numbers.push((self.make_large_buffer(number), x + self.cell_w, y, color));
+        }
         let search_buf = snap
             .search
             .as_deref()
@@ -1468,6 +1503,9 @@ impl Gfx {
                     }
                 }
             }
+        }
+        for (buffer, left, top, color) in &numbers {
+            overlay_areas.push(TextArea { buffer, left: *left, top: *top, bounds, color: *color });
         }
         if let Some(buf) = search_buf.as_ref() {
             overlay_areas.push(TextArea {

@@ -84,6 +84,13 @@ macOS; [the README](README.md#keys) has the others.
 - **Tabs**: ⌘T starts in the same directory; ⌘W, ⌘1–9, ⌘{ and ⌘}, clicking,
   dragging. `exit` closes the tab, and in the last tab, yagura.
 - **Panes**: ⌘D, ⌘⇧D, ⌘[ and ⌘], ⌘⌥ with an arrow, dragging the line between.
+- **Keys of tmux**: Ctrl+B and each key of [the table](README.md#keys-of-tmux).
+  - In `cat -v`, Ctrl+B twice shows `^B` once, and Ctrl+B with a key that means
+    nothing shows nothing.
+  - With Japanese input on: Ctrl+B and `c` opens a tab, and input is still on in it.
+    Ctrl+B and `,` takes a name in Japanese.
+  - With a Japanese keyboard, `%`, `"`, `{` and `&` are the keys that say so.
+  - While a pane is zoomed: split it, go to another pane, close it and change tabs.
 - **Names of tabs** follow `cd`. While `sleep 10` or `top` runs, the tab has the
   name of that program, even where the prompt sets a title (as bash on Ubuntu
   does).

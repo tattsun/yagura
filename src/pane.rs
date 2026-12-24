@@ -1,5 +1,12 @@
 //! Pane split layout: a binary tree of splits resolved to pixel rects.
 //! Pure geometry — no sessions or rendering here.
+//!
+//! What moves panes around in a tab follows tmux (3.6: `layout.c`,
+//! `layout-set.c` and the `cmd-*-pane.c` files). A split there can have any
+//! number of parts, where this tree nests one split of the same direction in
+//! another. So "the parts of a split" below are what a whole run of such
+//! splits divides its room into: three panes side by side are three parts,
+//! however they are nested.
 
 /// How a split divides its region.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -16,6 +23,98 @@ pub struct Rect {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+/// A way to go from a pane, or to move one of its edges.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Toward {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Toward {
+    /// The splits it crosses.
+    fn along(self) -> SplitDir {
+        match self {
+            Self::Left | Self::Right => SplitDir::SideBySide,
+            Self::Up | Self::Down => SplitDir::Stacked,
+        }
+    }
+
+    fn forward(self) -> bool {
+        matches!(self, Self::Right | Self::Down)
+    }
+}
+
+/// The ready-made layouts of tmux, in the order `next` goes through them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arrangement {
+    /// All side by side.
+    EvenHorizontal,
+    /// All stacked.
+    EvenVertical,
+    /// The first at the top, the others side by side below it.
+    MainHorizontal,
+    /// The first on the left, the others stacked next to it.
+    MainVertical,
+    Tiled,
+}
+
+impl Arrangement {
+    pub const ALL: [Self; 5] = [
+        Self::EvenHorizontal,
+        Self::EvenVertical,
+        Self::MainHorizontal,
+        Self::MainVertical,
+        Self::Tiled,
+    ];
+
+    /// The one after `last`, the one a tab got before.
+    pub fn next(last: Option<Self>) -> Self {
+        let last = last.and_then(|last| Self::ALL.iter().position(|&a| a == last));
+        Self::ALL[last.map_or(0, |i| (i + 1) % Self::ALL.len())]
+    }
+}
+
+/// The room a layout is in, and the size of a character cell there.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    pub area: Rect,
+    pub cell: (f32, f32),
+}
+
+/// The smallest pane that moving an edge leaves, in columns and rows.
+pub const MIN_PANE: (f32, f32) = (8.0, 3.0);
+
+/// How large the main pane is, in columns and rows (tmux's `main-pane-width`
+/// and `main-pane-height`).
+const MAIN_PANE: (f32, f32) = (80.0, 24.0);
+
+impl Room {
+    /// `cells` columns or rows in pixels.
+    fn px(&self, cells: (f32, f32), along: SplitDir) -> f32 {
+        match along {
+            SplitDir::SideBySide => cells.0 * self.cell.0,
+            SplitDir::Stacked => cells.1 * self.cell.1,
+        }
+    }
+
+    /// The share of the room that the main pane gets. The others keep the
+    /// smallest size at least.
+    fn main_share(&self, along: SplitDir) -> f32 {
+        let len = length(self.area, along);
+        let most = (len - DIVIDER_PX - self.px(MIN_PANE, along)).max((len - DIVIDER_PX) / 2.0);
+        (self.px(MAIN_PANE, along).min(most) + DIVIDER_PX / 2.0) / len
+    }
+}
+
+fn length(rect: Rect, along: SplitDir) -> f32 {
+    match along {
+        SplitDir::SideBySide => rect.w,
+        SplitDir::Stacked => rect.h,
+    }
 }
 
 impl Rect {
@@ -111,6 +210,233 @@ impl Layout {
         }
     }
 
+    fn contains(&self, id: u64) -> bool {
+        match self {
+            Layout::Leaf(leaf) => *leaf == id,
+            Layout::Split { a, b, .. } => a.contains(id) || b.contains(id),
+        }
+    }
+
+    /// Take a pane out, into a layout of its own. None if it is not there or
+    /// the only one.
+    pub fn break_out(&mut self, id: u64) -> Option<Layout> {
+        self.remove(id).then_some(Layout::Leaf(id))
+    }
+
+    /// Put these panes into the places there are, in visual order.
+    fn seat(&mut self, ids: &mut std::vec::IntoIter<u64>) {
+        match self {
+            Layout::Leaf(id) => *id = ids.next().unwrap_or(*id),
+            Layout::Split { a, b, .. } => {
+                a.seat(ids);
+                b.seat(ids);
+            }
+        }
+    }
+
+    /// Let two panes change places.
+    pub fn swap(&mut self, one: u64, other: u64) {
+        let mut ids = self.leaves();
+        for id in &mut ids {
+            if *id == one {
+                *id = other;
+            } else if *id == other {
+                *id = one;
+            }
+        }
+        self.seat(&mut ids.into_iter());
+    }
+
+    /// The pane `delta` places after `id` in visual order, around the end.
+    pub fn after(&self, id: u64, delta: isize) -> Option<u64> {
+        let ids = self.leaves();
+        let at = ids.iter().position(|&leaf| leaf == id)?;
+        Some(ids[(at as isize + delta).rem_euclid(ids.len() as isize) as usize])
+    }
+
+    /// Move every pane to the place before its own, and the first one to the
+    /// last.
+    pub fn rotate(&mut self) {
+        let mut ids = self.leaves();
+        ids.rotate_left(1);
+        self.seat(&mut ids.into_iter());
+    }
+
+    /// Lay the panes out anew, in the order they are in.
+    pub fn arrange(&mut self, arrangement: Arrangement, room: &Room) {
+        use SplitDir::{SideBySide, Stacked};
+        let ids = self.leaves();
+        let even = |along, ids: &[u64]| {
+            row(along, ids.iter().map(|&id| (Layout::Leaf(id), 1.0)).collect())
+        };
+        let main = |along, others| {
+            let share = room.main_share(along);
+            row(along, vec![(Layout::Leaf(ids[0]), share), (even(others, &ids[1..]), 1.0 - share)])
+        };
+        *self = match arrangement {
+            _ if ids.len() < 2 => return,
+            Arrangement::EvenHorizontal => even(SideBySide, &ids),
+            Arrangement::EvenVertical => even(Stacked, &ids),
+            Arrangement::MainHorizontal => main(Stacked, SideBySide),
+            Arrangement::MainVertical => main(SideBySide, Stacked),
+            Arrangement::Tiled => {
+                let (mut rows, mut columns) = (1, 1);
+                while rows * columns < ids.len() {
+                    rows += 1;
+                    if rows * columns < ids.len() {
+                        columns += 1;
+                    }
+                }
+                let tiled = |ids: &[u64]| {
+                    // The last one of a row that is not full takes what is left.
+                    let left = (columns - ids.len()) as f32;
+                    let mut parts: Vec<_> =
+                        ids.iter().map(|&id| (Layout::Leaf(id), 1.0)).collect();
+                    parts.last_mut().expect("chunks are not empty").1 += left;
+                    row(SideBySide, parts)
+                };
+                row(Stacked, ids.chunks(columns).map(|ids| (tiled(ids), 1.0)).collect())
+            }
+        };
+    }
+
+    /// Give a pane and those next to it the same size. If they have it
+    /// already, do the same one level up, and so on.
+    pub fn even_out(&mut self, id: u64) {
+        let runs = self.runs_to(id);
+        for (path, along) in runs.iter().rev() {
+            if self.node_mut(path).is_some_and(|node| node.spread(*along).1) {
+                return;
+            }
+        }
+    }
+
+    /// Give the parts of this split the same size. Returns how many there are,
+    /// and whether that changed any.
+    fn spread(&mut self, along: SplitDir) -> (f32, bool) {
+        match self {
+            Layout::Split { dir, ratio, a, b } if *dir == along => {
+                let (first, changed_a) = a.spread(along);
+                let (second, changed_b) = b.spread(along);
+                let even = first / (first + second);
+                let changed = (*ratio - even).abs() > 0.001;
+                *ratio = even;
+                (first + second, changed || changed_a || changed_b)
+            }
+            _ => (1.0, false),
+        }
+    }
+
+    /// Move an edge of a pane by that many columns or rows: the one on its
+    /// right (or below it), or if it is the last in its row, the one on its
+    /// left (or above it). Only the panes at that edge change, unless one of
+    /// them is as small as they get: then the next one gives way.
+    pub fn move_edge(&mut self, id: u64, toward: Toward, cells: u16, room: &Room) {
+        let along = toward.along();
+        let runs = self.runs_to(id);
+        let Some((path, _)) = runs.iter().rev().find(|(_, dir)| *dir == along) else {
+            return;
+        };
+        let (_, splits) = self.pane_rects(room.area);
+        let Some(region) = splits.iter().find(|split| split.path == *path).map(|s| s.region) else {
+            return;
+        };
+        let cell = room.px((1.0, 1.0), along);
+        let Some(node) = self.node_mut(path) else { return };
+        let mut parts = Vec::new();
+        node.parts(along, length(region, along), &mut parts);
+        let Some(at) = parts.iter().position(|(part, _)| part.contains(id)) else {
+            return;
+        };
+        // In whole cells: how much each part can give.
+        let mut spare: Vec<u32> = parts
+            .iter()
+            .map(|(part, size)| ((size - part.min_len(along, room)) / cell + 0.01).max(0.0) as u32)
+            .collect();
+        let mut sizes: Vec<f32> = parts.iter().map(|(_, size)| *size).collect();
+        let at = at.min(sizes.len() - 2);
+        let mut left = u32::from(cells);
+        while left > 0 {
+            let has_spare = |i: &usize| spare[*i] > 0;
+            let (gets, gives) = if toward.forward() {
+                (at, (at + 1..sizes.len()).find(has_spare).or_else(|| (0..at).rev().find(has_spare)))
+            } else {
+                (at + 1, (0..=at).rev().find(has_spare))
+            };
+            let Some(gives) = gives else { break };
+            let n = left.min(spare[gives]);
+            spare[gives] -= n;
+            sizes[gives] -= n as f32 * cell;
+            sizes[gets] += n as f32 * cell;
+            left -= n;
+        }
+        node.set_parts(along, &mut sizes.iter());
+    }
+
+    /// The runs of splits in one direction on the way to a pane, from the
+    /// outermost in: where each starts, and its direction.
+    fn runs_to(&self, id: u64) -> Vec<(Vec<bool>, SplitDir)> {
+        let mut runs: Vec<(Vec<bool>, SplitDir)> = Vec::new();
+        let mut path = Vec::new();
+        let mut node = self;
+        while let Layout::Split { dir, a, b, .. } = node {
+            if runs.last().is_none_or(|(_, last)| last != dir) {
+                runs.push((path.clone(), *dir));
+            }
+            let side = b.contains(id);
+            path.push(side);
+            node = if side { b } else { a };
+        }
+        if *node == Layout::Leaf(id) { runs } else { Vec::new() }
+    }
+
+    fn node_mut(&mut self, path: &[bool]) -> Option<&mut Layout> {
+        match (self, path.split_first()) {
+            (node, None) => Some(node),
+            (Layout::Split { a, b, .. }, Some((&side, rest))) => {
+                (if side { b } else { a }).node_mut(rest)
+            }
+            _ => None,
+        }
+    }
+
+    /// The parts of this split and their sizes, in a region `len` long.
+    fn parts<'a>(&'a self, along: SplitDir, len: f32, out: &mut Vec<(&'a Layout, f32)>) {
+        match self {
+            Layout::Split { dir, ratio, a, b } if *dir == along => {
+                let first = len * ratio;
+                a.parts(along, first - DIVIDER_PX / 2.0, out);
+                b.parts(along, len - first - DIVIDER_PX / 2.0, out);
+            }
+            _ => out.push((self, len)),
+        }
+    }
+
+    /// Give the parts of this split these sizes. Returns the length of all of
+    /// it, dividers included.
+    fn set_parts(&mut self, along: SplitDir, sizes: &mut std::slice::Iter<f32>) -> f32 {
+        match self {
+            Layout::Split { dir, ratio, a, b } if *dir == along => {
+                let first = a.set_parts(along, sizes) + DIVIDER_PX / 2.0;
+                let len = first + DIVIDER_PX / 2.0 + b.set_parts(along, sizes);
+                *ratio = first / len;
+                len
+            }
+            _ => sizes.next().copied().unwrap_or_default(),
+        }
+    }
+
+    /// How small this can get.
+    fn min_len(&self, along: SplitDir, room: &Room) -> f32 {
+        match self {
+            Layout::Leaf(_) => room.px(MIN_PANE, along),
+            Layout::Split { dir, a, b, .. } => {
+                let (a, b) = (a.min_len(along, room), b.min_len(along, room));
+                if *dir == along { a + DIVIDER_PX + b } else { a.max(b) }
+            }
+        }
+    }
+
     /// The ratio of the split at `path` (as reported by `pane_rects`).
     pub fn ratio_mut(&mut self, path: &[bool]) -> Option<&mut f32> {
         match (self, path.split_first()) {
@@ -182,6 +508,18 @@ impl Layout {
     }
 }
 
+/// Layouts next to each other (or stacked), each with its share of the room.
+fn row(along: SplitDir, parts: Vec<(Layout, f32)>) -> Layout {
+    let mut parts = parts.into_iter().rev();
+    let (mut layout, mut total) = parts.next().expect("a row has at least one part");
+    for (part, share) in parts {
+        total += share;
+        let (a, b) = (Box::new(part), Box::new(layout));
+        layout = Layout::Split { dir: along, ratio: share / total, a, b };
+    }
+    layout
+}
+
 fn overlap_1d(a0: f32, alen: f32, b0: f32, blen: f32) -> f32 {
     (a0 + alen).min(b0 + blen) - a0.max(b0)
 }
@@ -213,6 +551,72 @@ pub fn neighbor(panes: &[(u64, Rect)], from: u64, dx: i32, dy: i32) -> Option<u6
         }
     }
     best.map(|(_, id)| id)
+}
+
+/// Where an arrow goes from `from` in tmux: to the pane that touches that edge
+/// or, at the edge of the tab, to one at the opposite edge. If there are
+/// several, it is the one that had the focus last; `recent` has them in order,
+/// the latest at the end.
+pub fn pane_toward(
+    panes: &[(u64, Rect)],
+    area: Rect,
+    from: u64,
+    toward: Toward,
+    recent: &[u64],
+) -> Option<u64> {
+    // Start and length in the direction of the arrow, and across it.
+    let spans = |r: Rect| match toward.along() {
+        SplitDir::SideBySide => ((r.x, r.w), (r.y, r.h)),
+        SplitDir::Stacked => ((r.y, r.h), (r.x, r.w)),
+    };
+    // The edges that an arrow leaves a pane and enters another by.
+    let (leaves, enters) = if toward.forward() { (1.0, 0.0) } else { (0.0, 1.0) };
+    let edge = |(start, len): (f32, f32), end: f32| start + len * end;
+    let near = |a: f32, b: f32| (a - b).abs() <= DIVIDER_PX + 1.0;
+
+    let (along, across) = spans(panes.iter().find(|(id, _)| *id == from)?.1);
+    let whole = spans(area).0;
+    let mut target = edge(along, leaves);
+    if near(target, edge(whole, leaves)) {
+        target = edge(whole, enters);
+    }
+    let touches = |r: Rect| {
+        let (other, other_across) = spans(r);
+        near(edge(other, enters), target)
+            && overlap_1d(across.0, across.1, other_across.0, other_across.1) > 0.0
+    };
+    let candidates = panes.iter().filter(|&&(id, r)| id != from && touches(r)).map(|&(id, _)| id);
+    let last_used = |id: &u64| recent.iter().position(|other| other == id);
+    // Of equals, max_by_key takes the last one; this wants the first.
+    candidates.rev().max_by_key(last_used)
+}
+
+/// What had the focus before what has it now (panes of a tab, or tabs), to go
+/// back to.
+#[derive(Default)]
+pub struct Recent(Vec<u64>);
+
+impl Recent {
+    /// The focus goes from one to another.
+    pub fn moved(&mut self, from: u64, to: u64) {
+        self.forget(from);
+        self.forget(to);
+        self.0.push(from);
+    }
+
+    /// This one is gone, or got the focus because the one that had it is.
+    pub fn forget(&mut self, id: u64) {
+        self.0.retain(|&other| other != id);
+    }
+
+    pub fn last(&self) -> Option<u64> {
+        self.0.last().copied()
+    }
+
+    /// The latest at the end.
+    pub fn ids(&self) -> &[u64] {
+        &self.0
+    }
 }
 
 #[cfg(test)]
@@ -285,5 +689,251 @@ mod tests {
         assert_eq!(neighbor(&panes, 2, 0, 1), Some(3));
         assert_eq!(neighbor(&panes, 3, 0, -1), Some(2));
         assert_eq!(neighbor(&panes, 1, -1, 0), None);
+    }
+
+    /// Ten pixels to a column, twenty to a row: 200 by 60.
+    const ROOM: Room =
+        Room { area: Rect { x: 0.0, y: 0.0, w: 2000.0, h: 1200.0 }, cell: (10.0, 20.0) };
+
+    /// The panes as (id, column, row, columns, rows), as a terminal of that
+    /// size would have them.
+    fn grid(l: &Layout) -> Vec<(u64, i32, i32, i32, i32)> {
+        let cells = |px: f32, cell: f32| (px / cell).round() as i32;
+        let (panes, _) = l.pane_rects(ROOM.area);
+        panes
+            .iter()
+            .map(|(id, r)| {
+                (*id, cells(r.x, 10.0), cells(r.y, 20.0), cells(r.w, 10.0), cells(r.h, 20.0))
+            })
+            .collect()
+    }
+
+    fn widths(l: &Layout) -> Vec<i32> {
+        grid(l).iter().map(|pane| pane.3).collect()
+    }
+
+    fn heights(l: &Layout) -> Vec<i32> {
+        grid(l).iter().map(|pane| pane.4).collect()
+    }
+
+    fn arranged(n: u64, arrangement: Arrangement) -> Layout {
+        let mut l = Layout::Leaf(1);
+        for id in 2..=n {
+            l.split(id - 1, id, if id % 2 == 0 { SplitDir::SideBySide } else { SplitDir::Stacked });
+        }
+        l.arrange(arrangement, &ROOM);
+        assert_eq!(l.leaves(), (1..=n).collect::<Vec<_>>(), "{arrangement:?} keeps the order");
+        l
+    }
+
+    #[test]
+    fn even_arrangements() {
+        let l = arranged(4, Arrangement::EvenHorizontal);
+        assert_eq!(widths(&l), [50; 4]);
+        assert_eq!(heights(&l), [60; 4]);
+        let l = arranged(3, Arrangement::EvenVertical);
+        assert_eq!(widths(&l), [200; 3]);
+        assert_eq!(heights(&l), [20; 3]);
+        assert_eq!(arranged(1, Arrangement::EvenVertical), Layout::Leaf(1));
+    }
+
+    #[test]
+    fn the_main_pane_is_80_by_24() {
+        let l = arranged(4, Arrangement::MainVertical);
+        assert_eq!(
+            grid(&l),
+            [(1, 0, 0, 80, 60), (2, 80, 0, 120, 20), (3, 80, 20, 120, 20), (4, 80, 40, 120, 20)]
+        );
+        let l = arranged(3, Arrangement::MainHorizontal);
+        assert_eq!(grid(&l), [(1, 0, 0, 200, 24), (2, 0, 24, 100, 36), (3, 100, 24, 100, 36)]);
+        // Two panes: the other one takes the rest.
+        assert_eq!(widths(&arranged(2, Arrangement::MainVertical)), [80, 120]);
+    }
+
+    /// Where there is no room for a main pane of that size, the others keep
+    /// the smallest one.
+    #[test]
+    fn a_main_pane_leaves_room_for_the_others() {
+        let small = Room { area: Rect { w: 800.0, h: 400.0, ..ROOM.area }, ..ROOM };
+        let mut l = arranged(3, Arrangement::EvenVertical);
+        l.arrange(Arrangement::MainVertical, &small);
+        let (panes, _) = l.pane_rects(small.area);
+        assert_eq!((panes[1].1.w / 10.0).round(), MIN_PANE.0);
+        l.arrange(Arrangement::MainHorizontal, &small);
+        let (panes, _) = l.pane_rects(small.area);
+        assert_eq!((panes[1].1.h / 20.0).round(), MIN_PANE.1);
+    }
+
+    /// The same rows and columns as tmux: rows first, and the last pane fills
+    /// its row.
+    #[test]
+    fn tiles() {
+        let rows = |n| {
+            let mut rows: Vec<Vec<i32>> = Vec::new();
+            let mut top = -1;
+            for (_, _, y, w, _) in grid(&arranged(n, Arrangement::Tiled)) {
+                if y != top {
+                    rows.push(Vec::new());
+                    top = y;
+                }
+                rows.last_mut().unwrap().push(w);
+            }
+            rows
+        };
+        assert_eq!(rows(2), [[200], [200]]);
+        assert_eq!(rows(3), [vec![100, 100], vec![200]]);
+        assert_eq!(rows(4), [[100, 100], [100, 100]]);
+        assert_eq!(rows(5), [vec![100, 100], vec![100, 100], vec![200]]);
+        assert_eq!(rows(8), [vec![67, 67, 67], vec![67, 67, 67], vec![67, 133]]);
+        assert_eq!(heights(&arranged(5, Arrangement::Tiled)), [20; 5]);
+    }
+
+    #[test]
+    fn arrangements_take_turns() {
+        let mut last = None;
+        for wanted in Arrangement::ALL.into_iter().chain([Arrangement::EvenHorizontal]) {
+            let next = Arrangement::next(last);
+            assert_eq!(next, wanted);
+            last = Some(next);
+        }
+    }
+
+    #[test]
+    fn swapping_and_rotating_keep_the_places() {
+        let mut l = Layout::Leaf(1);
+        l.split(1, 2, SplitDir::SideBySide);
+        l.split(2, 3, SplitDir::Stacked);
+        *l.ratio_mut(&[]).unwrap() = 0.3;
+        let places = |l: &Layout| l.pane_rects(R).0.iter().map(|(_, r)| *r).collect::<Vec<_>>();
+        let before = places(&l);
+        l.swap(1, 3);
+        assert_eq!(l.leaves(), [3, 2, 1]);
+        l.rotate();
+        assert_eq!(l.leaves(), [2, 1, 3]);
+        assert_eq!(places(&l), before);
+        // Around the end, both ways.
+        assert_eq!((l.after(3, 1), l.after(2, -1), l.after(2, 1)), (Some(2), Some(3), Some(1)));
+        assert_eq!(l.after(9, 1), None);
+    }
+
+    #[test]
+    fn a_pane_breaks_out_into_a_layout_of_its_own() {
+        let mut l = Layout::Leaf(1);
+        l.split(1, 2, SplitDir::SideBySide);
+        l.split(2, 3, SplitDir::Stacked);
+        assert_eq!(l.break_out(2), Some(Layout::Leaf(2)));
+        assert_eq!(l.leaves(), [1, 3]);
+        assert_eq!(l.break_out(9), None);
+        assert_eq!(l.break_out(1), Some(Layout::Leaf(1)));
+        assert_eq!(l.break_out(3), None, "the only one stays");
+        assert_eq!(l, Layout::Leaf(3));
+    }
+
+    /// 1 | 2 | 3 side by side, and 4 below 3.
+    fn three_and_one() -> Layout {
+        let mut l = Layout::Leaf(1);
+        l.split(1, 2, SplitDir::SideBySide);
+        l.split(2, 3, SplitDir::SideBySide);
+        l.split(3, 4, SplitDir::Stacked);
+        l
+    }
+
+    #[test]
+    fn evening_out_starts_with_the_neighbors() {
+        let mut l = three_and_one();
+        *l.ratio_mut(&[true, true]).unwrap() = 0.2;
+        assert_eq!(widths(&l), [100, 50, 50, 50]);
+        // 3 and 4 share a column: first their heights, then the columns.
+        l.even_out(4);
+        assert_eq!((widths(&l), heights(&l)), (vec![100, 50, 50, 50], vec![60, 60, 30, 30]));
+        l.even_out(4);
+        assert_eq!(widths(&l), [67, 67, 67, 67]);
+        let done = l.clone();
+        l.even_out(4);
+        assert_eq!(l, done);
+        Layout::Leaf(1).even_out(1);
+    }
+
+    #[test]
+    fn moving_an_edge_changes_the_panes_at_it() {
+        use Toward::*;
+        let edge = |id, toward, cells| {
+            let mut l = three_and_one();
+            l.even_out(1);
+            l.move_edge(id, toward, cells, &ROOM);
+            (widths(&l), heights(&l))
+        };
+        let same = vec![60, 60, 30, 30];
+        assert_eq!(edge(1, Right, 5), (vec![72, 62, 67, 67], same.clone()));
+        assert_eq!(edge(1, Left, 5), (vec![62, 72, 67, 67], same.clone()));
+        // The third pane does not move with the edge between the first two.
+        assert_eq!(edge(2, Right, 5), (vec![67, 72, 62, 62], same.clone()));
+        // The last one has its edge on the left.
+        assert_eq!(edge(4, Left, 5), (vec![67, 62, 72, 72], same.clone()));
+        assert_eq!(edge(4, Up, 1), (vec![67; 4], vec![60, 60, 29, 31]));
+        assert_eq!(edge(3, Down, 5), (vec![67; 4], vec![60, 60, 35, 25]));
+        // Nothing above or below.
+        assert_eq!(edge(1, Up, 5), (vec![67; 4], same));
+    }
+
+    #[test]
+    fn an_edge_stops_at_the_smallest_pane() {
+        let mut l = three_and_one();
+        l.even_out(1);
+        // First the next pane gives way, then the one after it.
+        l.move_edge(1, Toward::Right, 60, &ROOM);
+        assert_eq!(widths(&l), [127, 9, 65, 65]);
+        l.move_edge(1, Toward::Right, 1000, &ROOM);
+        assert!(widths(&l)[1..].iter().all(|w| (8..=9).contains(w)), "{:?}", widths(&l));
+        let total: i32 = widths(&l)[..3].iter().sum();
+        assert!((199..=201).contains(&total));
+        l.move_edge(1, Toward::Left, 1000, &ROOM);
+        assert!((8..=9).contains(&widths(&l)[0]));
+        // One cell there and back is where it was.
+        let mut l = three_and_one();
+        let before = grid(&l);
+        for toward in [Toward::Right, Toward::Left] {
+            for _ in 0..40 {
+                l.move_edge(2, toward, 1, &ROOM);
+            }
+        }
+        assert_eq!(grid(&l), before);
+    }
+
+    #[test]
+    fn arrows_go_around_and_prefer_the_pane_used_last() {
+        use Toward::*;
+        let l = three_and_one();
+        let (panes, _) = l.pane_rects(R);
+        let go = |from, toward, recent: &[u64]| pane_toward(&panes, R, from, toward, recent);
+        assert_eq!(go(1, Right, &[]), Some(2));
+        assert_eq!(go(2, Left, &[]), Some(1));
+        // Two panes touch that edge.
+        assert_eq!(go(2, Right, &[]), Some(3));
+        assert_eq!(go(2, Right, &[3, 4, 1]), Some(4));
+        assert_eq!(go(2, Right, &[4, 3, 1]), Some(3));
+        // From one edge of the tab to the other.
+        assert_eq!(go(1, Left, &[3, 4]), Some(4));
+        assert_eq!(go(4, Right, &[]), Some(1));
+        assert_eq!((go(3, Up, &[]), go(4, Down, &[])), (Some(4), Some(3)));
+        // Nothing else in that column.
+        assert_eq!(go(1, Up, &[2, 3]), None);
+        assert_eq!(pane_toward(&[(1, R)], R, 1, Left, &[]), None);
+    }
+
+    #[test]
+    fn the_last_one_is_the_one_before() {
+        let mut recent = Recent::default();
+        assert_eq!(recent.last(), None);
+        recent.moved(1, 2);
+        recent.moved(2, 3);
+        assert_eq!(recent.ids(), [1, 2]);
+        // There and back.
+        recent.moved(3, 2);
+        assert_eq!(recent.last(), Some(3));
+        recent.moved(2, 3);
+        assert_eq!(recent.ids(), [1, 2]);
+        recent.forget(2);
+        assert_eq!(recent.last(), Some(1));
     }
 }
