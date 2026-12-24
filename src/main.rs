@@ -246,6 +246,16 @@ impl Project {
     }
 }
 
+/// What the system says about the program in a pane's foreground. It takes
+/// several calls for each pane, which would add up if every frame made them for
+/// every tab, so `Pane::look` asks now and then.
+struct Seen {
+    /// None for a shell at its prompt.
+    program: Option<String>,
+    cwd: Option<PathBuf>,
+    project: Project,
+}
+
 /// A program's terminal, or the copy of one in copy mode.
 type Screen = FairMutex<Term<EventProxy>>;
 
@@ -270,7 +280,7 @@ struct Pane {
     /// When the user last typed into this pane; grants a short Working grace
     /// so the badge doesn't flash yellow while the agent spins up.
     responded_at: Option<Instant>,
-    root_cache: Option<(PathBuf, PathBuf)>,
+    seen: Seen,
     /// Shell profile this pane was started with, so splits and cwd
     /// inheritance stay within the same kind of shell.
     profile: Arc<Profile>,
@@ -283,7 +293,8 @@ struct Pane {
 
 impl Pane {
     fn new(id: u64, session: TermSession, profile: Arc<Profile>) -> Self {
-        Self {
+        let project = Project { root: PathBuf::from("-"), fs: profile.fs() };
+        let mut pane = Self {
             id,
             session,
             copy: None,
@@ -295,10 +306,29 @@ impl Pane {
             needs_since: None,
             notified: false,
             responded_at: None,
-            root_cache: None,
+            seen: Seen { program: None, cwd: None, project },
             cursor: CursorDamper::default(),
             mouse: MouseRequest::default(),
+        };
+        pane.look();
+        pane
+    }
+
+    /// Find out what runs here now, and where. Returns whether that is news.
+    fn look(&mut self) -> bool {
+        let pid = self.session.foreground_pid();
+        let (program, cwd) = (procinfo::foreground_program(pid), procinfo::cwd_of(pid));
+        let moved = cwd != self.seen.cwd;
+        if moved {
+            // The project is the root of the Git repository, or else the
+            // directory itself.
+            self.seen.project.root = cwd
+                .as_ref()
+                .map_or_else(|| PathBuf::from("-"), |cwd| procinfo::project_root(pid, cwd));
         }
+        let news = moved || program != self.seen.program;
+        (self.seen.program, self.seen.cwd) = (program, cwd);
+        news
     }
 
     /// The terminal that is on the screen: the program's, or in copy mode the
@@ -332,40 +362,19 @@ impl Pane {
         self.responded_at = Some(Instant::now());
     }
 
-    /// Project root of this pane's cwd (git root, else the cwd), cached.
-    fn project_root(&mut self) -> PathBuf {
-        let pid = self.session.foreground_pid();
-        let cwd = procinfo::cwd_of(pid);
-        match cwd {
-            Some(cwd) => match &self.root_cache {
-                Some((cached_cwd, root)) if *cached_cwd == cwd => root.clone(),
-                _ => {
-                    let root = procinfo::project_root(pid, &cwd);
-                    self.root_cache = Some((cwd, root.clone()));
-                    root
-                }
-            },
-            None => PathBuf::from("-"),
-        }
-    }
-
-    fn project(&mut self) -> Project {
-        Project { root: self.project_root(), fs: self.profile.fs() }
-    }
-
     /// Title of this pane: the OSC title if the running program set one,
     /// else the foreground program's name (htop, vim, ...), else the shell's
     /// live cwd basename.
     fn display_title(&self) -> String {
-        let pid = self.session.foreground_pid();
-        let program = procinfo::foreground_program(pid);
+        let Seen { program, cwd, .. } = &self.seen;
         if let Some(title) = self.osc_title.get(program.is_some()) {
             return title.to_string();
         }
         // Both are named by whoever made the file or the directory.
         program
+            .clone()
             .or_else(|| {
-                procinfo::cwd_of(pid).map(|p| match p.file_name() {
+                cwd.as_ref().map(|p| match p.file_name() {
                     Some(name) => name.to_string_lossy().into_owned(),
                     None => p.to_string_lossy().into_owned(), // e.g. "/"
                 })
@@ -493,8 +502,8 @@ impl Tab {
     }
 
     /// Project of the focused pane, for sidebar grouping.
-    fn project(&mut self) -> Project {
-        self.focused_mut().project()
+    fn project(&self) -> &Project {
+        &self.focused().seen.project
     }
 }
 
@@ -904,6 +913,7 @@ impl WinState {
             let is_visible = i == self.active && self.focused;
             let name = self.tabs[i].name.clone();
             for pane in &mut self.tabs[i].panes {
+                changed |= pane.look();
                 if let Some(at) = pane.session.shell_seen() {
                     pane.shell_seen(at);
                 }
@@ -3484,7 +3494,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Sidebar rows, grouped by project (git root, else cwd, on
                 // the filesystem the tab's shell sees).
                 let sidebar = if ws.sidebar_on {
-                    let mut groups: Vec<(Project, Vec<usize>)> = Vec::new();
+                    let mut groups: Vec<(&Project, Vec<usize>)> = Vec::new();
                     for i in 0..ws.tabs.len() {
                         let project = ws.tabs[i].project();
                         match groups.iter_mut().find(|(p, _)| *p == project) {
@@ -3496,7 +3506,7 @@ impl ApplicationHandler<UserEvent> for App {
                         &groups
                             .iter()
                             .map(|(project, list)| {
-                                (project, ws.tabs[list[0]].focused().profile.name.as_str())
+                                (*project, ws.tabs[list[0]].focused().profile.name.as_str())
                             })
                             .collect::<Vec<_>>(),
                     );
