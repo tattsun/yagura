@@ -198,6 +198,8 @@ pub enum Hit {
     SwitchList,
     /// The name of a pane, which it can be dragged by.
     PaneName(u64),
+    /// Go on with the conversation that was in this pane.
+    Resume(u64),
     /// Go to the pane of an agent that waits.
     Waiting { tab: usize, pane: u64 },
     /// The others that wait, for which there was no room.
@@ -429,6 +431,14 @@ impl<'a> Canvas<'a> {
     pub fn speck(&mut self, x: f32, y: f32, color: Rgb) {
         let size = self.px(4.0);
         self.mark(x, y, size, color, Kind::Box, [size / 2.0, 0.0, 0.0]);
+    }
+
+    /// A dot with nothing in it: something was there.
+    pub fn hollow(&mut self, x: f32, y: f32, color: Rgb) {
+        let (size, line) = (self.px(8.0), self.m.thin());
+        let corner = |middle: f32| (middle - size / 2.0).round();
+        let place = Rect { x: corner(x), y: corner(y), w: size, h: size };
+        self.frame(place, color, line, size / 2.0);
     }
 
     pub fn check(&mut self, x: f32, y: f32, color: Rgb) {

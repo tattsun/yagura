@@ -273,7 +273,7 @@ impl TopTabs<'_> {
         let number_color = ink.unwrap_or(tint.color);
         let padding = c.px(10.0);
         let (gap, mark_w) = (c.px(7.0), c.px(12.0));
-        let marked = tab.state != State::Idle;
+        let marked = tab.has_mark();
         let named = pill.w >= 2.0 * padding + number_w + gap + mark_w;
         let roomy = pill.w >= 2.0 * padding + number_w + 2.0 * gap + mark_w + c.px(36.0);
         if marked && !roomy {
@@ -305,7 +305,7 @@ impl TopTabs<'_> {
         c.text(&number, font, number_color, x, middle, number_w + 1.0);
         x += number_w + gap;
         if marked && roomy {
-            draw_state(tab.state, x + mark_w / 2.0, middle, ink, tint, theme, c);
+            tab.draw_mark(x + mark_w / 2.0, middle, ink, tint, theme, c);
             x += mark_w + gap;
         }
         let time_w = c.width(&tab.time, Font::SMALL);
@@ -773,6 +773,7 @@ pub mod tests {
             state,
             time: "2m".into(),
             activity: String::new(),
+            resumes: index == 0,
             selected: index == 1,
             gone: index == 2,
         }

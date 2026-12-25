@@ -155,6 +155,9 @@ pub struct AgentsCfg {
     pub names: Vec<String>,
     /// Output silence (ms) after which a running agent has stopped working.
     pub quiet_ms: u64,
+    /// `"ask"`: yagura offers to go on with a conversation that was open the last time.
+    /// `"off"`: neither that, nor is it written down that there was one.
+    pub resume: String,
 }
 
 impl Default for AgentsCfg {
@@ -164,6 +167,7 @@ impl Default for AgentsCfg {
                 .map(String::from)
                 .to_vec(),
             quiet_ms: 1500,
+            resume: "ask".into(),
         }
     }
 }
@@ -335,7 +339,7 @@ from_table!(UiCfg {
 });
 from_table!(StartupCfg { restore });
 from_table!(KeysCfg { prefix });
-from_table!(AgentsCfg { names, quiet_ms });
+from_table!(AgentsCfg { names, quiet_ms, resume of ["ask", "off"] });
 from_table!(NotificationsCfg { waiting, done, failed, sound });
 from_table!(UpdatesCfg { mode });
 from_table!(ShellCfg { profiles });

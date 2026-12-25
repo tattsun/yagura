@@ -1,5 +1,6 @@
 //! What was open the last time, and how it comes back: the tabs in their order, how they
-//! are split, and the folder and the shell of every pane.
+//! are split, and the folder and the shell of every pane. Of an agent that ran there, only
+//! which one it was (see `resume`).
 //!
 //! Each yagura has a file of its own for that. It is written a moment after something
 //! has changed, so it is also there if yagura was killed or the power went off:
@@ -41,6 +42,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::diag;
 use crate::pane::{Layout, SplitDir};
+use crate::resume::Agent;
 use crate::shell::Mark;
 use crate::title;
 use crate::toml::{self, FromToml, Item, Unknown};
@@ -99,6 +101,8 @@ pub struct Pane {
     pub folder: Option<PathBuf>,
     /// None if there is only one kind of shell.
     pub shell: Option<Mark>,
+    /// The agent that ran in it, or that the user can still go on with (see `resume`).
+    pub agent: Option<Agent>,
 }
 
 /// How a yagura has ended. If its file says nothing, it runs or has crashed.
@@ -157,6 +161,7 @@ impl Open {
                     set("program", program.as_deref());
                     set("distro", distro.as_deref());
                 }
+                set("agent", pane.agent.map(Agent::program));
             }
         }
         text
@@ -181,6 +186,8 @@ impl Open {
                 if pane.folder.as_ref().is_none_or(|folder| !there.contains(folder)) {
                     gone += usize::from(pane.folder.is_some());
                     pane.folder = home.map(Path::to_path_buf);
+                    // Its conversation belongs to that folder.
+                    pane.agent = None;
                     at_home += 1;
                 }
             }
@@ -244,12 +251,16 @@ impl FromToml for Pane {
         let mut table = item.into_table()?;
         let (mut folder, mut shell) = (None::<String>, None);
         let (mut program, mut distro) = (None, None);
+        let mut agent = None::<String>;
         table.read("folder", &mut folder, unknown)?;
         table.read("shell", &mut shell, unknown)?;
         table.read("program", &mut program, unknown)?;
         table.read("distro", &mut distro, unknown)?;
+        table.read("agent", &mut agent, unknown)?;
         let shell = shell.map(|name| Mark { name, program, distro });
-        Ok(Self { folder: folder.map(PathBuf::from), shell })
+        // Whatever else it says, this is all that can come of it.
+        let agent = agent.as_deref().and_then(Agent::of);
+        Ok(Self { folder: folder.map(PathBuf::from), shell, agent })
     }
 }
 
@@ -778,7 +789,7 @@ mod tests {
     }
 
     fn pane(folder: &str) -> Pane {
-        Pane { folder: Some(folder.into()), shell: None }
+        Pane { folder: Some(folder.into()), shell: None, agent: None }
     }
 
     /// One tab with one pane there.
@@ -806,8 +817,13 @@ mod tests {
                 Pane {
                     folder: Some(r"C:\Users\me\app".into()),
                     shell: mark("PS7", Some("pwsh.exe"), None),
+                    agent: Some(Agent::Codex),
                 },
-                Pane { folder: None, shell: mark("Ubuntu", None, Some("Ubuntu")) },
+                Pane {
+                    folder: None,
+                    shell: mark("Ubuntu", None, Some("Ubuntu")),
+                    agent: Some(Agent::Claude),
+                },
             ],
         };
         // Whatever a directory can be called.
@@ -866,7 +882,21 @@ folder = \"/home/me/app\"
         assert_eq!(tab.panes[1].folder.as_deref(), Some(Path::new(r"C:\app")));
         let mark = tab.panes[2].shell.clone().unwrap();
         assert_eq!((mark.program, mark.distro.as_deref()), (None, Some("Ubuntu")));
-        assert_eq!(open.tabs[1].panes, [Pane { folder: None, shell: None }]);
+        assert_eq!(open.tabs[1].panes, [Pane { folder: None, shell: None, agent: None }]);
+    }
+
+    /// Somebody may have changed the file, or a later yagura may know more of them.
+    #[test]
+    fn only_agents_that_are_known_come_back() {
+        let read = |agent: &str| {
+            let text = one("/home/me/app").to_text(None) + &format!("agent = {agent}\n");
+            Open::read(&text).map(|(open, _)| open.tabs[0].panes[0].agent)
+        };
+        assert_eq!(read("\"claude\""), Ok(Some(Agent::Claude)));
+        for other in ["\"gemini\"", "\"claude; ls\"", "\"\"", "\"/tmp/claude\""] {
+            assert_eq!(read(other), Ok(None), "{other}");
+        }
+        assert_eq!(read("[\"claude\"]"), Err(Useless::Broken));
     }
 
     #[test]
@@ -999,7 +1029,11 @@ folder = \"/home/me/app\"
     fn there_is_no_place_for_secrets() {
         let Open { tabs, active: _ } = everything();
         let Tab { name: _, project: _, layout: _, focus: _, panes } = &tabs[0];
-        let Pane { folder: _, shell } = &panes[1];
+        let Pane { folder: _, shell, agent } = &panes[1];
+        // One of a few.
+        match agent.unwrap() {
+            Agent::Claude | Agent::Codex => {}
+        }
         let Mark { name: _, program: _, distro: _ } = shell.as_ref().unwrap();
         // The arguments of a shell are in the settings, and may have a token in them.
         let args = vec!["-Token".into(), "MARKER".into()];
@@ -1184,9 +1218,9 @@ folder = \"/home/me/app\"
         let folders = [here.clone(), lab.0.join("gone"), lab.0.join("a file"), "app".into()];
         open.tabs[0].panes = folders.iter().map(|path| pane(path.to_str().unwrap())).collect();
         // One that nobody could say anything about, and one that is not ours to look for.
-        open.tabs[0].panes.push(Pane { folder: None, shell: None });
+        open.tabs[0].panes.push(Pane { folder: None, shell: None, agent: None });
         let mark = Mark { name: "Ubuntu".into(), program: None, distro: None };
-        open.tabs[0].panes.push(Pane { folder: Some("/x".into()), shell: Some(mark) });
+        open.tabs[0].panes.push(Pane { folder: Some("/x".into()), shell: Some(mark), agent: None });
         let gone = open.leave_gone_folders(Some(home), |pane| pane.shell.is_none(), there);
         let folders = open.tabs[0].panes.iter().map(|pane| pane.folder.as_deref().unwrap());
         let wanted = [&here, home, home, home, home, Path::new("/x")];

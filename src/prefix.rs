@@ -63,6 +63,8 @@ pub enum Action {
     CopyMode,
     Paste,
     ListKeys,
+    /// Go on with the conversation that was in the pane the last time.
+    Resume,
     /// What there is to say about updates, and what can be done about it.
     Updates,
 }
@@ -101,6 +103,7 @@ impl Action {
             '[' => Self::CopyMode,
             ']' => Self::Paste,
             '?' => Self::ListKeys,
+            'r' => Self::Resume,
             'u' => Self::Updates,
             _ => return None,
         })
