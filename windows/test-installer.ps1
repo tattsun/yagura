@@ -17,6 +17,8 @@ New-Item -ItemType Directory $work | Out-Null
 if ($LASTEXITCODE) { throw 'ISCC failed' }
 $setup = "$work\yagura-windows-setup.exe"
 
+$user = 'yagura-test'
+
 # With a space, as a folder of one's own may have.
 $dir = "$work\in here"
 $exe = "$dir\yagura.exe"
@@ -144,6 +146,43 @@ try {
     Stop-Yagura
     Check 'what is kept for updates is still there' ((Get-Hashes $updates) -eq $kept)
 
+    # Whether yagura would do that at all. It decides by the folder that it runs from, what
+    # the installer has written down, and who runs it. So this starts the tests from there.
+    $build = cargo test --locked --target x86_64-pc-windows-msvc --bin yagura --no-run --message-format json
+    $test = ($build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object executable).executable
+    $ask = '--ignored', '--nocapture', 'what_is_installed_can_be_replaced'
+    Copy-Item $test "$dir\test.exe"
+    $env:YAGURA_TEST_WHY_NOT = 'it runs as administrator'
+    & "$dir\test.exe" @ask | Tee-Object -Variable lines
+    Check 'an administrator has to do it by hand' (($LASTEXITCODE -eq 0) -and ($lines -match 'ok\. 1 passed'))
+    Remove-Item "$dir\test.exe", Env:\YAGURA_TEST_WHY_NOT
+
+    # In CI, this script runs as an administrator. Most people are not.
+    $theirs = "$work\theirs"
+    New-Item -ItemType Directory $theirs | Out-Null
+    Copy-Item $setup, $test $theirs
+    @"
+    start "" /wait "%~dp0yagura-windows-setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /SP- /CURRENTUSER "/DIR=%~dp0app" "/LOG=%~dp0theirs.log"
+    echo Setup has ended with %ERRORLEVEL%
+    copy "%~dp0$(Split-Path -Leaf $test)" "%~dp0app\test.exe"
+    "%~dp0app\test.exe" $ask
+"@ | Set-Content "$theirs\ask.cmd" -Encoding ascii
+    $password = ConvertTo-SecureString "$(New-Guid)aA1!" -AsPlainText -Force
+    New-LocalUser $user -Password $password | Out-Null
+    icacls $theirs /grant "${user}:(OI)(CI)M" | Out-Null
+    # Not with Start-Process: it hands over the environment of this script, and with that
+    # the folders of the wrong user. Like this, Windows makes a new one.
+    $start = [Diagnostics.ProcessStartInfo]::new('cmd.exe', "/c $theirs\ask.cmd > $theirs\ask.log 2>&1")
+    $start.UserName = $user
+    $start.Domain = $env:COMPUTERNAME
+    $start.Password = $password
+    $start.LoadUserProfile = $true
+    $start.WorkingDirectory = $theirs
+    $process = [Diagnostics.Process]::Start($start)
+    if (-not $process.WaitForExit(90000)) { $process.Kill($true) }
+    Get-Content "$theirs\ask.log" | Tee-Object -Variable lines
+    Check 'for anybody else, yagura does it' ([bool] ($lines -match 'ok\. 1 passed'))
+
     # Of what yagura has written down, only that goes away with it.
     $before = Get-Hashes $others
     $process = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -PassThru
@@ -152,8 +191,9 @@ try {
     Check 'the settings and the colors are still there' ((Get-Hashes $others) -eq $before)
     Check 'what was kept for updates is gone' (-not (Test-Path "$data\updates"))
 } catch {
-    Get-ChildItem "$work\*.log" | ForEach-Object { "--- $($_.Name)"; Get-Content $_ | Select-Object -Last 30 }
+    Get-ChildItem "$work\*.log", "$work\theirs\theirs.log" -ErrorAction Ignore | ForEach-Object { "--- $($_.Name)"; Get-Content $_ | Select-Object -Last 30 }
     throw
 } finally {
     Stop-Yagura
+    Remove-LocalUser $user -ErrorAction Ignore
 }

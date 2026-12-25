@@ -60,6 +60,9 @@ pub struct TermSession {
     /// PID of the spawned child (on macOS this is the `login` wrapper).
     #[cfg(unix)]
     pub shell_pid: u32,
+    /// The directory that one was started in.
+    #[cfg(target_os = "macos")]
+    started_in: Option<PathBuf>,
     /// Dup of the PTY master fd, for foreground process group lookup.
     #[cfg(unix)]
     master: std::fs::File,
@@ -96,6 +99,14 @@ impl TermSession {
                 WinHost::Native(pid) => Pid::Local(crate::winproc::foreground_pid(pid)),
             }
         }
+    }
+
+    /// The directory of `pid`, which is the process in the foreground.
+    pub fn cwd_of(&self, pid: Pid) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        return cwd_from_the_start(pid, self.shell_pid, self.started_in.as_deref());
+        #[cfg(not(target_os = "macos"))]
+        crate::procinfo::cwd_of(pid)
     }
 
     /// When a shell at its prompt was last known to be in the foreground: now,
@@ -150,6 +161,10 @@ impl TermSession {
             cell_height: cell_h,
         };
         let mut options = tty::Options::default();
+        // If that directory is gone by now, the shell starts where yagura is.
+        #[cfg(target_os = "macos")]
+        let started_in = (working_directory.clone().filter(|dir| dir.is_dir()))
+            .or_else(|| std::env::current_dir().ok());
         #[cfg(unix)]
         {
             // Only Windows has more than one kind of shell to pick from; here
@@ -234,6 +249,8 @@ impl TermSession {
             notifier,
             #[cfg(unix)]
             shell_pid,
+            #[cfg(target_os = "macos")]
+            started_in,
             #[cfg(unix)]
             master,
             #[cfg(windows)]
@@ -290,6 +307,19 @@ impl TermSession {
     pub fn shutdown(&self) {
         let _ = self.notifier.0.send(Msg::Shutdown);
     }
+}
+
+/// The directory of the process in the foreground, also in the first moment of a
+/// session. Then that is still `login`, and macOS does not say where it is, because
+/// it runs as root. The shell will be where `login` was started.
+#[cfg(target_os = "macos")]
+pub fn cwd_from_the_start(
+    pid: Pid,
+    login: u32,
+    started_in: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let start = || started_in.filter(|_| pid == Pid::Local(login)).map(PathBuf::from);
+    crate::procinfo::cwd_of(pid).or_else(start)
 }
 
 fn term_config(scrollback: usize) -> Config {

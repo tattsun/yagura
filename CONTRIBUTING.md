@@ -75,7 +75,8 @@ something for one of them, please say in the pull request what you tried there, 
 what you could not.
 
 On Windows, CI also installs yagura and updates it, with
-[`windows/test-installer.ps1`](windows/test-installer.ps1).
+[`windows/test-installer.ps1`](windows/test-installer.ps1). That includes whether yagura
+finds that it can be replaced, for a user without administrator rights.
 
 The tests of updates need `curl` in its usual place, and talk to a server of their own
 on this computer. Only `Test with a published release` in CI goes to GitHub.
