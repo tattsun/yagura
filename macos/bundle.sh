@@ -25,7 +25,13 @@ plutil -lint "$PLIST" >/dev/null
 TMP=$(mktemp -d)
 ICONSET="$TMP/yagura.iconset"
 mkdir "$ICONSET"
-for s in 16 32 128 256 512; do
+# The small sizes are not scaled down: they are drawn for their pixels, or the eyes
+# would blur (assets/make_icon.py).
+cp "$ROOT/assets/icon-16.png" "$ICONSET/icon_16x16.png"
+cp "$ROOT/assets/icon-32.png" "$ICONSET/icon_16x16@2x.png"
+cp "$ROOT/assets/icon-32.png" "$ICONSET/icon_32x32.png"
+cp "$ROOT/assets/icon-64.png" "$ICONSET/icon_32x32@2x.png"
+for s in 128 256 512; do
     sips -z "$s" "$s" "$ROOT/assets/icon.png" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
     d=$((s * 2))
     sips -z "$d" "$d" "$ROOT/assets/icon.png" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
