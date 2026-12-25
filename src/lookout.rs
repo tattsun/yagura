@@ -218,6 +218,11 @@ impl Output {
         self.last
     }
 
+    /// Whether something was written after `start`, and then nothing for that long.
+    pub fn ended(&self, start: Instant, now: Instant, silence: Duration) -> bool {
+        self.last.is_some_and(|last| last > start && now.duration_since(last) >= silence)
+    }
+
     /// Fills in what the output tells. `busy`: the screen says that it works.
     pub fn facts(&self, now: Instant, quiet: Duration, busy: bool) -> Facts {
         let silence = self.last.map_or(Duration::MAX, |last| now.duration_since(last));
@@ -525,6 +530,22 @@ mod tests {
         assert!(rang.quiet && !rang.writes && !busy.quiet);
         write(&mut output, t0, 21_100..21_200, 80);
         assert!(!at(&output, 21_200, false).quiet);
+    }
+
+    #[test]
+    fn what_was_run_has_ended_once_nothing_more_comes() {
+        let t0 = Instant::now();
+        let mut output = Output::default();
+        let at = |output: &Output, start, now| {
+            let after = |ms| t0 + Duration::from_millis(ms);
+            output.ended(after(start), after(now), Duration::from_millis(500))
+        };
+        assert!(!at(&output, 0, 9000), "nothing has come yet");
+        write(&mut output, t0, 0..1000, 100);
+        assert!(!at(&output, 100, 1300));
+        assert!(at(&output, 100, 1400));
+        // That was there before it was run.
+        assert!(!at(&output, 2000, 9000));
     }
 
     #[test]

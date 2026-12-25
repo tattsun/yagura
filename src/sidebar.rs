@@ -12,7 +12,7 @@ use crate::canvas::{Air, Canvas, Font, Hit, MARK, Metrics, TabsAt};
 use crate::chrome::wrap;
 use crate::lang::Lang;
 use crate::pane::Rect;
-use crate::theme::{Theme, Tint, mix};
+use crate::theme::{Hue, Theme, Tint, mix};
 
 /// An agent that waits.
 #[derive(Clone, PartialEq, Debug)]
@@ -32,7 +32,7 @@ pub struct Waiting {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Group {
     pub name: String,
-    pub color: usize,
+    pub color: Hue,
     pub tabs: Vec<TabRow>,
 }
 
@@ -309,7 +309,7 @@ impl Sidebar {
             let middle = top + y + spacing.heading_middle;
             let left = list.x + columns.outer + c.px(14.0).min(columns.inner);
             let right = list.x + list.w - columns.outer - c.px(2.0);
-            let color = theme.project(group.color).color;
+            let color = theme.tint(group.color).color;
             c.text(&group.name, Font::SMALL, color, left, middle, right - left);
             let line_left = left + c.width(&group.name, Font::SMALL) + c.px(10.0);
             if right - line_left >= c.px(12.0) {
@@ -331,7 +331,7 @@ impl Sidebar {
             };
             // The gap to the edge of the window belongs to the tab too.
             c.click(Rect { x: list.x, w: list.w, ..row }, Hit::Tab(tab.index));
-            tab.draw(row, spacing.padding, columns, theme.project(group.color), theme, c);
+            tab.draw(row, spacing.padding, columns, theme.tint(group.color), theme, c);
         }
         c.clip = None;
         if all > list.h && list.h > 0.0 {
@@ -682,7 +682,7 @@ pub mod tests {
     fn sidebar(tabs: usize, waiting: usize) -> Sidebar {
         let groups = ["lantern", "harbor", "tidewater"].iter().enumerate().map(|(g, name)| Group {
             name: name.to_string(),
-            color: g,
+            color: Hue::Project(g),
             tabs: (tabs * g / 3..tabs * (g + 1) / 3).map(|i| tab(i, "zsh")).collect(),
         });
         let waiting = (0..waiting).map(|i| Waiting {

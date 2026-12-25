@@ -112,7 +112,7 @@ use shell::Profile;
 use shortcuts::{Os, Shortcut};
 use status::{Says, Word};
 use term::{CursorDamper, EventProxy, MouseRequest, TabId, TermSession};
-use theme::{Theme, Tint};
+use theme::{Hue, Theme, Tint};
 use title::OscTitle;
 use toast::{Click, Toast, Toasts};
 use update::{News, Setting, Updates};
@@ -290,14 +290,25 @@ impl Project {
         project_name(&self.root)
     }
 
-    /// The same path in two distros is two projects, and gets two colors.
-    fn color(&self, colors: &mut ProjectColors, repository: bool) -> usize {
+    /// What its color is remembered by. The same path in two distros is two projects,
+    /// and gets two colors.
+    fn full_name(&self) -> String {
         let place = match &self.fs {
             shell::Fs::Host => String::new(),
             #[cfg(any(windows, test))]
             shell::Fs::Wsl(distro) => format!("wsl {}:", distro.as_deref().unwrap_or_default()),
         };
-        colors.of(&(place + &self.root.to_string_lossy()), repository)
+        place + &self.root.to_string_lossy()
+    }
+
+    fn color(&self, colors: &mut ProjectColors, repository: bool) -> Hue {
+        if repository { Hue::Project(colors.of(&self.full_name())) } else { Hue::Neutral }
+    }
+
+    /// As long as nobody has looked whether it is a repository: it was one if it has a
+    /// color.
+    fn color_before(&self, colors: &ProjectColors) -> Hue {
+        colors.known(&self.full_name()).map_or(Hue::Neutral, Hue::Project)
     }
 }
 
@@ -311,8 +322,10 @@ struct Seen {
     shell: Option<String>,
     cwd: Option<PathBuf>,
     project: Project,
-    /// The color of the project.
-    color: usize,
+    /// Whether that is a Git repository. None as long as nobody has looked.
+    repository: Option<bool>,
+    /// The color of the project, if it is one.
+    color: Hue,
     /// Which part of the project the shell is in.
     part: Option<String>,
     /// Another project that it has gone to, whether that is a Git repository, and
@@ -338,15 +351,22 @@ impl Seen {
     fn new(fs: shell::Fs) -> Self {
         let project = Project::unknown(fs);
         let (program, shell, cwd, part) = (None, None, None, None);
-        Self { program, shell, cwd, project, color: 0, part, elsewhere: None }
+        let (repository, color, elsewhere) = (None, Hue::Neutral, None);
+        Self { program, shell, cwd, project, repository, color, part, elsewhere }
     }
 
     /// Of a shell that starts in this place of a project where it has been before. If it
     /// turns out to be somewhere else, it goes there like any other.
-    fn again(project: &Project, place: Option<&Path>, fs: shell::Fs) -> Self {
+    fn again(
+        project: &Project,
+        place: Option<&Path>,
+        fs: shell::Fs,
+        colors: &ProjectColors,
+    ) -> Self {
         let mut seen = Self::new(fs);
         if project.is_known() && place.is_some_and(|place| place.starts_with(&project.root)) {
             seen.project = project.clone();
+            seen.color = project.color_before(colors);
         }
         seen
     }
@@ -362,14 +382,29 @@ impl Seen {
         self.program = program;
     }
 
+    /// It is in this directory now, and so in the color of that place. See `is_in`.
+    fn goes_to(
+        &mut self,
+        cwd: Option<PathBuf>,
+        now: Instant,
+        repository: impl Fn(&Path) -> Option<PathBuf>,
+        colors: &mut ProjectColors,
+    ) {
+        if let Some(is_repository) = self.is_in(cwd, now, repository) {
+            self.color = self.project.color(colors, is_repository);
+        }
+    }
+
     /// It is in this directory now. `repository` finds the Git repository of one.
-    /// Returns whether the project has changed, and is a repository.
+    /// If the project has changed, or has become a repository or none, returns
+    /// whether it is one.
     fn is_in(
         &mut self,
         cwd: Option<PathBuf>,
         now: Instant,
         repository: impl Fn(&Path) -> Option<PathBuf>,
     ) -> Option<bool> {
+        let mut changed = None;
         // Of a program that cannot be asked, nothing new is known.
         if let Some(place) = cwd.as_deref().filter(|_| cwd != self.cwd) {
             // The project is the root of the Git repository, or else the
@@ -382,15 +417,21 @@ impl Seen {
                 Some((before, _, from)) if before == project => from,
                 _ => now + ARRIVED,
             };
-            self.elsewhere = (project != self.project).then_some((project, is_repository, from));
+            if project != self.project {
+                self.elsewhere = Some((project, is_repository, from));
+            } else if self.repository != Some(is_repository) {
+                self.repository = Some(is_repository);
+                changed = self.repository;
+            }
         }
         self.cwd = cwd;
         let known = self.project.is_known();
         let arrived = self.elsewhere.take_if(|(_, _, from)| !known || now >= *from);
-        let changed = arrived.map(|(project, is_repository, _)| {
+        if let Some((project, is_repository, _)) = arrived {
             self.project = project;
-            is_repository
-        });
+            self.repository = Some(is_repository);
+            changed = self.repository;
+        }
         if let (Some(cwd), None) = (&self.cwd, &self.elsewhere) {
             let part = cwd.strip_prefix(&self.project.root).ok();
             self.part = part.map(|part| part.to_string_lossy().into_owned());
@@ -428,6 +469,8 @@ struct Pane {
     /// When the user last sent the agent something. It gets some time to begin
     /// with what it was asked for.
     sent_at: Option<Instant>,
+    /// When the user last pressed Enter, until it is known what became of the place.
+    ran_at: Option<Instant>,
     /// What the program says about all this itself, if it does.
     word: Option<Word>,
     /// When the user last got a notification, and has not looked since.
@@ -476,11 +519,7 @@ impl Pane {
         profile: Arc<Profile>,
         colors: &mut ProjectColors,
     ) -> Self {
-        let mut seen = Seen::again(project, place.as_deref(), profile.fs());
-        if seen.project.is_known() {
-            // Whether it is a repository only matters for one that has no color yet.
-            seen.color = project.color(colors, false);
-        }
+        let seen = Seen::again(project, place.as_deref(), profile.fs(), colors);
         Self::seen_as(seen, place, id, session, profile, colors)
     }
 
@@ -509,6 +548,7 @@ impl Pane {
             busy: false,
             read_at: None,
             sent_at: None,
+            ran_at: None,
             word: None,
             told_at: None,
             toast: false,
@@ -529,10 +569,16 @@ impl Pane {
     fn look(&mut self, colors: &mut ProjectColors) {
         let pid = self.session.foreground_pid();
         let (program, cwd) = (procinfo::foreground_program(pid), self.session.cwd_of(pid));
-        let repository = |cwd: &Path| procinfo::git_root(pid, cwd);
-        if let Some(is_repository) = self.seen.is_in(cwd, Instant::now(), repository) {
-            self.seen.color = self.seen.project.color(colors, is_repository);
+        // What the user has run may have been `git init`, or an agent may have done that.
+        // So look for the repository again once it is over, but not all the time: the
+        // folder may be on a slow network.
+        let now = Instant::now();
+        let over = program.is_none() || matches!(self.state(), State::Resting | State::Done);
+        if over && self.ran_at.take_if(|at| self.output.ended(*at, now, AT_PROMPT)).is_some() {
+            self.seen.cwd = None;
         }
+        let repository = |cwd: &Path| procinfo::git_root(pid, cwd);
+        self.seen.goes_to(cwd, now, repository, colors);
         if self.seen.cwd.is_some() && self.seen.cwd != self.place {
             self.place = self.seen.cwd.clone();
         }
@@ -708,6 +754,9 @@ impl Pane {
         self.output.stir(now);
         // One key can be the answer to a question. And what was sent to the shell
         // that has started the agent is nothing the agent was asked for.
+        if enter {
+            self.ran_at = Some(now);
+        }
         let state = self.state();
         if state == State::NeedsInput || enter && state != State::Idle {
             self.sent_at = Some(now);
@@ -845,7 +894,7 @@ impl Tab {
     }
 
     /// The color of its project.
-    fn color(&self) -> usize {
+    fn color(&self) -> Hue {
         let pane = self.panes.iter().find(|pane| pane.seen.project == self.project);
         pane.unwrap_or(self.focused()).seen.color
     }
@@ -4264,22 +4313,26 @@ mod tests {
     /// Or else the tabs would change places when yagura starts, one after the other.
     #[test]
     fn a_shell_that_comes_back_is_where_it_was() {
-        use super::{ARRIVED, Project, Seen, shell::Fs};
+        use super::{ARRIVED, Project, ProjectColors, Seen, shell::Fs};
         use std::path::{Path, PathBuf};
         let now = std::time::Instant::now();
+        let colors = ProjectColors::load_from(None);
+        let again = |project: &Project, place: Option<&str>| {
+            Seen::again(project, place.map(Path::new), Fs::Host, &colors)
+        };
         let project = |root: &str| Project { root: root.into(), fs: Fs::Host };
         let repository =
             |cwd: &Path| cwd.ancestors().find(|dir| dir.ends_with("app")).map(Into::into);
         let app = project("/home/me/app");
-        let mut seen = Seen::again(&app, Some(Path::new("/home/me/app/web")), Fs::Host);
+        let mut seen = again(&app, Some("/home/me/app/web"));
         // It has not said yet where it is, and then it is there.
         assert!(seen.is_in(None, now, repository).is_none() && seen.project == app);
         let place = Some(PathBuf::from("/home/me/app/web"));
-        assert_eq!(seen.is_in(place, now, repository), None);
+        assert_eq!(seen.is_in(place, now, repository), Some(true));
         assert!(seen.elsewhere.is_none() && seen.project == app);
         assert_eq!(seen.part.as_deref(), Some("web"));
         // The folder is gone, so it is at home. Like after a `cd`, that takes a moment.
-        let mut seen = Seen::again(&app, Some(Path::new("/home/me/app/web")), Fs::Host);
+        let mut seen = again(&app, Some("/home/me/app/web"));
         let home = || Some(PathBuf::from("/home/me"));
         assert_eq!(seen.is_in(home(), now, repository), None);
         assert_eq!(seen.is_in(home(), now + ARRIVED, repository), Some(false));
@@ -4289,8 +4342,7 @@ mod tests {
         for (project, place) in
             [(&app, Some("/home/me/lib")), (&app, None), (&unknown, Some("/home/me/app"))]
         {
-            let seen = Seen::again(project, place.map(Path::new), Fs::Host);
-            assert!(!seen.project.is_known());
+            assert!(!again(project, place).project.is_known());
         }
     }
 
@@ -4325,6 +4377,77 @@ mod tests {
         assert_eq!(go(Some("/src/site/img"), 2.98), site);
         assert_eq!(go(Some("/tmp"), 3.0).0, None);
         assert_eq!(go(Some("/tmp"), 4.1), (Some(false), "/tmp".into(), Some("".into())));
+    }
+
+    /// Everything around the terminal is in it, so it must not change with every `cd`.
+    #[test]
+    fn only_a_repository_has_a_color_of_its_own() {
+        use super::{ARRIVED, Hue, ProjectColors, Seen, shell::Fs};
+        use std::path::{Path, PathBuf};
+        let mut colors = ProjectColors::load_from(None);
+        let mut now = std::time::Instant::now();
+        let mut seen = Seen::new(Fs::Host);
+        // None of the six, as long as nobody knows where it is.
+        assert_eq!(seen.color, Hue::Neutral);
+        let mut go = |place: &str, repositories: &[&str]| {
+            let repository = |cwd: &Path| {
+                let mut above = cwd.ancestors();
+                above.find(|dir| repositories.iter().any(|at| Path::new(at) == *dir)).map(Into::into)
+            };
+            // Asked again, as after something has run.
+            for _ in 0..2 {
+                seen.cwd = None;
+                seen.goes_to(Some(PathBuf::from(place)), now, repository, &mut colors);
+                now += ARRIVED;
+            }
+            assert!(seen.elsewhere.is_none() && Path::new(place).starts_with(&seen.project.root));
+            seen.color
+        };
+        let both = ["/home/me/app", "/home/me/lib"];
+        for place in ["/", "/etc", "/home/me", "/home/me/notes", "/home/me/notes/old", "/tmp"] {
+            assert_eq!(go(place, &both), Hue::Neutral, "{place}");
+        }
+        let app = go("/home/me/app/web", &both);
+        let lib = go("/home/me/lib", &both);
+        assert!(app != Hue::Neutral && lib != Hue::Neutral && app != lib);
+        assert_eq!(go("/home/me", &both), Hue::Neutral);
+        assert_eq!(go("/home/me/app", &both), app);
+        // `git init`, and the other way round, without going anywhere.
+        assert_eq!(go("/home/me/notes", &both), Hue::Neutral);
+        let notes = go("/home/me/notes", &["/home/me/notes"]);
+        assert!(![Hue::Neutral, app, lib].contains(&notes));
+        assert_eq!(go("/home/me/notes", &both), Hue::Neutral);
+        assert_eq!(go("/home/me/notes", &["/home/me/notes"]), notes);
+    }
+
+    #[test]
+    fn a_shell_that_comes_back_has_the_color_it_had() {
+        use super::{Hue, Project, ProjectColors, Seen, shell::Fs};
+        use std::path::{Path, PathBuf};
+        let now = std::time::Instant::now();
+        let project = |root: &str| Project { root: root.into(), fs: Fs::Host };
+        let mut colors = ProjectColors::load_from(None);
+        let app = project("/home/me/app").color(&mut colors, true);
+        let was = project("/home/me/was").color(&mut colors, true);
+        assert!(app != Hue::Neutral && was != Hue::Neutral);
+        let repository = |cwd: &Path| {
+            cwd.ancestors().find(|dir| dir.ends_with("app") || dir.ends_with("new")).map(Into::into)
+        };
+        // What it has until the shell says where it is, and from then on.
+        let mut look = |root: &str| {
+            let mut seen = Seen::again(&project(root), Some(Path::new(root)), Fs::Host, &colors);
+            let first = seen.color;
+            seen.goes_to(None, now, repository, &mut colors);
+            assert_eq!(seen.color, first);
+            seen.goes_to(Some(PathBuf::from(root)), now, repository, &mut colors);
+            (first, seen.color)
+        };
+        assert_eq!(look("/home/me/app"), (app, app));
+        assert_eq!(look("/home/me"), (Hue::Neutral, Hue::Neutral));
+        // It is no repository any more, or its color could not be written down.
+        assert_eq!(look("/home/me/was"), (was, Hue::Neutral));
+        let (first, new) = look("/home/me/new");
+        assert!(first == Hue::Neutral && ![Hue::Neutral, app, was].contains(&new));
     }
 
     #[test]

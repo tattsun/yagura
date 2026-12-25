@@ -20,7 +20,7 @@ const AMBER: Rgb = [0xf0, 0xb4, 0x6a];
 const DEEP_AMBER: Rgb = [0xc4, 0x72, 0x00];
 
 /// The colors projects can have, for a dark and for a light background. None of
-/// them comes near amber.
+/// them comes near amber, or near the one of all other places.
 const PROJECTS: [(Rgb, Rgb); PROJECT_COLORS] = [
     ([0x79, 0xc6, 0xd8], [0x0b, 0x6e, 0x82]), // cyan
     ([0xc3, 0xa2, 0xee], [0x74, 0x47, 0xb8]), // violet
@@ -32,7 +32,20 @@ const PROJECTS: [(Rgb, Rgb); PROJECT_COLORS] = [
 
 pub const PROJECT_COLORS: usize = 6;
 
-/// The color of a project, and the ones that go with it.
+/// A gray that is as bright as they are, so that it can be told from the lines
+/// around what is not selected.
+const NEUTRAL: (Rgb, Rgb) = ([0xb9, 0xb6, 0xc2], [0x5a, 0x57, 0x63]);
+
+/// Which color a place has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hue {
+    /// The same for everything that is in no Git repository.
+    Neutral,
+    /// Of a repository: one of the `PROJECT_COLORS`.
+    Project(usize),
+}
+
+/// The color of a place, and the ones that go with it.
 #[derive(Clone, Copy)]
 pub struct Tint {
     pub color: Rgb,
@@ -83,6 +96,7 @@ pub struct Theme {
     /// How opaque a color over the terminals is. Light adds up on a dark
     /// background, and hardly shows on a light one.
     pub veil: f32,
+    neutral: Tint,
     projects: [Tint; PROJECT_COLORS],
 }
 
@@ -97,6 +111,10 @@ impl Theme {
         // So that the background can be the color of its name.
         let key = readable(mix(fg, bg, 0.12), &[bg], 5.5);
         let veil = if dark { 0.09 } else { 0.3 };
+        let tint = |(on_dark, on_light): (Rgb, Rgb)| {
+            let color = readable(if dark { on_dark } else { on_light }, &behind, TEXT);
+            Tint::new(color, bg, fg, veil)
+        };
         Self {
             dark,
             bg,
@@ -117,15 +135,16 @@ impl Theme {
             failed: readable(palette.ansi[1], &behind, MARK),
             mistake: readable(palette.ansi[1], &behind, TEXT),
             veil,
-            projects: PROJECTS.map(|(on_dark, on_light)| {
-                let color = readable(if dark { on_dark } else { on_light }, &behind, TEXT);
-                Tint::new(color, bg, fg, veil)
-            }),
+            neutral: tint(NEUTRAL),
+            projects: PROJECTS.map(tint),
         }
     }
 
-    pub fn project(&self, color: usize) -> &Tint {
-        &self.projects[color % PROJECT_COLORS]
+    pub fn tint(&self, hue: Hue) -> &Tint {
+        match hue {
+            Hue::Neutral => &self.neutral,
+            Hue::Project(color) => &self.projects[color % PROJECT_COLORS],
+        }
     }
 }
 
@@ -244,10 +263,14 @@ mod tests {
         }
     }
 
+    fn tints(theme: &Theme) -> Vec<&Tint> {
+        std::iter::once(&theme.neutral).chain(&theme.projects).collect()
+    }
+
     #[test]
-    fn projects_stand_out_from_the_background() {
+    fn projects_and_other_places_stand_out_from_the_background() {
         for t in themes() {
-            for tint in &t.projects {
+            for tint in tints(&t) {
                 for on in [t.bg, t.sidebar, t.panel] {
                     assert!(contrast(tint.color, on) >= TEXT, "{:?} on {on:?}", tint.color);
                 }
@@ -258,6 +281,8 @@ mod tests {
                 assert!(contrast(tint.held_ink, tint.held) >= TEXT);
                 assert!(contrast(tint.zone_ink, tint.zone) >= TEXT);
                 assert_ne!(tint.zone, t.bg);
+                // The frame of the selected pane, from those of the others.
+                assert!(contrast(tint.color, t.line) >= MARK, "{:?} {:?}", tint.color, t.line);
             }
         }
     }
@@ -272,7 +297,8 @@ mod tests {
         assert_eq!(veiled(BLACK, WHITE, 0.5), [188; 3]);
     }
 
-    /// Apart from each other and from amber, which always means waiting.
+    /// Apart from each other, from the color of all other places and from amber,
+    /// which always means waiting.
     #[test]
     fn project_colors_are_told_apart() {
         let apart = |a: Rgb, b: Rgb| {
@@ -280,9 +306,10 @@ mod tests {
         };
         for bg in [[0x1e, 0x1a, 0x26], WHITE] {
             let t = with(bg, furthest(bg));
-            for (i, a) in t.projects.iter().enumerate() {
+            let tints = tints(&t);
+            for (i, a) in tints.iter().enumerate() {
                 assert!(apart(a.color, t.waiting) > 50.0, "{:?}", a.color);
-                for b in &t.projects[i + 1..] {
+                for b in &tints[i + 1..] {
                     assert!(apart(a.color, b.color) > 35.0, "{:?} {:?}", a.color, b.color);
                 }
             }

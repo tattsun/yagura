@@ -3,8 +3,9 @@
 //! gets it and is written to a small file. A new project gets the color that
 //! the fewest have.
 //!
-//! Only Git repositories count. A directory that someone just walks through
-//! gets a color that follows from its name alone, and takes none away.
+//! Only Git repositories have one. All other places share a color that says
+//! nothing (`Hue::Neutral`), or else everything around the terminal would change
+//! its color with every directory that someone walks through.
 //!
 //! The file has a line for each project: a number that is made from the path and
 //! cannot be turned back into it, and the color.
@@ -28,7 +29,8 @@ impl ProjectColors {
         Self::load_from(directory().map(|dir| dir.join("project-colors")))
     }
 
-    fn load_from(file: Option<PathBuf>) -> Self {
+    /// Without a file, nothing is remembered.
+    pub fn load_from(file: Option<PathBuf>) -> Self {
         let text = file.as_ref().and_then(|file| std::fs::read_to_string(file).ok());
         let lines: Vec<(u64, usize)> =
             text.unwrap_or_default().lines().filter_map(parse_line).collect();
@@ -42,17 +44,20 @@ impl ProjectColors {
         Self { known, file }
     }
 
-    /// `name` is the path of the project, with what tells apart two of the same
-    /// path (see `shell::Fs`).
-    pub fn of(&mut self, name: &str, repository: bool) -> usize {
+    /// The color that a repository already has. `name` is its path, with what tells
+    /// apart two of the same path (see `shell::Fs`).
+    pub fn known(&self, name: &str) -> Option<usize> {
         let id = id_of(name);
-        if let Some((_, color)) = self.known.iter().find(|(known, _)| *known == id) {
-            return *color;
+        self.known.iter().find(|(known, _)| *known == id).map(|(_, color)| *color)
+    }
+
+    /// The same, but it gets one if it has none.
+    pub fn of(&mut self, name: &str) -> usize {
+        if let Some(color) = self.known(name) {
+            return color;
         }
+        let id = id_of(name);
         let first = (id % PROJECT_COLORS as u64) as usize;
-        if !repository {
-            return first;
-        }
         let uses = |color: usize| self.known.iter().filter(|(_, c)| *c == color).count();
         let color = (0..PROJECT_COLORS)
             .map(|i| (first + i) % PROJECT_COLORS)
@@ -112,7 +117,7 @@ mod tests {
     #[test]
     fn projects_share_a_color_only_when_all_are_taken() {
         let mut colors = ProjectColors::load_from(None);
-        let of = |colors: &mut ProjectColors, n: usize| colors.of(&format!("/home/me/{n}"), true);
+        let of = |colors: &mut ProjectColors, n: usize| colors.of(&format!("/home/me/{n}"));
         let first: Vec<usize> = (0..PROJECT_COLORS).map(|n| of(&mut colors, n)).collect();
         let mut sorted = first.clone();
         sorted.sort();
@@ -128,9 +133,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("yagura-colors-{}", std::process::id()));
         let file = dir.join("state/project-colors");
         let mut colors = ProjectColors::load_from(Some(file.clone()));
-        let wanted = [colors.of("/home/me/app", true), colors.of("/home/me/lib", true)];
-        // A directory on the way is not written down.
-        colors.of("/home/me", false);
+        let wanted = [colors.of("/home/me/app"), colors.of("/home/me/lib")];
+        // To ask for one gives none away.
+        assert_eq!(colors.known("/home/me/app"), Some(wanted[0]));
+        assert_eq!(colors.known("/home/me"), None);
         let lines = || std::fs::read_to_string(&file).unwrap_or_default().lines().count();
         for _ in 0..500 {
             if lines() == 2 {
@@ -141,7 +147,7 @@ mod tests {
         assert_eq!(lines(), 2);
         append(&file, "nonsense\n0000000000000000 77\n");
         let mut later = ProjectColors::load_from(Some(file));
-        assert_eq!([later.of("/home/me/app", true), later.of("/home/me/lib", true)], wanted);
+        assert_eq!([later.of("/home/me/app"), later.of("/home/me/lib")], wanted);
         assert_eq!(later.known.len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }

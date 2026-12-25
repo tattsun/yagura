@@ -7,6 +7,7 @@ use super::*;
 use crate::canvas::{Label, Picture};
 use crate::chrome::tests::{SIZES, check, draw};
 use crate::chrome::{BAR, StatusLine, WaitingNote};
+use crate::theme::Hue;
 use crate::update::{ByHand, Failure, Refusal, idle};
 
 fn version(text: &str) -> Version {
@@ -261,7 +262,7 @@ fn the_words_leave_room_for_the_rest() {
             for (w, _) in SIZES {
                 for scale in [1.0, 2.0] {
                     let picture = draw(w, BAR, scale, |bar, theme, c| {
-                        line.draw(bar, theme.project(0), c, theme);
+                        line.draw(bar, theme.tint(Hue::Project(0)), c, theme);
                     });
                     check(&picture, w, scale);
                     let end = picture.hit((w * scale) as f64 - 1.0, 1.0);
@@ -273,7 +274,7 @@ fn the_words_leave_room_for_the_rest() {
     let shown = |w: f32, waiting: bool| -> Vec<String> {
         let line = line(Lang::En, News::Ready(version("0.4.0")), waiting);
         let picture =
-            draw(w, BAR, 1.0, |bar, theme, c| line.draw(bar, theme.project(0), c, theme));
+            draw(w, BAR, 1.0, |bar, theme, c| line.draw(bar, theme.tint(Hue::Project(0)), c, theme));
         picture.layers[0].labels.iter().map(|label| label.text.clone()).collect()
     };
     let all = ["harbor", "↑", "Restart to update", "2 working, 1 done", "~/src/harbor"];

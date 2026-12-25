@@ -144,6 +144,15 @@ macOS; [the README](README.md#keys) has the others.
   a repository has the same color after a restart. Open tabs in two repositories in
   turns: the numbers go from the top to the bottom, and Ctrl+B and `n` does too. `cd`
   to the other one takes the tab there, and `cd` there and back at once does not.
+- **Colors of projects**: `cd` through a few folders that are in no repository. The name
+  of the group follows, and the frame, the cursor, the selected tab and the line at the
+  bottom stay gray all the time.
+  - In a repository they get its color, and outside they are gray again. `git init` gives
+    the folder a color without going anywhere, about a second later.
+  - Split a tab in a repository, and leave it with one of the panes: whichever has the
+    focus, the frame and the line at the bottom are as where that one is, and the tab
+    has the color of the repository.
+  - After a restart, all of them have the color they had.
 - **The next time**: open tabs in two repositories, split one, make a pane larger, give a
   tab a name, and run `vim` in one of them.
   - Quit, and start yagura again: all is where it was, the same pane has the focus, and
@@ -162,7 +171,9 @@ macOS; [the README](README.md#keys) has the others.
 - **Many tabs**: with 30 of them, the wheel scrolls the sidebar, the selected tab
   comes into view when you change to it, and dragging still works.
 - **Colors**: with `background = "#fdf6e3"` and `foreground = "#586e75"` under
-  `[colors]`, everything around the terminal can be read too.
+  `[colors]`, everything around the terminal can be read too. In a repository and
+  outside, the frame of the selected pane can be told from the others at once, here and
+  on the dark background.
 - **Search**: ⌘F jumps to the latest match while you type; Enter, Shift+Enter,
   Esc. Try it with Japanese too.
 - **Language**: with `language = "en"` and with `"ja"` under `[ui]`, nothing is cut

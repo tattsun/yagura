@@ -25,7 +25,7 @@ use crate::order::{self, Dragged};
 use crate::pane::{Layout, Recent, Rect, Room, Toward};
 use crate::sidebar::draw_state;
 use crate::term::TabId;
-use crate::theme::{Theme, Tint};
+use crate::theme::{Hue, Theme, Tint};
 use crate::view::Areas;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -651,7 +651,7 @@ pub struct Carried {
     pub name: String,
     pub state: State,
     /// Of its project.
-    pub color: usize,
+    pub color: Hue,
     /// The terminal of a pane that is still there until it is let go.
     pub trace: Option<Rect>,
     /// Where it goes, and what that does or why it does not go there.
@@ -666,7 +666,7 @@ pub struct Carried {
 
 impl Carried {
     pub fn draw(&self, areas: &Areas, theme: &Theme, c: &mut Canvas) {
-        let tint = theme.project(self.color);
+        let tint = theme.tint(self.color);
         c.next_layer();
         if let Some(terminal) = self.trace {
             c.veil(terminal, theme.bg, 0.6, 0.0);
@@ -991,7 +991,7 @@ mod tests {
                                 at: (area.w * x, area.h * y),
                                 name: "とても長い名前のタブ and more of it".into(),
                                 state: State::Working,
-                                color: 1,
+                                color: Hue::Project(1),
                                 trace: Some(half(area, Toward::Left)),
                                 zone: Some((half(area, Toward::Right), text)),
                                 gap: Some(Gap { tab: 0, after: true, own: true }),
