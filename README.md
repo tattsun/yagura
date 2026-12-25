@@ -108,7 +108,8 @@ What you should know:
   gets the next release.
 - A yagura that you build yourself does not update itself.
 
-To update by hand, install the new version like the first one.
+Version 0.2.0 and older ones cannot do this. To update by hand, install the new version
+like the first one.
 
 ### Test builds
 

@@ -26,11 +26,11 @@ name: Release build
 # other runs.
 #
 # yagura-update.txt is the signed list of the files that installed versions read to
-# update themselves (src/update.rs). If the app has public keys for it, in
-# src/update-keys.pem, there is no release without the list: a missing or wrong
-# UPDATE_KEY stops it before anything is published. As long as the app has none, no
-# list is made, and UPDATE_KEY is not needed. A pre-release has none either, but shows
-# whether it would work. Between the jobs, "none" says so. An empty value is a mistake.
+# update themselves (src/update.rs). There is no release without it: if UPDATE_KEY is
+# missing, or belongs to none of the public keys in src/update-keys.pem, that stops the
+# release before anything is published. A pre-release has no list, but shows whether it
+# would work. Between the jobs, "none" says that there is no list, or no public key in
+# the app, which would not need one. An empty value is a mistake.
 #
 # A job may end without ever getting a macOS runner. A release waits for both
 # systems, so run the failed job again.
@@ -51,7 +51,7 @@ name: Release build
 #   APPLE_API_KEY_ID     Its key ID
 #   APPLE_API_ISSUER     Issuer ID
 #   UPDATE_KEY           Private key for updates: what `openssl genrsa 3072` writes.
-#                        Its public half is in src/update-keys.pem.
+#                        Its public half is the first one in src/update-keys.pem.
 
 on:
   push:

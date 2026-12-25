@@ -96,8 +96,7 @@ Type: filesandordirs; Name: "{localappdata}\yagura\updates"; Check: not IsAdminI
                restart gets a yagura back in any case.
 
   The versions that people have installed call the installers of all later ones like
-  this. So once a version that updates itself is out, what these two mean cannot
-  change any more. }
+  this. So what these two mean cannot change any more. }
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var

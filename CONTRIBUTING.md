@@ -231,11 +231,11 @@ offered:
 gh release edit v0.2.0 --latest
 ```
 
-**The list for updates**, `yagura-update.txt`, comes with every release as soon as
-[`src/update-keys.pem`](src/update-keys.pem) has public keys. It is signed with the
-secret `UPDATE_KEY` in the environment `signing`. If that is missing or does not belong
-to one of the public keys, nothing is published. Fix the secret and run the failed job
-again. Until the file has keys, releases work without the list.
+**The list for updates**, `yagura-update.txt`, comes with every release that is not a
+pre-release. It is signed with the secret `UPDATE_KEY` in the environment `signing`. If
+that is missing or does not belong to one of the public keys in
+[`src/update-keys.pem`](src/update-keys.pem), nothing is published. Fix the secret and
+run the failed job again.
 
 **A push to `main` publishes nothing.** It only shows that yagura builds for macOS
 and Windows. To try that on a branch, start the workflow by hand:
@@ -245,16 +245,15 @@ kept as an artifact of that run.
 ### What installed versions count on
 
 The versions that people have installed decide by the rules that they came with whether
-they can take a new one. If they cannot, everybody has to install it by hand. So from
-the first release with keys in `src/update-keys.pem` on, these stay as they are:
+they can take a new one. If they cannot, everybody has to install it by hand. So these
+stay as they are:
 
 - **The list of the files of a release**, `yagura-update.txt`: its name and place,
   its format, and the names of the files in it.
   [`src/update.rs`](src/update.rs) describes it. A line that is not known is skipped,
   so there may be new ones.
 - **The keys that sign it.** The app has the public halves of two, and either will
-  do. Replace one at a time, in a release that the other one signs. As long as the
-  app has none, it cannot update itself and says nothing about it.
+  do. Replace one at a time, in a release that the other one signs.
 - **What the app for macOS has to be**: `yagura.app` with the same identifier, signed
   by the same team and notarized, with the version in it that the list says. If a
   version needs a newer macOS, `LSMinimumSystemVersion` in

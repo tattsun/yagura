@@ -79,12 +79,9 @@ fn the_signing_job_gets_the_keys_of_the_app() {
     let job = Job::new("keys");
     let keys = [include_str!("test-key-1.pub.pem"), include_str!("test-key-2.pub.pem")];
     for (file, expected) in [
-        ("# None yet.\n".to_string(), "none\n".to_string()),
+        ("# None.\n".to_string(), "none\n".to_string()),
         (format!("# One\n{}# Spare\n{}\n", keys[0], keys[1]), keys.concat()),
-        (super::KEYS.into(), match super::keys_in(super::KEYS) {
-            keys if keys.is_empty() => "none\n".into(),
-            keys => keys.join("\n") + "\n",
-        }),
+        (super::KEYS.into(), super::keys_in(super::KEYS).join("\n") + "\n"),
     ] {
         job.write("src/update-keys.pem", file);
         let outcome = job.run("Read the public keys for updates", &[]);

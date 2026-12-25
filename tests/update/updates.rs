@@ -202,7 +202,7 @@ fn nothing_is_sent_without_a_yes() {
 /// The other half of it: see also `only_a_release_with_keys_updates_itself`.
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
-fn without_keys_there_is_nothing_that_could_send_anything() {
+fn without_a_release_there_is_nothing_that_could_send_anything() {
     assert!(Updater::new().is_none());
 }
 
@@ -314,7 +314,7 @@ fn only_a_list_that_one_of_the_keys_has_signed_counts() {
             |text, signature| signed_by(&[KEY], text, signature),
             refused,
         ),
-        // The keys of this yagura, none at the moment. A test key is never one of them.
+        // The keys of this yagura. A test key is never one of them.
         (
             include_str!("signed-by-1.txt"),
             |text, signature| signed_by(&keys_in(KEYS), text, signature),
