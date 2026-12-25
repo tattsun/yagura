@@ -60,7 +60,7 @@ is for a setting that has none.
 
 | Setting | Type | Default | Meaning |
 |---|---|---|---|
-| `family` | string | macOS `"Menlo"`, Windows `"Consolas"`, Linux `"monospace"` | The font, by its family name. Use a monospaced one. Characters it lacks come from other installed fonts. On Linux, set this: `monospace` is not a font of that name on most systems, and yagura does not look up what it stands for. |
+| `family` | string | macOS `"Menlo"`, Windows `"Consolas"`, Linux `"monospace"` | The font, by its family name. Use a monospaced one. Characters it lacks come from other installed fonts. On Linux, `monospace` stands for the first of these that is installed: DejaVu Sans Mono, Noto Sans Mono, Liberation Mono, a few others that are common, and then any that is monospaced. |
 | `size` | number | `15.0` | The size in logical pixels, which follow the scaling of the display. From 4 to 200. |
 
 ## `[terminal]`

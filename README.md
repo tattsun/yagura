@@ -93,7 +93,7 @@ tar -xzf yagura-linux-x86_64.tar.gz -C ~/.local --strip-components=1
 
 - If `~/.local/bin` is new, log out and in again, so that your desktop looks there.
 - It needs what a desktop usually has: the libraries of X11 (with Xcursor and Xi) or
-  Wayland, xkbcommon, and Vulkan or EGL with a driver, and at least one font.
+  Wayland, xkbcommon, and Vulkan or EGL with a driver, and a monospaced font.
 - To uninstall it:
 
   ```sh
@@ -104,14 +104,9 @@ tar -xzf yagura-linux-x86_64.tar.gz -C ~/.local --strip-components=1
 
 Uninstalling keeps your settings.
 
-You will probably want to set a font: yagura looks for one that is named
-`monospace`, and if there is none, the characters do not line up. The `.deb` brings
-the one below. In `~/.config/yagura/yagura.toml`:
-
-```toml
-[font]
-family = "DejaVu Sans Mono"
-```
+yagura takes a monospaced font that is installed. The `.deb` brings DejaVu Sans Mono.
+[The log](#when-something-goes-wrong) says which one it is, and the
+[`family`](docs/configuration.md#font) setting changes it.
 
 ### Updates
 
@@ -249,7 +244,8 @@ Good to know:
   - An address ends at the first character that is not ASCII, because Japanese goes on
     right after it, without a space. One that a program breaks into lines itself is only
     whole if the program says that it is one link (OSC 8 with an `id`).
-  - On Linux, `xdg-open` opens it, which comes with most desktops (`xdg-utils`).
+  - On Linux, `xdg-open` opens it, which comes with most desktops and with the `.deb`
+    (`xdg-utils`).
 - **Panes with the mouse**: drag a tab onto a pane to put it next to that pane, on the
   side that the mouse is nearest to. Drag a pane by its name, which is in its frame,
   to put it next to another one, or onto the tabs to make it a tab of its own. You see
@@ -361,9 +357,9 @@ another pane and come back.
 
 ## When something goes wrong
 
-The log has the graphics card in use, the settings file that was read and mistakes
-in it, drawing errors, shells that did not start, updates that failed or that yagura
-cannot install, and crashes:
+The log has the graphics card in use, on Linux the font too, the settings file that was
+read and mistakes in it, drawing errors, shells that did not start, updates that failed
+or that yagura cannot install, and crashes:
 
 | | |
 |---|---|
