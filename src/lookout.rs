@@ -72,9 +72,10 @@ impl Default for Lookout {
 }
 
 impl Lookout {
-    /// Take in how it is now. Returns whether the state is one that the user
-    /// should get a notification of.
-    pub fn update(&mut self, now: &Facts) -> bool {
+    /// Take in how it is now. Returns whether the state is one that the user should get
+    /// a notification of. `wanted` says of which ones they want any. Any other is not
+    /// owed to them either, also if they want it again later: it is old by then.
+    pub fn update(&mut self, now: &Facts, wanted: impl Fn(State) -> bool) -> bool {
         let before = self.state;
         self.state = self.next(now);
         match self.state {
@@ -99,6 +100,7 @@ impl Lookout {
             // One that only paused finishes twice, and says so once.
             self.owed = self.state.calls() && self.told != Some(self.state);
         }
+        self.owed &= wanted(self.state);
         // One that says something else all the time does not get to say it all.
         let news = self.owed && !now.enough;
         if news {
@@ -358,7 +360,7 @@ mod tests {
         ] {
             let name = format!("{:?} and then {now:?}", before.state);
             let mut agent = before;
-            agent.update(&facts(now));
+            agent.update(&facts(now), |_| true);
             assert_eq!(agent.state, wanted, "{name}");
         }
     }
@@ -368,7 +370,7 @@ mod tests {
     fn story(steps: &[&str]) -> String {
         let mut agent = Lookout::default();
         let states = steps.iter().map(|step| {
-            let news = agent.update(&facts(step));
+            let news = agent.update(&facts(step), |_| true);
             format!("{:?}{}", agent.state, if news { "!" } else { "" })
         });
         states.collect::<Vec<_>>().join(" ")
@@ -469,6 +471,30 @@ mod tests {
         ] {
             assert_eq!(story(steps), wanted, "an agent that {what}");
         }
+    }
+
+    #[test]
+    fn what_the_user_does_not_want_to_be_told_is_not_owed_to_them() {
+        let mut agent = Lookout::default();
+        let mut step = |step: &str, unwanted: &[State]| {
+            let news = agent.update(&facts(step), |state| !unwanted.contains(&state));
+            (agent.state, news, agent.owed)
+        };
+        step("runs working", &[]);
+        // The next one that is wanted comes at once: this one has not used up its turn.
+        assert_eq!(step("runs done", &[Done]), (Done, false, false));
+        assert_eq!(step("runs blocked", &[Done]), (NeedsInput, true, false));
+        // One that had to wait is dropped when it is no longer wanted, and does not come
+        // back when it is.
+        assert_eq!(step("runs error enough", &[]), (Failed, false, true));
+        assert_eq!(step("runs error enough", &[Failed]), (Failed, false, false));
+        assert_eq!(step("runs error", &[]), (Failed, false, false));
+        // But the next time it does.
+        step("runs working", &[]);
+        assert_eq!(step("runs error", &[]), (Failed, true, false));
+        // Without any, the states are the same.
+        step("runs working", &[NeedsInput, Done, Failed]);
+        assert_eq!(step("runs blocked", &[NeedsInput, Done, Failed]), (NeedsInput, false, false));
     }
 
     const QUIET: Duration = Duration::from_millis(1500);
