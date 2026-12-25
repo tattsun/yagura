@@ -248,7 +248,7 @@ mod imp {
     }
 
     /// Every live process as (pid, parent pid).
-    fn snapshot() -> Vec<(u32, u32)> {
+    pub(super) fn snapshot() -> Vec<(u32, u32)> {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap == INVALID_HANDLE_VALUE {
             return Vec::new();
@@ -268,7 +268,7 @@ mod imp {
     }
 
     /// Process creation time as a FILETIME tick count; None if it is gone.
-    fn created_at(pid: u32) -> Option<u64> {
+    pub(super) fn created_at(pid: u32) -> Option<u64> {
         let handle = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
         let mut created: FILETIME = unsafe { std::mem::zeroed() };
         let mut ignored: [FILETIME; 3] = unsafe { std::mem::zeroed() };
@@ -287,7 +287,7 @@ mod imp {
         Some((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
     }
 
-    fn record(pid: u32) -> ProcRecord {
+    pub(super) fn record(pid: u32) -> ProcRecord {
         let Some(handle) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ) else {
             return ProcRecord::default();
         };
@@ -390,6 +390,21 @@ mod tests {
     /// pid -> creation time; anything missing counts as a dead process.
     fn clock(times: &[(u32, u64)]) -> impl Fn(u32) -> Option<u64> + '_ {
         move |pid| times.iter().find(|(p, _)| *p == pid).map(|(_, t)| *t)
+    }
+
+    /// For some of these questions, Windows only gives an answer if there is exactly as
+    /// much room for it as it needs.
+    #[cfg(windows)]
+    #[test]
+    fn windows_tells_about_a_process() {
+        let this = std::process::id();
+        assert!(imp::snapshot().iter().any(|(pid, _)| *pid == this));
+        assert!(imp::created_at(this).is_some());
+        let record = imp::record(this);
+        let program = std::env::current_exe().unwrap();
+        assert_eq!(std::path::Path::new(&record.name).file_name(), program.file_name());
+        assert_eq!(record.cwd, std::env::current_dir().ok());
+        assert_eq!(record.argv.len(), std::env::args().count(), "{:?}", record.argv);
     }
 
     #[test]

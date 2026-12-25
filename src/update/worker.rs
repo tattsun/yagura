@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::store::Running;
 use super::updater::{Found, Mode, Settled, Updater};
-use super::{Failure, Refusal, Version};
+use super::{Failure, Refusal, Version, log};
 
 /// Yagura starts in peace first.
 const START: Duration = Duration::from_secs(10);
@@ -322,10 +322,6 @@ impl Worker {
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs())
-}
-
-fn log(text: std::fmt::Arguments) {
-    crate::diag::log(format_args!("updates: {text}"));
 }
 
 #[cfg(test)]
