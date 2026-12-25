@@ -55,7 +55,8 @@ Setup 6. The icons come from [`assets/make_icon.py`](assets/make_icon.py).
 
 ## Test
 
-CI runs all of these for a pull request:
+CI runs all of these for a pull request, and the first one on macOS and Windows
+too:
 
 ```sh
 cargo test --locked    # or: mise x -- cargo test --locked
@@ -68,8 +69,13 @@ make check-licenses    # needs `rustup component add rust-src` once
 `check-windows` and `check-macos` work on any OS and need the target once:
 `rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin`.
 
-The tests only run on Linux in CI. If you change something for macOS or Windows,
-please say in the pull request what you tried there, and what you could not.
+The tests cover little of what is special about macOS and Windows, apart from
+[what replacing yagura by a new version needs](tests/system.rs). If you change
+something for one of them, please say in the pull request what you tried there, and
+what you could not.
+
+The signatures in `tests/update` are made by `make.sh` there, with keys that it
+throws away. No private key is ever committed, not even one for tests.
 
 ### By hand
 
@@ -201,3 +207,18 @@ wrong with it, fix it in the next one.
 and Windows. To try that on a branch, start the workflow by hand:
 `gh workflow run release.yml --ref <branch>`. The result is not signed and is only
 kept as an artifact of that run.
+
+### What installed versions count on
+
+yagura does not update itself yet. Once a version that does is out, the versions
+that people have installed decide by the rules that they came with whether they can
+take a new one. If they cannot, everybody has to install it by hand. So from then on,
+these stay as they are:
+
+- **The list of the files of a release**, `yagura-update.txt`: its name and place,
+  its format, and the names of the files in it.
+  [`src/update.rs`](src/update.rs) describes it. A line that is not known is skipped,
+  so there may be new ones.
+- **The keys that sign it.** The app has the public halves of two, and either will
+  do. Replace one at a time, in a release that the other one signs. As long as the
+  app has none, it cannot update itself and says nothing about it.

@@ -1,0 +1,417 @@
+//! What a release says about its files, and whether to believe it.
+//!
+//! yagura does not update itself yet. This is the part that decides, once it does,
+//! whether a file that was downloaded may replace the program. Whoever gets past
+//! it runs code on the computer of everyone who uses yagura.
+//!
+//! A release comes with a small list, signed with a key that only the maintainer
+//! has:
+//!
+//! ```text
+//! yagura update 1
+//! version 0.4.0
+//! yagura-macos.zip 8604635 a8b5f4...
+//! yagura-windows-setup.exe 5590234 42d869...
+//! signature dVGzrW...
+//! ```
+//!
+//! The rows are the name of a file, its size and its SHA-256. What is signed is
+//! everything before the first `signature`, so an attacker cannot
+//!
+//! - offer an old version, which may have a known hole: the version is signed, and
+//!   it has to be newer than the one that runs;
+//! - offer the file for another system: the name is signed too;
+//! - put a list together with other files or another signature;
+//! - use a signature of something else: the first line says what it is.
+//!
+//! What an attacker can still do is to hide that there is a new version. And nothing
+//! here helps against someone who can use the key.
+//!
+//! **This cannot be changed any more once a version that updates itself is out.**
+//! The versions that people have installed read the lists of all later releases, by
+//! the rules that they came with. What is left for later is that lines which are
+//! not known are skipped, and that there may be several signatures, of which one
+//! has to be right. That is for changing keys: see [`KEYS`].
+
+use crate::signature::{PublicKey, Signature, base64};
+
+/// The keys whose signatures count, as PEM: the one that signs the releases, and
+/// a spare one that is kept somewhere else. If the first one is lost or gets into
+/// the wrong hands, the spare one signs the next release, and that release brings
+/// a new spare one. So
+///
+/// - never replace both of them in one release: installed versions could not read
+///   its list, and everybody would have to install it by hand;
+/// - if anybody else may have seen a private key, its public half has to go from here
+///   in the next release. Until then, installed versions still believe it.
+///
+/// As long as there are none, yagura has no updates at all (see [`POSSIBLE`]).
+const KEYS: &[&str] = &[];
+
+/// Whether this yagura could update itself. If not, it must not ask whether it
+/// should, nor look for a new version.
+pub const POSSIBLE: bool = !KEYS.is_empty();
+
+/// The file for this system.
+const FILE: &str = if cfg!(windows) { "yagura-windows-setup.exe" } else { "yagura-macos.zip" };
+
+/// A list is a lot smaller than that. For whoever downloads it, too.
+pub const MAX_LIST: usize = 4096;
+
+/// No release comes near it.
+const MAX_FILE: u64 = 100 << 20;
+
+const FIRST_LINE: &str = "yagura update 1";
+
+const MAX_SIGNATURES: usize = 4;
+
+/// A pre-release comes before the release with the same numbers.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Version {
+    numbers: [u32; 3],
+    release: bool,
+}
+
+impl Version {
+    /// `0.4.0`, or `0.4.0-rc1`.
+    fn new(text: &str) -> Option<Self> {
+        let (numbers, release) = match text.split_once('-') {
+            Some((numbers, _)) => (numbers, false),
+            None => (text, true),
+        };
+        let mut parts = numbers.split('.');
+        let mut number = || {
+            let part = parts.next()?;
+            let plain = matches!(part.len(), 1..=6)
+                && part.bytes().all(|c| c.is_ascii_digit())
+                && (part == "0" || !part.starts_with('0'));
+            plain.then(|| part.parse().ok())?
+        };
+        let numbers = [number()?, number()?, number()?];
+        parts.next().is_none().then_some(Self { numbers, release })
+    }
+}
+
+/// A newer version, and the file with it for this system.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Release {
+    pub version: Version,
+    /// Of the file, in bytes.
+    pub size: u64,
+    sha256: [u8; 32],
+}
+
+impl Release {
+    /// Whether this is the file from the list.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn is(&self, file: &[u8]) -> bool {
+        file.len() as u64 == self.size && crate::signature::sha256(file) == Some(self.sha256)
+    }
+}
+
+/// Why a list is not to be believed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// It does not look like one. That may be the page of a proxy or of a hotel.
+    NoList,
+    /// None of the keys has signed it.
+    Signature,
+    /// It is signed, but this version cannot do anything with it.
+    Contents,
+}
+
+/// Reads the list of the latest release. None if this version is as new.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn read(list: &[u8]) -> Result<Option<Release>, Refusal> {
+    let running = Version::new(env!("CARGO_PKG_VERSION")).ok_or(Refusal::Contents)?;
+    read_as(list, FILE, running, |text, signature| signed_by(KEYS, text, signature))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn signed_by(keys: &[&str], text: &[u8], signature: &Signature) -> bool {
+    let mut keys = keys.iter().filter_map(|key| PublicKey::from_pem(key));
+    keys.any(|key| key.has_signed(text, signature))
+}
+
+/// `genuine` is whether a signature belongs to a text. Nothing in the text counts
+/// before that is clear.
+fn read_as(
+    list: &[u8],
+    file: &str,
+    running: Version,
+    genuine: impl Fn(&[u8], &Signature) -> bool,
+) -> Result<Option<Release>, Refusal> {
+    let (text, signatures) = split(list).ok_or(Refusal::NoList)?;
+    if !signatures.iter().any(|signature| genuine(text.as_bytes(), signature)) {
+        return Err(Refusal::Signature);
+    }
+    let release = parse(text, file).ok_or(Refusal::Contents)?;
+    Ok(Some(release).filter(|release| release.version > running))
+}
+
+/// The part that is signed, and the signatures.
+fn split(list: &[u8]) -> Option<(&str, Vec<Signature>)> {
+    let list = std::str::from_utf8(list).ok().filter(|list| list.len() <= MAX_LIST)?;
+    let end = list.find("\nsignature ")? + 1;
+    let (text, rest) = list.split_at(end);
+    let signature = |line: &str| -> Option<Signature> {
+        base64(line.strip_prefix("signature ")?)?.try_into().ok()
+    };
+    let signatures: Vec<Signature> =
+        rest.strip_suffix('\n')?.split('\n').map(signature).collect::<Option<_>>()?;
+    (signatures.len() <= MAX_SIGNATURES).then_some((text, signatures))
+}
+
+/// Reads the signed part.
+fn parse(text: &str, file: &str) -> Option<Release> {
+    let mut lines = text.strip_suffix('\n')?.split('\n');
+    (lines.next()? == FIRST_LINE).then_some(())?;
+    let version = lines.next()?.strip_prefix("version ")?;
+    let version = Version::new(version).filter(|version| version.release)?;
+    let mut rows = lines.filter_map(|line| line.strip_prefix(file)?.strip_prefix(' '));
+    let (size, sha256) = rows.next()?.split_once(' ')?;
+    if rows.next().is_some() || !size.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let size = size.parse().ok().filter(|size| (1..=MAX_FILE).contains(size))?;
+    Some(Release { version, size, sha256: hash(sha256)? })
+}
+
+fn hash(text: &str) -> Option<[u8; 32]> {
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    if text.len() != 64 {
+        return None;
+    }
+    let bytes = text.as_bytes().chunks(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?));
+    bytes.collect::<Option<Vec<u8>>>()?.try_into().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAC: &str = "yagura-macos.zip";
+    const WINDOWS: &str = "yagura-windows-setup.exe";
+
+    /// See tests/update/make.sh.
+    const BY_1: &str = include_str!("../tests/update/signed-by-1.txt");
+    const TEST_KEYS: [&str; 2] = [
+        include_str!("../tests/update/test-key-1.pub.pem"),
+        include_str!("../tests/update/test-key-2.pub.pem"),
+    ];
+
+    fn version(text: &str) -> Version {
+        Version::new(text).unwrap()
+    }
+
+    /// Reads what is not signed at all, but passes for it.
+    fn read_text(text: &str, file: &str, running: &str) -> Result<Option<Release>, Refusal> {
+        let list = format!("{text}signature {}\n", "A".repeat(512));
+        read_as(list.as_bytes(), file, version(running), |signed, _| {
+            assert_eq!(signed, text.as_bytes());
+            true
+        })
+    }
+
+    #[test]
+    fn the_file_for_this_system_is_found() {
+        let read = |file| {
+            read_as(BY_1.as_bytes(), file, version("0.3.0"), |_, _| true).unwrap().unwrap()
+        };
+        let (mac, windows) = (read(MAC), read(WINDOWS));
+        assert_eq!((mac.version, mac.size), (version("0.4.0"), "for macOS".len() as u64));
+        assert_eq!((windows.version, windows.size), (version("0.4.0"), "for Windows".len() as u64));
+        assert_ne!(mac.sha256, windows.sha256);
+        assert!([MAC, WINDOWS].contains(&FILE));
+    }
+
+    #[test]
+    fn only_a_newer_version_is_an_update() {
+        let newer = |running: &str| {
+            read_as(BY_1.as_bytes(), MAC, version(running), |_, _| true).unwrap().is_some()
+        };
+        for running in ["0.3.0", "0.3.99", "0.4.0-rc1"] {
+            assert!(newer(running), "{running}");
+        }
+        for running in ["0.4.0", "0.4.1-rc1", "0.4.1", "0.10.0", "1.0.0"] {
+            assert!(!newer(running), "{running}");
+        }
+    }
+
+    #[test]
+    fn versions_are_plain() {
+        assert!(Version::new(env!("CARGO_PKG_VERSION")).is_some());
+        assert!(version("0.10.0") > version("0.9.9"));
+        for wrong in [
+            "", "1", "1.2", "1.2.3.4", "01.2.3", "1.2.", "1..3", "+1.2.3", " 1.2.3", "v1.2.3",
+            "1.2.1234567", "1.2.3+4",
+        ] {
+            assert_eq!(Version::new(wrong), None, "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_signed_list_can_still_be_wrong() {
+        let row = |file: &str| format!("{file} 9 {}\n", "0a".repeat(32));
+        let good = format!("{FIRST_LINE}\nversion 0.4.0\n{}{}", row(MAC), row(WINDOWS));
+        let read = |text: &str| read_text(text, MAC, "0.3.0");
+        assert!(matches!(read(&good), Ok(Some(_))));
+        // Something that a later version may add.
+        let more = "version 0.4.0\nsomething new\nyagura-linux.zip ?\n";
+        let more = good.replace("version 0.4.0\n", more);
+        assert_eq!(read(&more), read(&good));
+
+        for wrong in [
+            String::new(),
+            "hello\n".into(),
+            good.replace("update 1", "update 2"),
+            good.replace("version 0.4.0\n", ""),
+            good.replace("0.4.0", "0.4.0-rc1"),
+            good.replace("0.4.0", "newest"),
+            good.replace(&row(MAC), ""),
+            good.replace(MAC, "yagura-macos.zipper"),
+            good.clone() + &row(MAC),
+            good.replace(" 9 ", " 0 "),
+            good.replace(" 9 ", " +9 "),
+            good.replace(" 9 ", " -9 "),
+            good.replace(" 9 ", "  9 "),
+            good.replace(" 9 ", " 5000000000 "),
+            good.replace(" 9 ", " 99999999999999999999999 "),
+            good.replace("0a0a\n", "0a\n"),
+            good.replace("0a0a\n", "0A0A\n"),
+            good.replace("0a0a\n", "0a0a0a\n"),
+            good.replace("0a0a\n", "0a0a \n"),
+            good.replace('\n', "\r\n"),
+        ] {
+            let text = if wrong.is_empty() { "\n" } else { &wrong };
+            assert_eq!(read(text), Err(Refusal::Contents), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_list_is_refused_before_its_signature_is_looked_at() {
+        let read = |list: &[u8]| {
+            read_as(list, MAC, version("0.3.0"), |_, _| panic!("asked for a signature"))
+        };
+        let (text, signature) = BY_1.split_at(BY_1.find("signature ").unwrap());
+        for wrong in [
+            "",
+            "\n",
+            "<!DOCTYPE html>\n<title>Sign in to the network</title>\n",
+            text,
+            signature,
+            BY_1.trim_end(),
+            &format!("{BY_1}\n"),
+            &format!("{BY_1}{MAC} 9 {}\n", "0a".repeat(32)),
+            &BY_1.replace("signature ", "signature  "),
+            &format!("{text}signature \n"),
+            &format!("{text}signature AAAA\n"),
+            &format!("{text}{}", signature.repeat(MAX_SIGNATURES + 1)),
+            &format!("{text}{}{signature}", "a line\n".repeat(MAX_LIST / 7)),
+            &BY_1.replace('\n', "\r\n"),
+        ] {
+            assert_eq!(read(wrong.as_bytes()), Err(Refusal::NoList), "{wrong}");
+        }
+        assert_eq!(read(b"\xff\nsignature AAAA\n"), Err(Refusal::NoList));
+    }
+
+    /// None, or two that work, so that one of them can be replaced.
+    #[test]
+    fn there_is_a_spare_key() {
+        assert_eq!(POSSIBLE, !KEYS.is_empty());
+        assert!(matches!(KEYS.len(), 0 | 2));
+        for key in KEYS {
+            assert!(PublicKey::from_pem(key).is_some());
+            assert_eq!(KEYS.iter().filter(|other| *other == key).count(), 1);
+            assert!(!TEST_KEYS.contains(key));
+        }
+    }
+
+    /// What macOS and Windows think of what `openssl` has signed. Both run this in CI.
+    #[cfg(any(windows, target_os = "macos"))]
+    mod real {
+        use super::*;
+
+        const BY_2: &str = include_str!("../tests/update/signed-by-2.txt");
+        const BY_A_STRANGER: &str = include_str!("../tests/update/signed-by-stranger.txt");
+        const NOT_A_LIST: &str = include_str!("../tests/update/not-a-list.txt");
+
+        fn read(list: &str, keys: &[&str]) -> Result<Option<Release>, Refusal> {
+            read_as(list.as_bytes(), FILE, version("0.3.0"), |text, signature| {
+                signed_by(keys, text, signature)
+            })
+        }
+
+        #[test]
+        fn lists_from_the_maintainer_are_believed() {
+            let release = read(BY_1, &TEST_KEYS).unwrap().unwrap();
+            assert_eq!(release.version, version("0.4.0"));
+            assert_eq!(read(BY_1, &TEST_KEYS[..1]), read(BY_1, &TEST_KEYS));
+            // The spare key does as well, also next to a signature that is not known.
+            assert_eq!(read(BY_2, &TEST_KEYS), Ok(Some(release.clone())));
+            let signature = |list: &str| list[list.find("signature ").unwrap()..].to_string();
+            let both = BY_A_STRANGER.to_string() + &signature(BY_2);
+            assert_eq!(read(&both, &TEST_KEYS), Ok(Some(release.clone())));
+
+            let file: &[u8] = if cfg!(windows) { b"for Windows" } else { b"for macOS" };
+            assert!(release.is(file));
+            let other = file.to_ascii_uppercase();
+            for wrong in [&b""[..], &file[1..], &[file, b"\n"].concat(), &other] {
+                assert!(!release.is(wrong));
+            }
+        }
+
+        #[test]
+        fn everything_else_is_refused() {
+            assert_eq!(read(NOT_A_LIST, &TEST_KEYS), Err(Refusal::Contents));
+
+            let (text, signature) = BY_1.split_at(BY_1.find("signature ").unwrap());
+            let other_signature = &NOT_A_LIST[NOT_A_LIST.find("signature ").unwrap()..];
+            // The rows as if each file were the one for the other system.
+            let swapped = BY_1.replace(MAC, "?").replace(WINDOWS, MAC).replace('?', WINDOWS);
+            for wrong in [
+                BY_A_STRANGER.to_string(),
+                BY_1.replace("0.4.0", "0.5.0"),
+                BY_1.replace("0.4.0", "0.2.0"),
+                BY_1.replacen(" 9 ", " 8 ", 1),
+                BY_1.replace(" 11 ", " 12 "),
+                swapped,
+                format!("{text}{other_signature}"),
+                format!("{text}\n{signature}"),
+                format!("{text}signature {}\n", "A".repeat(512)),
+            ] {
+                assert_ne!(wrong, BY_1);
+                assert_eq!(read(&wrong, &TEST_KEYS), Err(Refusal::Signature), "{wrong}");
+            }
+            // Signed by a key that does not count, or no longer.
+            assert_eq!(read(BY_1, &TEST_KEYS[1..]), Err(Refusal::Signature));
+            assert_eq!(read(BY_1, &[]), Err(Refusal::Signature));
+            // As it is now: nobody has a key, so nothing is believed.
+            if !POSSIBLE {
+                assert_eq!(super::super::read(BY_1.as_bytes()), Err(Refusal::Signature));
+            }
+        }
+
+        /// Every single bit of the signature and of the text counts.
+        #[test]
+        fn no_bit_can_change() {
+            let (text, signatures) = split(BY_1.as_bytes()).unwrap();
+            let key = PublicKey::from_pem(TEST_KEYS[0]).unwrap();
+            assert!(key.has_signed(text.as_bytes(), &signatures[0]));
+            for at in 0..signatures[0].len() * 8 {
+                let mut signature = signatures[0];
+                signature[at / 8] ^= 1 << (at % 8);
+                assert!(!key.has_signed(text.as_bytes(), &signature), "bit {at} of the signature");
+            }
+            for at in 0..text.len() * 8 {
+                let mut text = text.as_bytes().to_vec();
+                text[at / 8] ^= 1 << (at % 8);
+                assert!(!key.has_signed(&text, &signatures[0]), "bit {at} of the text");
+            }
+        }
+    }
+}

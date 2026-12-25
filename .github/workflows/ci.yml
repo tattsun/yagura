@@ -3,9 +3,11 @@ name: CI
 # Checks for pull requests. They run code from forks too, so there are no secrets
 # and only read access. Do not turn this into pull_request_target, which has
 # secrets and write access.
-# macOS and Windows are only cross-checked from Linux (to keep it quick).
-# --all-targets covers the program and the tests (--tests would leave out the
-# program itself).
+# `test` runs the tests on Linux and says quickly whether yagura still compiles for
+# macOS and Windows. --all-targets covers the program and the tests (--tests would
+# leave out the program itself). `system` runs the tests on macOS and Windows too:
+# checking the signature of an update, and replacing a program that runs, are up to
+# the system there.
 
 on:
   pull_request:
@@ -40,3 +42,31 @@ jobs:
 
       - name: Check (macOS)
         run: cargo check --locked --all-targets --target aarch64-apple-darwin
+
+  system:
+    name: system (${{ matrix.os }})
+    strategy:
+      # What works on one says nothing about the other.
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: ./scripts/ci-install-rust.sh ${{ matrix.target }}
+
+      # Without a target, .cargo/config.toml would be used for build scripts as well.
+      - name: Test
+        run: cargo test --locked --no-fail-fast --target ${{ matrix.target }}
