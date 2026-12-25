@@ -4,12 +4,16 @@
 ;   ISCC windows\yagura.iss   ->  dist\yagura-windows-setup.exe
 ;
 ; The version comes from the exe's version resource, which build.rs fills in
-; from Cargo.toml.
+; from Cargo.toml. The tests (test-installer.ps1) build one with a debug yagura.exe:
+; /DProfile=debug.
 
-#define Exe AddBackslash(SourcePath) + "..\target\x86_64-pc-windows-msvc\release\yagura.exe"
+#ifndef Profile
+  #define Profile "release"
+#endif
+#define Exe AddBackslash(SourcePath) + "..\target\x86_64-pc-windows-msvc\" + Profile + "\yagura.exe"
 #define AppVersion GetStringFileInfo(Exe, "ProductVersion")
 #if AppVersion == ""
-  #error target\x86_64-pc-windows-msvc\release\yagura.exe is missing or has no version resource
+  #error yagura.exe is missing in target\x86_64-pc-windows-msvc, or has no version resource
 #endif
 
 [Setup]
@@ -28,8 +32,8 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ; Inno Setup 6.7+ turns on Windows' RedirectionGuard for Setup's own process,
 ; and a non-elevated Setup passes it on to the yagura it launches at the end
-; ([Run] below; postinstall/runasoriginaluser do not help when Setup was never
-; elevated). That yagura and every shell under it would then refuse to follow
+; ([Run] and /RELAUNCH=1 below; postinstall/runasoriginaluser do not help when
+; Setup was never elevated). That yagura and every shell under it would then refuse to follow
 ; junctions the user made. A shell that is reached through one, such as one that
 ; a package manager installed, would fail to start ("untrusted mount point")
 ; until yagura is restarted from the Start menu.
@@ -72,3 +76,59 @@ Name: "{autodesktop}\yagura"; Filename: "{app}\yagura.exe"; WorkingDir: "%USERPR
 
 [Run]
 Filename: "{app}\yagura.exe"; WorkingDir: "{%USERPROFILE}"; Description: "{cm:LaunchProgram,yagura}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+{ Two parameters for a yagura that updates itself: it starts the installer of the new
+  version, ends, and leaves the rest to it. Without them, nothing here does anything.
+
+  /UPDATE=1    Waits until yagura.exe is not in use any more. If it still is after 30
+               seconds, Setup changes nothing and ends with exit code 7.
+  /RELAUNCH=1  In the end, starts the yagura.exe in the folder that /DIR says. Also if
+               Setup has failed, with the old one then: somebody who has asked for a
+               restart gets a yagura back in any case.
+
+  The versions that people have installed call the installers of all later ones like
+  this. So once a version that updates itself is out, what these two mean cannot
+  change any more. }
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe: String;
+  Attempt: Integer;
+  Stream: TFileStream;
+begin
+  Result := '';
+  if ExpandConstant('{param:UPDATE|0}') <> '1' then
+    exit;
+  Exe := ExpandConstant('{app}\yagura.exe');
+  for Attempt := 1 to 60 do begin
+    { It is missing if the power went off while an earlier one was replacing it. }
+    if not FileExists(Exe) then
+      exit;
+    try
+      { Windows does not let anybody write to a program that runs. }
+      Stream := TFileStream.Create(Exe, fmOpenReadWrite or fmShareExclusive);
+      Stream.Free;
+      exit;
+    except
+      Sleep(500);
+    end;
+  end;
+  { Only for the log: an update shows no messages. }
+  Result := 'yagura.exe is still in use.';
+end;
+
+procedure DeinitializeSetup;
+var
+  Dir: String;
+  Error: Integer;
+begin
+  if ExpandConstant('{param:RELAUNCH|0}') <> '1' then
+    exit;
+  Dir := ExpandConstant('{param:DIR}');
+  if Dir = '' then
+    exit;
+  if not Exec(AddBackslash(Dir) + 'yagura.exe', '', ExpandConstant('{%USERPROFILE}'),
+              SW_SHOWNORMAL, ewNoWait, Error) then
+    Log('Could not start yagura again: ' + SysErrorMessage(Error));
+end;

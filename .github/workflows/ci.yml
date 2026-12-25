@@ -70,3 +70,10 @@ jobs:
       # Without a target, .cargo/config.toml would be used for build scripts as well.
       - name: Test
         run: cargo test --locked --no-fail-fast --target ${{ matrix.target }}
+
+      # With the debug yagura.exe from the step before, and the Inno Setup 6 that the
+      # runner comes with, as in release.yml.
+      - name: Test the installer
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: ./windows/test-installer.ps1
