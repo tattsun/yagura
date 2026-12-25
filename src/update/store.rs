@@ -16,12 +16,17 @@
 //! The locks are those of the system, so they are gone with the process, however it
 //! ended. Nothing in here is trusted because it is here: before a file is used, it is
 //! compared with the list again, and the list with its signature.
+//!
+//! On Windows, all of it goes away when the user uninstalls yagura (windows/yagura.iss).
 
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use super::Version;
+
+/// The name of the folder, next to what else yagura writes down.
+pub const FOLDER: &str = "updates";
 
 /// What yagura remembers. In the file it is a line for each, a word and what
 /// belongs to it. What is not there or makes no sense is as at the beginning.

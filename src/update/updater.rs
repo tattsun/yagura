@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use super::fetch::Server;
 use super::install::{self, Install, Outcome};
-use super::store::{Running, Store};
+use super::store::{self, Running, Store};
 use super::{
     FILE, KEYS, MAX_LIST, Refusal, Release, Version, keys_in, possible, read_as, signed_by,
 };
@@ -141,7 +141,7 @@ impl Updater {
         if !possible() {
             return None;
         }
-        let store = Store::open(crate::project_colors::directory()?.join("updates")).ok()?;
+        let store = Store::open(crate::project_colors::directory()?.join(store::FOLDER)).ok()?;
         Some(Self {
             installed: install::find(&store),
             store,

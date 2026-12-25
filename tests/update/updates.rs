@@ -515,6 +515,13 @@ fn a_yagura_that_cannot_be_replaced_only_says_that_there_is_a_new_version() {
 }
 
 #[test]
+fn the_uninstaller_knows_the_folder() {
+    let installer = include_str!("../../windows/yagura.iss");
+    let folder = format!(r#"Name: "{{localappdata}}\yagura\{}""#, store::FOLDER);
+    assert_eq!(installer.matches(&folder).count(), 1);
+}
+
+#[test]
 fn what_is_remembered_comes_back() {
     let place = Place::new();
     let store = Store::open(place.folder.join("state/updates")).unwrap();

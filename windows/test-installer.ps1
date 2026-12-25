@@ -27,6 +27,20 @@ function Check($what, $ok) {
     "  ok: $what"
 }
 
+# What yagura has written down for the user (src/update/store.rs, src/project_colors.rs),
+# with a new version that waits, and the settings.
+$data = "$env:LOCALAPPDATA\yagura"
+$updates = 'state', 'running', 'install.log', 'ready\yagura-update.txt',
+    'ready\yagura-windows-setup.exe' | ForEach-Object { "$data\updates\$_" }
+$others = "$data\project-colors", "$env:USERPROFILE\.config\yagura\yagura.toml"
+foreach ($file in $updates + $others) {
+    if (-not (Test-Path $file)) { New-Item $file -Force -Value "# made up`n" | Out-Null }
+}
+function Get-Hashes($files) {
+    ($files | ForEach-Object { (Get-FileHash $_ -ErrorAction Ignore).Hash }) -join ' '
+}
+$kept = Get-Hashes $updates
+
 # What is installed before an update: something at the end of the file makes it another
 # one, and it still runs.
 function Set-Old {
@@ -58,6 +72,7 @@ function Start-Setup($name, $more) {
 function Wait-Setup($process) {
     if (-not $process.WaitForExit(90000)) { $process.Kill($true); throw 'Setup does not end' }
     $script:seconds = ((Get-Date) - $start).TotalSeconds
+    if ((Get-Hashes $updates) -ne $kept) { throw 'Setup has changed what is kept for updates' }
     $process.ExitCode
 }
 function Invoke-Setup($name, $more) { Wait-Setup (Start-Setup $name $more) }
@@ -127,10 +142,15 @@ try {
         --ignored --nocapture the_installer_takes_over | Tee-Object -Variable lines
     Check 'yagura hands over to it' (($LASTEXITCODE -eq 0) -and ($lines -match 'ok\. 1 passed'))
     Stop-Yagura
+    Check 'what is kept for updates is still there' ((Get-Hashes $updates) -eq $kept)
 
+    # Of what yagura has written down, only that goes away with it.
+    $before = Get-Hashes $others
     $process = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -PassThru
     $process.WaitForExit()
     Check 'it is gone' (($process.ExitCode -eq 0) -and -not (Test-Path $exe))
+    Check 'the settings and the colors are still there' ((Get-Hashes $others) -eq $before)
+    Check 'what was kept for updates is gone' (-not (Test-Path "$data\updates"))
 } catch {
     Get-ChildItem "$work\*.log" | ForEach-Object { "--- $($_.Name)"; Get-Content $_ | Select-Object -Last 30 }
     throw
