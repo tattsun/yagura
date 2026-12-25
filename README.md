@@ -136,7 +136,8 @@ What you should know:
   anything is not right, the version you have stays, and yagura tells you.
 - yagura only tells you about a new version where it cannot install one: on macOS, if
   you cannot write to the folder it is in, or have not moved it out of the one you
-  downloaded it to; on Windows, if it is installed for all users.
+  downloaded it to; on Windows, if it is installed for all users, or if you run it as
+  administrator. [The log](#when-something-goes-wrong) says why.
 - With several yaguras open, the last one you quit installs it.
 - A [test build](#test-builds) is never offered, but one that you installed yourself
   gets the next release.
@@ -345,7 +346,8 @@ another pane and come back.
 ## When something goes wrong
 
 The log has the graphics card in use, the settings file that was read and mistakes
-in it, drawing errors, shells that did not start, updates that failed, and crashes:
+in it, drawing errors, shells that did not start, updates that failed or that yagura
+cannot install, and crashes:
 
 | | |
 |---|---|

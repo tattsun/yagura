@@ -95,6 +95,10 @@ fn keys_in(file: &str) -> Vec<&str> {
     parts.filter_map(|part| Some(&part[part.find("-----BEGIN PUBLIC KEY-----")?..])).collect()
 }
 
+fn log(text: std::fmt::Arguments) {
+    crate::diag::log(format_args!("updates: {text}"));
+}
+
 /// The file for this system.
 const FILE: &str = if cfg!(windows) { "yagura-windows-setup.exe" } else { "yagura-macos.zip" };
 
