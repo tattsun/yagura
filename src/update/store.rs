@@ -19,7 +19,7 @@
 //!
 //! On Windows, all of it goes away when the user uninstalls yagura (windows/yagura.iss).
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -120,13 +120,7 @@ pub struct Unfinished(PathBuf);
 
 impl Store {
     pub fn open(folder: PathBuf) -> io::Result<Self> {
-        if let Some(parent) = folder.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match private_folder(&folder) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => check_private(&folder)?,
-            result => result?,
-        }
+        open_private(&folder)?;
         Ok(Self { folder })
     }
 
@@ -228,6 +222,19 @@ impl Drop for Unfinished {
     }
 }
 
+impl Lock {
+    /// Takes the lock of a file, which is made if there is none. None: another process
+    /// has it.
+    pub fn take(path: &Path) -> io::Result<Option<Self>> {
+        let file = File::options().read(true).write(true).create(true).truncate(false).open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
 impl Drop for Lock {
     /// Closing the file would not do: a process that is just being started has it open
     /// for a moment too, and the lock is only gone when all have closed it.
@@ -257,6 +264,18 @@ impl Running {
     pub fn alone(self) -> Option<Lock> {
         let _ = self.0.0.unlock();
         self.0.0.try_lock().is_ok().then_some(self.0)
+    }
+}
+
+/// Makes a folder that only the user can get into, with those above it. If it is there
+/// already, it has to be such a one.
+pub fn open_private(folder: &Path) -> io::Result<()> {
+    if let Some(parent) = folder.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match private_folder(folder) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => check_private(folder),
+        result => result,
     }
 }
 

@@ -29,6 +29,7 @@ mod pane;
 mod prefix;
 mod procinfo;
 mod project_colors;
+mod restore;
 mod shell;
 mod shortcuts;
 mod sidebar;
@@ -91,7 +92,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 use agent::{Question, State};
 use canvas::{Hit, Picture};
 use color::{Palette, Rgb};
-use config::{Config, Loaded, Message};
+use config::{Config, Loaded, Message, StartupCfg};
 use config_watch::{ConfigWatcher, Outcome, Watch};
 use copy_mode::{Command, CopyMode};
 use drag::{Drag, Held};
@@ -103,6 +104,7 @@ use news::{Corner, Deed};
 use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
 use prefix::{Action, Prefix, Press};
 use project_colors::ProjectColors;
+use restore::{Ended, Keeper, Last};
 use shell::Profile;
 use shortcuts::{Os, Shortcut};
 use status::{Says, Word};
@@ -272,6 +274,15 @@ struct Project {
 }
 
 impl Project {
+    /// Of a shell that has not yet said where it is.
+    fn unknown(fs: shell::Fs) -> Self {
+        Self { root: PathBuf::from("-"), fs }
+    }
+
+    fn is_known(&self) -> bool {
+        self.root != Path::new("-")
+    }
+
     fn name(&self) -> String {
         project_name(&self.root)
     }
@@ -322,9 +333,19 @@ const ARRIVED: Duration = Duration::from_millis(1500);
 
 impl Seen {
     fn new(fs: shell::Fs) -> Self {
-        let project = Project { root: PathBuf::from("-"), fs };
+        let project = Project::unknown(fs);
         let (program, shell, cwd, part) = (None, None, None, None);
         Self { program, shell, cwd, project, color: 0, part, elsewhere: None }
+    }
+
+    /// Of a shell that starts in this place of a project where it has been before. If it
+    /// turns out to be somewhere else, it goes there like any other.
+    fn again(project: &Project, place: Option<&Path>, fs: shell::Fs) -> Self {
+        let mut seen = Self::new(fs);
+        if project.is_known() && place.is_some_and(|place| place.starts_with(&project.root)) {
+            seen.project = project.clone();
+        }
+        seen
     }
 
     /// This program runs now, or a shell if there is none. `name` asks the system what
@@ -361,8 +382,8 @@ impl Seen {
             self.elsewhere = (project != self.project).then_some((project, is_repository, from));
         }
         self.cwd = cwd;
-        let nowhere = self.project.root == Path::new("-");
-        let arrived = self.elsewhere.take_if(|(_, _, from)| nowhere || now >= *from);
+        let known = self.project.is_known();
+        let arrived = self.elsewhere.take_if(|(_, _, from)| !known || now >= *from);
         let changed = arrived.map(|(project, is_repository, _)| {
             self.project = project;
             is_repository
@@ -415,6 +436,9 @@ struct Pane {
     /// Since when there has been nothing but a shell at its prompt.
     bare_since: Option<Instant>,
     seen: Seen,
+    /// The last directory it was known to be in. That is not always the one now: a
+    /// program that runs as another user does not say it.
+    place: Option<PathBuf>,
     /// Shell profile this pane was started with, so splits and cwd
     /// inheritance stay within the same kind of shell.
     profile: Arc<Profile>,
@@ -433,6 +457,34 @@ impl Pane {
         colors: &mut ProjectColors,
     ) -> Self {
         let seen = Seen::new(profile.fs());
+        Self::seen_as(seen, None, id, session, profile, colors)
+    }
+
+    /// One that was open the last time, in this place of that project.
+    fn brought_back(
+        project: &Project,
+        place: Option<PathBuf>,
+        id: u64,
+        session: TermSession,
+        profile: Arc<Profile>,
+        colors: &mut ProjectColors,
+    ) -> Self {
+        let mut seen = Seen::again(project, place.as_deref(), profile.fs());
+        if seen.project.is_known() {
+            // Whether it is a repository only matters for one that has no color yet.
+            seen.color = project.color(colors, false);
+        }
+        Self::seen_as(seen, place, id, session, profile, colors)
+    }
+
+    fn seen_as(
+        seen: Seen,
+        place: Option<PathBuf>,
+        id: u64,
+        session: TermSession,
+        profile: Arc<Profile>,
+        colors: &mut ProjectColors,
+    ) -> Self {
         let mut pane = Self {
             id,
             session,
@@ -456,6 +508,7 @@ impl Pane {
             ran: None,
             bare_since: None,
             seen,
+            place,
             cursor: CursorDamper::default(),
             mouse: MouseRequest::default(),
         };
@@ -470,6 +523,9 @@ impl Pane {
         let repository = |cwd: &Path| procinfo::git_root(pid, cwd);
         if let Some(is_repository) = self.seen.is_in(cwd, Instant::now(), repository) {
             self.seen.color = self.seen.project.color(colors, is_repository);
+        }
+        if self.seen.cwd.is_some() && self.seen.cwd != self.place {
+            self.place = self.seen.cwd.clone();
         }
         self.seen.runs(program, || procinfo::name_of(pid));
         if self.seen.program.is_some() {
@@ -632,7 +688,7 @@ impl Pane {
     /// else the foreground program's name (htop, vim, ...), else the shell's
     /// live cwd basename.
     fn display_title(&self) -> String {
-        let Seen { program, cwd, .. } = &self.seen;
+        let Seen { program, .. } = &self.seen;
         if let Some(title) = self.osc_title.get(program.is_some()) {
             return self.without_mark(title).to_string();
         }
@@ -640,7 +696,7 @@ impl Pane {
         program
             .clone()
             .or_else(|| {
-                cwd.as_ref().map(|p| match p.file_name() {
+                self.place.as_ref().map(|p| match p.file_name() {
                     Some(name) => name.to_string_lossy().into_owned(),
                     None => p.to_string_lossy().into_owned(), // e.g. "/"
                 })
@@ -754,7 +810,8 @@ impl Tab {
     /// The project that all of its panes have left for another one, if they have.
     fn new_project(&self) -> Option<&Project> {
         let left = self.panes.iter().all(|pane| pane.seen.project != self.project);
-        left.then(|| &self.focused().seen.project)
+        // A shell that has not said yet where it is may well be where the tab is.
+        left.then(|| &self.focused().seen.project).filter(|project| project.is_known())
     }
 
     /// The color of its project.
@@ -916,6 +973,15 @@ struct WinState {
     corner: Option<Corner>,
     /// Yagura ends to start again.
     restarts: bool,
+    /// Writes down what is open, for the next time.
+    keeper: Keeper,
+    /// What was open when the user closed the window. After that, the shells end one by
+    /// one.
+    parting: Option<restore::Open>,
+    /// The last shell has ended without the user having anything to do with it.
+    died: bool,
+    /// When the user last typed or pasted something.
+    typed_at: Option<Instant>,
     /// Whether the input method may take keys, as last told to the window.
     ime_allowed: bool,
     config_watcher: Option<ConfigWatcher>,
@@ -1347,6 +1413,17 @@ impl WinState {
             .map(|t| t.focused())
             .filter(|pane| shell::current(&pane.profile) == *profile)
             .and_then(|pane| pane.session.cwd_of(pane.session.foreground_pid()));
+        self.start_session(proxy, pane_id, rect, profile, cwd)
+    }
+
+    fn start_session(
+        &self,
+        proxy: &EventLoopProxy<UserEvent>,
+        pane_id: u64,
+        rect: Rect,
+        profile: &Profile,
+        cwd: Option<PathBuf>,
+    ) -> error::Result<TermSession> {
         let (cols, rows) = self.dims_of(rect);
         TermSession::new(
             proxy.clone(),
@@ -1413,6 +1490,118 @@ impl WinState {
                 error::chain(&*err)
             )),
         }
+    }
+
+    /// What there is to bring back the next time, if nothing changes.
+    fn open_now(&self) -> restore::Open {
+        let tabs = self.tabs.iter().map(|tab| {
+            let leaves = tab.layout.leaves();
+            let panes = leaves.iter().filter_map(|id| tab.pane(*id)).map(|pane| restore::Pane {
+                folder: pane.place.clone(),
+                shell: pane.profile.mark(),
+            });
+            restore::Tab {
+                name: tab.name.clone(),
+                project: tab.project.is_known().then(|| tab.project.root.clone()),
+                layout: tab.layout.clone().with_panes((0..leaves.len() as u64).collect()),
+                focus: leaves.iter().position(|id| *id == tab.active_pane).unwrap_or(0),
+                panes: panes.collect(),
+            }
+        });
+        restore::Open { tabs: tabs.collect(), active: self.active }
+    }
+
+    /// Open what was open the last time. Only shells are started, whatever ran there.
+    fn bring_back(&mut self, proxy: &EventLoopProxy<UserEvent>, mut open: restore::Open) {
+        let begin = Instant::now();
+        // One that is no longer in the list. A folder may mean something else to another
+        // shell, so that starts in its home.
+        let is_gone = |pane: &restore::Pane| {
+            pane.shell.as_ref().is_some_and(|mark| shell::marked(mark).is_none())
+        };
+        let shell_of = |pane: &restore::Pane| {
+            let same = pane.shell.as_ref().and_then(shell::marked);
+            same.unwrap_or_else(shell::default_profile)
+        };
+        for tab in &mut open.tabs {
+            tab.project.take_if(|_| tab.panes.first().is_some_and(is_gone));
+            for pane in tab.panes.iter_mut().filter(|pane| is_gone(pane)) {
+                pane.folder = None;
+            }
+        }
+        let on_host = |pane: &restore::Pane| shell_of(pane).fs() == shell::Fs::Host;
+        let gone =
+            open.leave_gone_folders(std::env::home_dir().as_deref(), on_host, restore::there);
+        if gone > 0 {
+            // It takes some of the room for the panes.
+            self.notice.push(Message::FoldersGone(gone));
+        }
+
+        let area = self.content_rect();
+        let count = open.tabs.iter().map(|tab| tab.panes.len()).sum::<usize>();
+        let mut started = 0;
+        let mut selected = None;
+        for (index, tab) in open.tabs.into_iter().enumerate() {
+            let tab_id = self.next_id;
+            self.next_id += 1 + tab.panes.len() as u64;
+            let ids: Vec<u64> = (tab_id + 1..self.next_id).collect();
+            let mut layout = tab.layout.with_panes(ids.clone());
+            let (parts, _) = layout.pane_rects(area);
+            let fs = tab.panes.first().map_or(shell::Fs::Host, |pane| shell_of(pane).fs());
+            let project = match tab.project {
+                Some(root) => Project { root, fs },
+                None => Project::unknown(fs),
+            };
+            let mut panes = Vec::new();
+            for ((id, part), pane) in parts.into_iter().zip(tab.panes) {
+                let (profile, folder) = (shell_of(&pane), pane.folder);
+                match self.start_session(proxy, id, part, &profile, folder.clone()) {
+                    Ok(session) => {
+                        let colors = &mut self.project_colors;
+                        let pane =
+                            Pane::brought_back(&project, folder, id, session, profile, colors);
+                        panes.push(pane);
+                    }
+                    Err(err) => {
+                        diag::log(format!(
+                            "failed to bring back a pane running {}: {}",
+                            profile.name,
+                            error::chain(&*err)
+                        ));
+                        layout.remove(id);
+                    }
+                }
+            }
+            started += panes.len();
+            let Some(first) = panes.first().map(|pane| pane.id) else { continue };
+            let focus = ids.get(tab.focus).filter(|id| panes.iter().any(|pane| pane.id == **id));
+            if index == open.active {
+                selected = Some(tab_id);
+            }
+            // That is where it was.
+            let at = order::place_of_new(&self.projects(), &&project);
+            let tab = Tab {
+                id: tab_id,
+                project,
+                layout,
+                active_pane: focus.copied().unwrap_or(first),
+                panes,
+                recent_panes: Recent::default(),
+                zoomed: false,
+                arrangement: None,
+                name: tab.name,
+            };
+            self.tabs.insert(at, tab);
+        }
+        self.active = self.tabs.iter().position(|tab| Some(tab.id) == selected).unwrap_or(0);
+        if started < count {
+            self.resize_sessions();
+        }
+        diag::log(format!(
+            "restore: {} tabs, {started} of {count} panes, {gone} folders gone, {} ms",
+            self.tabs.len(),
+            begin.elapsed().as_millis(),
+        ));
     }
 
     /// Split the focused pane of the active tab; the new pane gets focus.
@@ -1748,6 +1937,7 @@ impl WinState {
                 .is_some_and(|index| self.close_pane(index, pane_id)),
             CloseTarget::Window | CloseTarget::Restart => {
                 self.restarts = matches!(target, CloseTarget::Restart);
+                self.parting = Some(self.open_now());
                 for tab in &self.tabs {
                     for pane in &tab.panes {
                         pane.session.shutdown();
@@ -2002,7 +2192,9 @@ impl WinState {
         // The list may be somewhere else, and the panes smaller or larger.
         self.picture.forget_tabs();
         self.unaim();
-        self.notice = loaded.problems;
+        self.notice.retain(|message| matches!(message, Message::FoldersGone(_)));
+        self.notice.splice(..0, loaded.problems);
+        self.keeper.set(loaded.config.as_ref().map(|config| config.startup.restore));
         if let Some(corner) = &self.corner {
             corner.updates.set(update_setting(loaded.config.as_ref()));
         }
@@ -2060,6 +2252,8 @@ impl WinState {
 struct App {
     proxy: EventLoopProxy<UserEvent>,
     win: Option<WinState>,
+    /// The user does not want back what was open the last time.
+    afresh: bool,
 }
 
 fn main() -> std::process::ExitCode {
@@ -2087,7 +2281,8 @@ fn main() -> std::process::ExitCode {
 fn run() -> Result<(), winit::error::EventLoopError> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
-    event_loop.run_app(&mut App { proxy, win: None })
+    let afresh = std::env::args_os().skip(1).any(|arg| arg == "--new");
+    event_loop.run_app(&mut App { proxy, win: None, afresh })
 }
 
 /// Reads the settings file and makes the list of shells it asks for.
@@ -2603,6 +2798,7 @@ fn paste(ws: &mut WinState) {
     session.scroll_to_bottom();
     session.write(paste_bytes(&text, bracketed));
     ws.tabs[ws.active].focused_mut().typed(false);
+    ws.typed_at = Some(Instant::now());
     ws.window.request_redraw();
 }
 
@@ -2873,6 +3069,7 @@ fn type_bytes(ws: &mut WinState, bytes: Vec<u8>) {
     let enter = bytes == b"\r";
     session.write(bytes);
     ws.tabs[ws.active].focused_mut().typed(enter);
+    ws.typed_at = Some(Instant::now());
     ws.window.request_redraw();
 }
 
@@ -2884,6 +3081,7 @@ impl ApplicationHandler<UserEvent> for App {
         let mut notice = Vec::new();
         let mut config = None;
         let mut updates = Setting::Open;
+        let mut restore = Some(StartupCfg::default().restore);
         let config_watcher = Config::path().and_then(|path| {
             // Before reading the file, so that no change falls in between.
             let mut watch = Watch::new(path.clone());
@@ -2895,6 +3093,7 @@ impl ApplicationHandler<UserEvent> for App {
             });
             notice = loaded.problems;
             updates = update_setting(loaded.config.as_ref());
+            restore = loaded.config.as_ref().map(|config| config.startup.restore);
             config = loaded.config;
             watch_config(watch, path, told, self.proxy.clone())
         });
@@ -2975,6 +3174,10 @@ impl ApplicationHandler<UserEvent> for App {
             key_list: None,
             corner: None,
             restarts: false,
+            keeper: Keeper::default(),
+            parting: None,
+            died: false,
+            typed_at: None,
             ime_allowed: true,
             config_watcher,
             notice,
@@ -3015,9 +3218,18 @@ impl ApplicationHandler<UserEvent> for App {
             wakeups: 0,
             stats_since: Instant::now(),
         };
-        ws.new_tab(&self.proxy, shell::default_profile());
+        // Not before now: if there is no window, nothing is wrong with what was open.
+        let (keeper, open) = Keeper::start(restore, self.afresh);
+        ws.keeper = keeper;
+        if let Some(open) = open {
+            ws.bring_back(&self.proxy, open);
+        }
+        if ws.tabs.is_empty() {
+            ws.new_tab(&self.proxy, shell::default_profile());
+        }
         if ws.tabs.is_empty() {
             diag::log("could not spawn a shell, exiting");
+            ws.keeper.end(Last::AsItWas);
             event_loop.exit();
             return;
         }
@@ -3031,11 +3243,20 @@ impl ApplicationHandler<UserEvent> for App {
 
     /// The last that yagura gets to do, also when macOS ends it.
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        let Some(ws) = &self.win else { return };
+        let Some(ws) = &mut self.win else { return };
+        // It can take a moment, and there is nothing left to see.
+        ws.window.set_visible(false);
+        let ended = if ws.restarts { Ended::Restart } else { Ended::Quit };
+        ws.keeper.end(match ws.parting.take() {
+            Some(open) => Last::Open(open, ended),
+            None if !ws.tabs.is_empty() => Last::Open(ws.open_now(), ended),
+            None if ws.died => Last::AsItWas,
+            None => Last::Nothing,
+        });
         ws.toasts.end();
+        // The yagura that takes this one's place may start in here, and brings back what
+        // has just been written down.
         if let Some(corner) = &ws.corner {
-            // It can take a moment, and there is nothing left to see.
-            ws.window.set_visible(false);
             corner.updates.finish(ws.restarts);
         }
     }
@@ -3137,6 +3358,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             TermEvent::Exit | TermEvent::ChildExit(_) => {
                 if ws.close_pane(index, pane_id) {
+                    // When the system shuts down, the shells may end before yagura does.
+                    // Then nobody has typed `exit`, and the tabs are still wanted.
+                    const JUST_NOW: Duration = Duration::from_secs(3);
+                    ws.died = ws.typed_at.is_none_or(|at| at.elapsed() > JUST_NOW);
                     event_loop.exit();
                 }
             }
@@ -3862,6 +4087,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // The focus may have gone to a pane in copy mode, or left one.
         ws.sync_ime();
+        if ws.keeper.wants_to_see(now) {
+            let open = ws.open_now();
+            ws.keeper.saw(open, now);
+        }
         // A cursor that has been waiting long enough to be drawn needs one
         // more frame, which the PTY may no longer be around to ask for.
         let cursor_due = ws.tabs[ws.active].panes.iter().filter_map(|p| p.cursor.deadline()).min();
@@ -3889,7 +4118,7 @@ impl ApplicationHandler<UserEvent> for App {
         let turn_wake = turn_due.filter(|due| *due > now);
         let key_due = [ws.prefix.deadline(now), ws.numbers_until, corner.filter(|at| *at > now)];
         let due = [tick, cursor_wake, rebuild_wake, turn_wake, ws.minute_due(), ws.front_at];
-        let due = due.into_iter().chain(key_due);
+        let due = due.into_iter().chain(key_due).chain([ws.keeper.deadline()]);
         match due.flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
@@ -3916,6 +4145,39 @@ mod tests {
                     assert_eq!(found, other == state, "{query}");
                 }
             }
+        }
+    }
+
+    /// Or else the tabs would change places when yagura starts, one after the other.
+    #[test]
+    fn a_shell_that_comes_back_is_where_it_was() {
+        use super::{ARRIVED, Project, Seen, shell::Fs};
+        use std::path::{Path, PathBuf};
+        let now = std::time::Instant::now();
+        let project = |root: &str| Project { root: root.into(), fs: Fs::Host };
+        let repository =
+            |cwd: &Path| cwd.ancestors().find(|dir| dir.ends_with("app")).map(Into::into);
+        let app = project("/home/me/app");
+        let mut seen = Seen::again(&app, Some(Path::new("/home/me/app/web")), Fs::Host);
+        // It has not said yet where it is, and then it is there.
+        assert!(seen.is_in(None, now, repository).is_none() && seen.project == app);
+        let place = Some(PathBuf::from("/home/me/app/web"));
+        assert_eq!(seen.is_in(place, now, repository), None);
+        assert!(seen.elsewhere.is_none() && seen.project == app);
+        assert_eq!(seen.part.as_deref(), Some("web"));
+        // The folder is gone, so it is at home. Like after a `cd`, that takes a moment.
+        let mut seen = Seen::again(&app, Some(Path::new("/home/me/app/web")), Fs::Host);
+        let home = || Some(PathBuf::from("/home/me"));
+        assert_eq!(seen.is_in(home(), now, repository), None);
+        assert_eq!(seen.is_in(home(), now + ARRIVED, repository), Some(false));
+        assert!(seen.project == project("/home/me"));
+        // This one was in another project than its tab, so there is nothing to wait for.
+        let unknown = project("-");
+        for (project, place) in
+            [(&app, Some("/home/me/lib")), (&app, None), (&unknown, Some("/home/me/app"))]
+        {
+            let seen = Seen::again(project, place.map(Path::new), Fs::Host);
+            assert!(!seen.project.is_known());
         }
     }
 

@@ -189,23 +189,20 @@ impl TermSession {
         #[cfg(windows)]
         match &profile.kind {
             crate::shell::Kind::Wsl { distro } => {
-                // The shell lives inside WSL: wsl.exe under ConPTY. `--cd` takes
-                // an absolute Linux path; the bootstrap writes its PID to the
-                // sidecar handshake file, then execs the user's login shell.
-                let script = crate::wsl::bootstrap(&token);
+                // The shell lives inside WSL: wsl.exe under ConPTY. The bootstrap
+                // writes its PID to the sidecar handshake file, goes to that
+                // directory, then execs the user's login shell.
+                let cd = working_directory
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .filter(|s| s.starts_with('/'));
+                let script = crate::wsl::bootstrap(&token, cd);
                 let mut args: Vec<String> = Vec::new();
                 if let Some(distro) = distro {
                     args.push("--distribution".into());
                     args.push(distro.clone());
                 }
-                let cd = working_directory
-                    .as_deref()
-                    .and_then(|p| p.to_str())
-                    .filter(|s| s.starts_with('/'))
-                    .unwrap_or("~");
-                args.push("--cd".into());
-                args.push(cd.into());
-                args.extend(["--exec".into(), "/bin/sh".into(), "-c".into(), script]);
+                args.extend(["--cd".into(), "~".into(), "--exec".into(), "/bin/sh".into(), "-c".into(), script]);
                 let wsl = crate::winpath::resolve_quoted("wsl.exe")?;
                 options.shell = Some(tty::Shell::new(wsl, args));
                 // C-runtime escaping keeps the -c script one argv entry through

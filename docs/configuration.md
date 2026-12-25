@@ -115,6 +115,12 @@ palette = [
 | `sidebar_width` | number | automatic | Width of the sidebar in logical pixels, kept between 10 and 60 characters. Without this setting, it depends on the window: 27 characters on the screen of a small laptop, up to 36 in a large window, and fewer in a narrow one. With it, the width is the same in every window. You can also drag its edge; the width you drag to is not saved. |
 | `language` | string | `"auto"` | The language of yagura's own text: `"en"` for English, `"ja"` for Japanese, or `"auto"`: Japanese if your system is in Japanese, otherwise English. |
 
+## `[startup]`
+
+| Setting | Type | Default | Meaning |
+|---|---|---|---|
+| `restore` | boolean | `true` | Open [the tabs from the last time](../README.md#the-next-time) when yagura starts. With `false`, it starts with one new tab, writes nothing down and deletes what it has written down for this. |
+
 ## `[keys]`
 
 | Setting | Type | Default | Meaning |

@@ -79,16 +79,26 @@ pub fn new_token(id: u64) -> String {
 const SESSION_DIR_SH: &str = "dir=$HOME/.local/state/yagura/sessions";
 
 /// The script that starts a session's shell inside the distro: leave its PID
-/// in the handshake file (see [`SESSION_DIR_SH`]), then become the user's
-/// login shell. Without the file the tab still works; it only goes without
-/// process info.
-pub fn bootstrap(token: &str) -> String {
+/// in the handshake file (see [`SESSION_DIR_SH`]), go to `folder`, then become the
+/// user's login shell. Without the file the tab still works; it only goes without
+/// process info. Without the folder, which may have been deleted since yagura was last
+/// open, it stays in the home directory that `wsl.exe --cd ~` starts it in.
+pub fn bootstrap(token: &str, folder: Option<&str>) -> String {
+    let go = folder.map_or(String::new(), |folder| {
+        // `cd` leaves its traces in the environment.
+        format!("cd {} 2>/dev/null; unset OLDPWD; ", single_quoted(folder))
+    });
     format!(
-        "{}; export COLORTERM=truecolor; \
+        "{}; {go}export COLORTERM=truecolor; \
          l=$(getent passwd \"$(id -un)\" 2>/dev/null | cut -d: -f7); \
          [ -x \"$l\" ] || l=$SHELL; [ -x \"$l\" ] || l=/bin/sh; exec \"$l\" -l",
         handshake_sh(token)
     )
+}
+
+/// For `sh`, which takes everything between single quotes as it is.
+fn single_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// The part of the bootstrap that writes the handshake file. In a subshell,
@@ -590,6 +600,33 @@ mod tests {
         home.sh(&sidecar_sh(), "close 1-2-ab\n");
         assert!(!file.exists());
         assert_eq!(home.shell_pid("1-2-ab"), 0);
+    }
+
+    /// The shell that the bootstrap ends in is one that says where it is.
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_starts_in_its_folder_or_at_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = Home::new();
+        let shell = home.0.join("shell");
+        std::fs::write(&shell, "#!/bin/sh\necho \"${OLDPWD-unset}\"; pwd -P\n").unwrap();
+        std::fs::set_permissions(&shell, PermissionsExt::from_mode(0o755)).unwrap();
+        let start = |folder: Option<&str>| {
+            let script = bootstrap("1-2-ab", folder);
+            // Not the shell of whoever runs the tests.
+            let script = format!("getent() {{ echo me:::::{}:{}; }}; cd; {script}", "", shell.display());
+            home.sh(&script, "").1
+        };
+        let at_home = format!("unset\n{}\n", home.0.canonicalize().unwrap().display());
+        for name in ["my 'app'", "$(touch x) `id` \"; \\ 日本", "-", "a\nb"] {
+            let folder = home.0.canonicalize().unwrap().join(name);
+            let path = folder.to_str().unwrap();
+            assert_eq!(start(Some(path)), at_home, "it is not there yet");
+            std::fs::create_dir(&folder).unwrap();
+            assert_eq!(start(Some(path)), format!("unset\n{path}\n"));
+        }
+        assert!(!home.0.join("x").exists());
+        assert_eq!(start(None).lines().last(), at_home.lines().last());
     }
 
     #[cfg(unix)]

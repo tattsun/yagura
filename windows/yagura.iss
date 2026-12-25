@@ -89,11 +89,13 @@ Filename: "{app}\yagura.exe"; WorkingDir: "{%USERPROFILE}"; Description: "{cm:La
 
 [UninstallDelete]
 ; The new version that a yagura has downloaded, and what it remembers about updates
-; (src/update/store.rs). Everything else that it has written down stays, for somebody who
-; installs it again. An installation for all users only gets told about new versions. It
-; has nothing there but a few lines for each user, and an administrator should not delete
-; anything in a folder that others can change.
+; (src/update/store.rs). And the tabs and folders that were open (src/restore.rs), whose
+; names may be nobody else's business. Everything else that it has written down stays, for
+; somebody who installs it again. An installation for all users only gets told about new
+; versions. It has nothing there but a few lines for each user, and an administrator
+; should not delete anything in a folder that others can change.
 Type: filesandordirs; Name: "{localappdata}\yagura\updates"; Check: not IsAdminInstallMode
+Type: filesandordirs; Name: "{localappdata}\yagura\restore"; Check: not IsAdminInstallMode
 
 [Code]
 { Two parameters for a yagura that updates itself: it starts the installer of the new
