@@ -97,6 +97,14 @@ macOS; [the README](README.md#keys) has the others.
   Ctrl keys.
 - **Width**: `echo "日本語 漢字 カナ 🦀 ┌─┐ ABC"` lines up with the text below it.
 - **Programs**: vim and htop, scrolling with the wheel, selecting, ⌘C and ⌘V.
+- **Links**: with an address in the text, in the middle of a Japanese sentence, and one
+  that goes on in the next line. Hold ⌘ (Ctrl on Windows and Linux) without moving the
+  mouse: the line under it and the hand come, and go when you let go. A click opens it. So
+  it does after scrolling back, in copy mode and in another pane.
+  - `printf '\e]8;;https://example.com/a\e\\text\e]8;;\e\\\n'`: the address is shown next to
+    the text. With `file:///etc/hosts` there is no link.
+  - In vim with `:set mouse=a`, and in Claude Code: with the key, a click on a link opens
+    it, and one next to it gets to the program. Without the key, all of them do.
 - **Throughput**: `make bigfile`, then `time cat /tmp/big.txt` in yagura.
 - **Tabs**: ⌘T starts in the same directory; ⌘W, ⌘1–9, ⌘{ and ⌘}, clicking,
   dragging. `exit` closes the tab, and in the last tab, yagura.
