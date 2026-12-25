@@ -68,9 +68,9 @@ struct Screen {
 }
 
 impl Bounds {
-    /// Of a window that opens for the first time.
+    /// Of a window that opens for the first time. Nobody knows yet what its frame adds.
     pub fn new(size: (f32, f32)) -> Self {
-        Self { size, frame: (0.0, 0.0), at: None, fills: None }
+        Self { size, frame: FRAME, at: None, fills: None }
     }
 
     /// Where a window opens that was here the last time, or that opens for the first time.
@@ -419,6 +419,19 @@ mod tests {
         assert_eq!(half.on(&screens, 0.0).at, Some((0.0, 0.0)));
         let below = window(-7.0, 1000.0, 974.0, 500.0).on(&screens, 8.0);
         assert_eq!(below.at, Some((-7.0, 548.0)));
+    }
+
+    /// Its usual size is larger than the screen of a small laptop.
+    #[test]
+    fn a_new_window_fits_too() {
+        let new = Bounds::new((1240.0, 760.0));
+        assert_eq!(new.on(&[screen(0.0, 0.0, 1920.0, 1040.0, 1.0)], 8.0), new);
+        let small = [screen(0.0, 0.0, 1366.0, 728.0, 1.0)];
+        let now = new.on(&small, 0.0);
+        assert_eq!((now.size, now.at), ((1240.0, 668.0), None));
+        // Then the system says where it is, and how large its frame.
+        let placed = Bounds { frame: (16.0, 39.0), at: Some((130.0, 130.0)), ..now };
+        assert_eq!(placed.on(&small, 8.0), Bounds { at: Some((118.0, 29.0)), ..placed });
     }
 
     #[test]
