@@ -15,13 +15,15 @@ check() { # what, command...
 if [ "$1" != --inside ]; then
     folder=$(cd "$1" && pwd)
     work=$(mktemp -d)
-    trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$work"' EXIT
+    trap 'rm -rf "$work"' EXIT
     entry="$(dirname "$0")/yagura.desktop"
     check "the .desktop file is valid" desktop-file-validate "$entry"
 
     # Each image has a display of its own.
     try() { # display, image
         Xvfb "$1" -screen 0 1280x800x24 -ac -nolisten tcp 2>/dev/null &
+        # shellcheck disable=SC2064 # this process, now
+        trap "kill $!" EXIT
         docker run --rm --ipc=host -e DISPLAY="$1" -v /tmp/.X11-unix:/tmp/.X11-unix \
             -v "$folder:/packages:ro" -v "$(realpath "$0"):/test.sh:ro" \
             "$2" bash /test.sh --inside &
@@ -88,7 +90,10 @@ starts() { # program, what it draws with
 
 # What yagura itself writes down for a user stays, as on other systems.
 nothing_is_left() {
-    ! find / -xdev -name '*yagura*' -not -path '/packages/*' -not -path "$state*" | grep .
+    local left
+    left=$(find / -xdev -name '*yagura*' -not -path '/packages/*' -not -path "$state*")
+    echo "$left"
+    [ -z "$left" ]
 }
 
 apt() { apt-get -qqy "$@" > /tmp/apt 2>&1 || { cat /tmp/apt; exit 1; }; }
