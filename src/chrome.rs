@@ -10,7 +10,7 @@ use crate::lang::Hints;
 use crate::news::Pill;
 use crate::pane::Rect;
 use crate::sidebar::{Button, Group, TabRow, draw_state, fade};
-use crate::theme::{Theme, Tint};
+use crate::theme::{Hue, Theme, Tint};
 
 const RADIUS: f32 = 7.0;
 /// Of a line of text.
@@ -211,7 +211,7 @@ impl TopTabs<'_> {
                 w: (each - gap).round().max(1.0),
                 h: bar.h - c.px(8.0),
             };
-            self.draw_tab(pill, middle, tab, theme.project(color), theme, c);
+            self.draw_tab(pill, middle, tab, theme.tint(color), theme, c);
             c.fade = None;
         }
         let button = Rect { x: start(count), w: button_w, ..bar };
@@ -344,8 +344,8 @@ pub struct ListRow {
     pub text: String,
     pub detail: String,
     pub state: State,
-    /// Of the project.
-    pub color: Option<usize>,
+    /// Of the place the tab is in. None for a shell to pick.
+    pub color: Option<Hue>,
     pub selected: bool,
 }
 
@@ -407,7 +407,7 @@ impl ListRow {
         theme: &Theme,
         c: &mut Canvas,
     ) {
-        let own = self.color.map_or(tint, |color| theme.project(color));
+        let own = self.color.map_or(tint, |color| theme.tint(color));
         if self.selected {
             c.round(place, own.color, c.px(5.0));
         }
@@ -721,7 +721,7 @@ pub mod tests {
             for (w, _) in SIZES {
                 for scale in [1.0, 1.5, 2.0] {
                     let picture = draw(w, BAR, scale, |bar, theme, c| {
-                        line.draw(bar, theme.project(0), c, theme);
+                        line.draw(bar, theme.tint(Hue::Project(0)), c, theme);
                     });
                     check(&picture, w, scale);
                     assert_eq!(picture.caret.is_some(), line.input.is_some());
@@ -739,7 +739,7 @@ pub mod tests {
         let line = StatusLine { waiting: Some(note), ..status() };
         let shown = |w: f32| -> Vec<String> {
             let picture =
-                draw(w, BAR, 1.0, |bar, theme, c| line.draw(bar, theme.project(0), c, theme));
+                draw(w, BAR, 1.0, |bar, theme, c| line.draw(bar, theme.tint(Hue::Project(0)), c, theme));
             assert_eq!(picture.hit(w as f64 - 5.0, 5.0), Some(Hit::Waiting { tab: 1, pane: 5 }));
             picture.layers[0].labels.iter().map(|label| label.text.clone()).collect()
         };
@@ -757,7 +757,7 @@ pub mod tests {
         let line = StatusLine { hints: Lang::En.copy_hints(), ..status() };
         let shown = |w: f32| -> Vec<String> {
             let picture =
-                draw(w, BAR, 1.0, |bar, theme, c| line.draw(bar, theme.project(0), c, theme));
+                draw(w, BAR, 1.0, |bar, theme, c| line.draw(bar, theme.tint(Hue::Project(0)), c, theme));
             let bold = picture.layers[0].labels.iter().filter(|label| label.font.bold);
             bold.map(|label| label.text.clone()).skip(1).collect()
         };
@@ -787,7 +787,7 @@ pub mod tests {
             let rows: Vec<TabRow> = (0..count).map(|i| row(i, states[i % 5])).collect();
             let groups = rows.chunks(count.div_ceil(3)).enumerate().map(|(color, tabs)| Group {
                 name: "harbor".into(),
-                color,
+                color: Hue::Project(color),
                 tabs: tabs.to_vec(),
             });
             let groups: Vec<_> = groups.collect();
@@ -818,7 +818,7 @@ pub mod tests {
     fn the_tabs_at_the_top_can_go_back_to_the_sidebar() {
         let said = |count: usize, w: f32| -> Vec<String> {
             let tabs = (0..count).map(|i| row(i, State::Idle)).collect();
-            let groups = [Group { name: "harbor".into(), color: 0, tabs }];
+            let groups = [Group { name: "harbor".into(), color: Hue::Project(0), tabs }];
             let picture = draw(w, BAR, 1.0, |bar, theme, c| {
                 let new_tab = &button(None, "New tab", "Ctrl+B c");
                 let switch = &button(Some(TabsAt::Left), "Sidebar", "Ctrl+Shift+B");
@@ -843,7 +843,7 @@ pub mod tests {
             text: if i == 2 { long.clone() } else { "Retry uploads".into() },
             detail: "harbor".into(),
             state: State::Working,
-            color: Some(i),
+            color: Some(Hue::Project(i)),
             selected: i == 1,
         };
         for (w, h) in SIZES {
@@ -856,7 +856,7 @@ pub mod tests {
                         rows: (0..rows).map(row).collect(),
                         nothing: "Nothing found",
                     };
-                    list.draw(window, theme.project(0), theme, c);
+                    list.draw(window, theme.tint(Hue::Project(0)), theme, c);
                 });
                 if h >= 90.0 {
                     let bottom = picture.hits.iter().map(|(rect, _)| rect.y + rect.h);
