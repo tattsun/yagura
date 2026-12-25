@@ -37,6 +37,34 @@ fn an_app_that_cannot_be_replaced_is_left_alone() {
     assert!(!possible(Path::new("/dev")));
 }
 
+#[test]
+fn an_app_that_needs_a_newer_macos_is_not_for_this_one() {
+    let runs = |app: &str, system: &str| {
+        let requirement = app::requirement(&app::runs_on(system)).unwrap();
+        app::satisfies(Path::new(app), &requirement)
+    };
+    // Comes with macOS, and needs just that one.
+    let calculator = "/System/Applications/Calculator.app";
+    let read = |key: &str| {
+        let info = format!("{calculator}/Contents/Info.plist");
+        let mut plutil = Command::new("/usr/bin/plutil");
+        let output = plutil.args(["-extract", key, "raw", "-o", "-", &info]).output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    let needed = read("LSMinimumSystemVersion");
+    println!("needs {needed}, this is {:?}", app::system_version());
+    let major: u32 = needed.split('.').next().unwrap().parse().unwrap();
+    assert!(major > 10);
+    let (next, before) = (format!("{}.0", major + 1), format!("{}.9", major - 1));
+    for system in [needed.clone(), format!("{needed}.1"), next, "100.0".into()] {
+        assert!(runs(calculator, &system), "{system}");
+    }
+    for system in [before, "9.0".into(), "10.15.7".into()] {
+        assert!(!runs(calculator, &system), "{system}");
+    }
+    assert!(runs(calculator, &app::system_version().unwrap()));
+}
+
 /// The version 0.2.0 of yagura as everybody gets it.
 fn published() -> Vec<u8> {
     let github = Server::github();

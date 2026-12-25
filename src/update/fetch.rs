@@ -12,7 +12,7 @@
 //! somebody, though not bring in a wrong one: that is up to the signature.
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{self, Read};
 use std::process::{Command, Stdio};
 
 use super::Failure;
@@ -52,27 +52,11 @@ impl Server {
         url: &str,
         limit: u64,
         seconds: u32,
-        mut take: impl FnMut(&[u8]) -> std::io::Result<()>,
+        take: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> Result<(), Failure> {
         let curl = self.curl(url, limit, seconds, |name| std::env::var_os(name));
         let mut curl = curl.ok_or(Failure::Network)?.spawn().map_err(|_| Failure::Network)?;
-        let mut output = curl.stdout.take().unwrap();
-        let mut buffer = [0; 1 << 16];
-        let mut left = limit;
-        let result = loop {
-            match output.read(&mut buffer) {
-                Ok(0) => break Ok(()),
-                // Older versions only know the size when the server says it.
-                Ok(len) if len as u64 > left => break Err(Failure::Damaged),
-                Ok(len) => {
-                    left -= len as u64;
-                    if let Err(error) = take(&buffer[..len]) {
-                        break Err(Failure::Disk(error.kind()));
-                    }
-                }
-                Err(_) => break Err(Failure::Network),
-            }
-        };
+        let result = hand_on(curl.stdout.take().unwrap(), limit, take);
         if result.is_err() {
             let _ = curl.kill();
         }
@@ -102,13 +86,36 @@ impl Server {
         curl.args(["--location", "--max-redirs", "3", "--connect-timeout", "20"]);
         curl.args(["--max-time", &seconds.to_string(), "--max-filesize", &limit.to_string()]);
         curl.args(["--url", url]);
-        for name in ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] {
-            if let Some(value) = variable(name) {
-                curl.env(name, value);
+        for name in ["https_proxy", "all_proxy", "no_proxy"] {
+            for name in [name.to_string(), name.to_uppercase()] {
+                if let Some(value) = variable(&name) {
+                    curl.env(name, value);
+                }
             }
         }
         curl.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         Some(curl)
+    }
+}
+
+/// Counts for itself: an older `curl` lets everything through if the server does not say
+/// how much there is.
+pub fn hand_on(
+    mut from: impl Read,
+    limit: u64,
+    mut take: impl FnMut(&[u8]) -> io::Result<()>,
+) -> Result<(), Failure> {
+    let mut buffer = [0; 1 << 16];
+    let mut left = limit;
+    loop {
+        match from.read(&mut buffer).map_err(|_| Failure::Network)? {
+            0 => return Ok(()),
+            len if len as u64 > left => return Err(Failure::Damaged),
+            len => {
+                left -= len as u64;
+                take(&buffer[..len])?;
+            }
+        }
     }
 }
 

@@ -63,8 +63,8 @@ fn only_a_yagura_that_was_installed_for_this_user_is_replaced() {
 #[test]
 #[ignore = "started by windows/test-installer.ps1"]
 fn the_installer_takes_over() {
-    let (setup, folder) = ("YAGURA_TEST_SETUP", "YAGURA_TEST_FOLDER");
-    let [setup, folder] = [setup, folder].map(|name| PathBuf::from(std::env::var_os(name).unwrap()));
+    let [setup, folder] = ["YAGURA_TEST_SETUP", "YAGURA_TEST_FOLDER"]
+        .map(|name| PathBuf::from(std::env::var_os(name).unwrap()));
     let exe = folder.join("yagura.exe");
     // What `find` goes by.
     let installed = crate::shell::user_registry_string(KEY, "InstallLocation").unwrap();

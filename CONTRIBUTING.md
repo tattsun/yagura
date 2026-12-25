@@ -247,6 +247,11 @@ these stay as they are:
 - **The keys that sign it.** The app has the public halves of two, and either will
   do. Replace one at a time, in a release that the other one signs. As long as the
   app has none, it cannot update itself and says nothing about it.
+- **What the app for macOS has to be**: `yagura.app` with the same identifier, signed
+  by the same team and notarized, with the version in it that the list says. If a
+  version needs a newer macOS, `LSMinimumSystemVersion` in
+  [`macos/Info.plist`](macos/Info.plist) has to say so. Then it is not installed on an
+  older one, where it would not start.
 - **How the installer for Windows is called**: with `/VERYSILENT /SUPPRESSMSGBOXES
   /SP- /NORESTART /NOCANCEL /NOCLOSEAPPLICATIONS /CURRENTUSER`, the folder in `/DIR`,
   and `/UPDATE=1`, perhaps with `/RELAUNCH=1`. The last two are our own, and

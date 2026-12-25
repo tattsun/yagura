@@ -39,8 +39,8 @@ fn ask(what: TOKEN_INFORMATION_CLASS) -> Option<Vec<u8>> {
     // Enough for both: a SID has at most 68 bytes.
     let mut answer = vec![0u8; 256];
     let mut len = 0;
-    let size = answer.len() as u32;
-    let ok = unsafe { GetTokenInformation(token, what, answer.as_mut_ptr().cast(), size, &mut len) };
+    let (space, size) = (answer.as_mut_ptr().cast(), answer.len() as u32);
+    let ok = unsafe { GetTokenInformation(token, what, space, size, &mut len) };
     unsafe { CloseHandle(token) };
     (ok != 0).then_some(answer)
 }

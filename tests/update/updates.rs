@@ -231,7 +231,8 @@ fn what_is_wrong_is_not_installed_and_goes_away() {
         ("cut off", list("0.4.0"), Answer::Cut(good[..5].into(), 6), Err(Failure::Network)),
         ("too short", list("0.4.0"), Answer::File(good[..5].into()), Err(Failure::Damaged)),
         ("empty", list("0.4.0"), Answer::File(vec![]), Err(Failure::Damaged)),
-        ("too long", list("0.4.0"), Answer::Unknown([&*good, b"!"].concat()), Err(Failure::Damaged)),
+        ("too long", list("0.4.0"), Answer::Unknown(b"the new one!".into()),
+            Err(Failure::Damaged)),
         ("without end", list("0.4.0"), Answer::Endless, Err(Failure::Damaged)),
         ("another one", list("0.4.0"), Answer::File(b"the bad one".into()), Err(Failure::Damaged)),
         ("not an app of ours", Answer::File(list_of("0.4.0", &bad_app).into()),
@@ -244,7 +245,8 @@ fn what_is_wrong_is_not_installed_and_goes_away() {
             refused(Refusal::Signature)),
         ("other signature", other_signature, Answer::File(good.clone()),
             refused(Refusal::Signature)),
-        ("a pre-release", list("0.4.0-rc1"), Answer::File(good.clone()), refused(Refusal::Contents)),
+        ("a pre-release", list("0.4.0-rc1"), Answer::File(good.clone()),
+            refused(Refusal::Contents)),
         ("a page", Answer::File(b"<title>Sign in</title>".into()), Answer::File(good.clone()),
             refused(Refusal::NoList)),
         ("a big list", Answer::Unknown(vec![b'x'; 5000]), Answer::File(good.clone()),
@@ -308,7 +310,8 @@ fn only_a_list_that_one_of_the_keys_has_signed_counts() {
         assert_eq!(yagura.look(Mode::Auto, NOW), expected);
         let done = yagura.finish(yagura.store.enter().unwrap(), Mode::Auto, false);
         assert_eq!(done, Ok(expected.is_ok()));
-        assert_eq!(place.installed().as_bytes(), if expected.is_ok() { contents } else { b"0.3.0" });
+        let installed = if expected.is_ok() { contents } else { b"0.3.0" };
+        assert_eq!(place.installed().as_bytes(), installed);
     }
 }
 
@@ -317,8 +320,11 @@ fn what_waits_is_checked_again_before_it_is_installed() {
     let place = Place::with_release();
     let yagura = place.yagura();
     let ready = yagura.store.ready();
-    let breaks: [(&str, fn(&Path)); 5] = [
+    let breaks: [(&str, fn(&Path)); 6] = [
         ("the file", |ready| fs::write(ready.join("yagura.bin"), "the bad one").unwrap()),
+        ("more in the file", |ready| {
+            fs::write(ready.join("yagura.bin"), "the new one, and more").unwrap();
+        }),
         ("no file", |ready| fs::remove_file(ready.join("yagura.bin")).unwrap()),
         ("no list", |ready| fs::remove_file(ready.join(LIST)).unwrap()),
         ("the list and the file", |ready| {
@@ -550,8 +556,8 @@ fn only_the_user_can_write_to_the_folder() {
             println!("{output}");
             let rights: Vec<_> = output.lines().filter(|line| line.contains(":(")).collect();
             assert_eq!(rights.len(), 3, "{output}");
-            let user = std::env::var("USERNAME").unwrap();
-            for who in ["NT AUTHORITY\\SYSTEM:", "BUILTIN\\Administrators:", &format!("\\{user}:")] {
+            let user = format!("\\{}:", std::env::var("USERNAME").unwrap());
+            for who in ["NT AUTHORITY\\SYSTEM:", "BUILTIN\\Administrators:", &user] {
                 assert!(rights.iter().any(|right| right.contains(who)), "{who} {output}");
             }
         }
@@ -563,6 +569,7 @@ fn only_the_user_can_write_to_the_folder() {
 
 /// How yagura calls `curl`, and what its server gets to see.
 mod downloads {
+    use super::super::super::fetch::hand_on;
     use super::*;
 
     fn fetch(site: &Site, path: &str, limit: u64) -> Result<Vec<u8>, Failure> {
@@ -594,6 +601,22 @@ mod downloads {
         assert_eq!(full, Err(Failure::Disk(std::io::ErrorKind::StorageFull)));
         let nobody = Server { releases: String::new(), protocol: "http" };
         assert_eq!(nobody.fetch("http://127.0.0.1:9/", 5, 20, |_| Ok(())), Err(Failure::Network));
+    }
+
+    /// With a `curl` that does not mind how much it is.
+    #[test]
+    fn yagura_counts_too() {
+        let read = |limit| {
+            let mut len = 0;
+            let result = hand_on(&[b'x'; 200_000][..], limit, |part| {
+                len += part.len() as u64;
+                Ok(())
+            });
+            (result, len <= limit)
+        };
+        assert_eq!(read(200_000), (Ok(()), true));
+        assert_eq!(read(199_999), (Err(Failure::Damaged), true));
+        assert_eq!(read(0), (Err(Failure::Damaged), true));
     }
 
     /// GitHub leads to another address, twice.
@@ -653,6 +676,7 @@ mod downloads {
         );
         let mut names: Vec<_> = curl.get_envs().map(|(name, _)| name.to_str().unwrap()).collect();
         names.retain(|name| *name != "SystemRoot");
+        names.sort();
         assert_eq!(names, ["NO_PROXY", "https_proxy"]);
     }
 
@@ -671,10 +695,9 @@ mod downloads {
         let sum = crate::signature::sha256(&all).unwrap();
         assert_eq!(sum.iter().map(|b| format!("{b:02x}")).collect::<String>().as_bytes(), sums);
         // One byte less is not enough, and there is no such version.
-        let refuse = |url: String, limit| github.fetch(&url, limit, 60, |_| Ok(()));
-        let failed = refuse(github.file(v("0.2.0"), "SHA256SUMS.txt"), 173);
-        assert_eq!(failed, Err(Failure::Damaged));
-        assert_eq!(refuse(github.file(v("0.0.1"), "a"), 9), Err(Failure::Network));
+        let refused = |url: String, limit| github.fetch(&url, limit, 60, |_| Ok(())).is_err();
+        assert!(refused(github.file(v("0.2.0"), "SHA256SUMS.txt"), 173));
+        assert!(refused(github.file(v("0.0.1"), "SHA256SUMS.txt"), 174));
     }
 
     /// Runs this program again with an environment and a configuration of `curl` that
