@@ -206,6 +206,21 @@ good, raise `version` to `0.3.0` and release that.
 A published version is never replaced, and neither is a pre-release. If something is
 wrong with it, fix it in the next one.
 
+**If a version is bad**, only one with a higher number helps those who have it, even if
+that is just the old code again: yagura never goes back by itself. Until it is out,
+make the last good version the latest one again, so that the bad one is no longer
+offered:
+
+```sh
+gh release edit v0.2.0 --latest
+```
+
+**The list for updates**, `yagura-update.txt`, comes with every release as soon as
+[`src/update-keys.pem`](src/update-keys.pem) has public keys. It is signed with the
+secret `UPDATE_KEY` in the environment `signing`. If that is missing or does not belong
+to one of the public keys, nothing is published. Fix the secret and run the failed job
+again. Until the file has keys, releases work without the list.
+
 **A push to `main` publishes nothing.** It only shows that yagura builds for macOS
 and Windows. To try that on a branch, start the workflow by hand:
 `gh workflow run release.yml --ref <branch>`. The result is not signed and is only

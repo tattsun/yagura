@@ -16,13 +16,21 @@ name: Release build
 # Who does what:
 #   build-*     Runs build scripts and proc macros of dependencies. Has no
 #               secrets and no write access.
-#   sign-macos  The only job that sees the certificate and the notarization key.
-#               It checks out nothing: it compares what build-macos made with its
-#               SHA-256 and signs it.
+#   sign-macos  The only job that sees the certificate, the notarization key and
+#               the key for updates. It checks out nothing: it compares what
+#               build-macos made with its SHA-256 and signs it. Of the file for
+#               Windows it only sees the size and the SHA-256, for the list below.
 #   publish     The only job that can make a release. It too only compares the
 #               files with their checksums and puts them there.
 # Jobs that run code of dependencies use no cache, so that nothing gets in from
 # other runs.
+#
+# yagura-update.txt is the signed list of the files that installed versions read to
+# update themselves (src/update.rs). If the app has public keys for it, in
+# src/update-keys.pem, there is no release without the list: a missing or wrong
+# UPDATE_KEY stops it before anything is published. As long as the app has none, no
+# list is made, and UPDATE_KEY is not needed. A pre-release has none either, but shows
+# whether it would work. Between the jobs, "none" says so. An empty value is a mistake.
 #
 # A job may end without ever getting a macOS runner. A release waits for both
 # systems, so run the failed job again.
@@ -42,6 +50,8 @@ name: Release build
 #   APPLE_API_KEY        App Store Connect API key (the contents of the .p8)
 #   APPLE_API_KEY_ID     Its key ID
 #   APPLE_API_ISSUER     Issuer ID
+#   UPDATE_KEY           Private key for updates: what `openssl genrsa 3072` writes.
+#                        Its public half is in src/update-keys.pem.
 
 on:
   push:
@@ -73,6 +83,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      update_keys: ${{ steps.keys.outputs.keys }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,6 +104,18 @@ jobs:
             identical | behind) ;;
             *) echo "::error::$GITHUB_REF_NAME is not on main ($STATUS)"; exit 1 ;;
           esac
+
+      # This job has no secrets and runs nothing but these steps, so the signing job
+      # can take the keys from it.
+      - name: Read the public keys for updates
+        id: keys
+        run: |
+          KEYS="$(sed -n '/^-----BEGIN/,/^-----END/p' src/update-keys.pem)"
+          {
+            echo 'keys<<END_OF_THE_KEYS'
+            echo "${KEYS:-none}"
+            echo 'END_OF_THE_KEYS'
+          } | tee -a "$GITHUB_OUTPUT"
 
   build-macos:
     needs: [deps, check-tag]
@@ -141,7 +165,7 @@ jobs:
   # repository and not the app it receives: only the steps below, with the
   # commands macOS comes with.
   sign-macos:
-    needs: build-macos
+    needs: [check-tag, build-macos, build-windows]
     # A condition without !cancelled() or the like also requires that every job
     # before this one has succeeded, check-tag included.
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
@@ -152,6 +176,7 @@ jobs:
     permissions: {}
     outputs:
       sha256: ${{ steps.package.outputs.sha256 }}
+      list_sha256: ${{ steps.list.outputs.sha256 }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -281,6 +306,75 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # The key only goes through pipes: it is in no file, no argument and no message.
+      # A test in src/update.rs runs this step with keys of its own.
+      - name: List the files for updates
+        id: list
+        env:
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+          PUBLIC_KEYS: ${{ needs.check-tag.outputs.update_keys }}
+          WINDOWS_SIZE: ${{ needs.build-windows.outputs.size }}
+          WINDOWS_SHA256: ${{ needs.build-windows.outputs.sha256 }}
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+          # The one of macOS. Homebrew's comes first on the runner, and may change any day.
+          OPENSSL=/usr/bin/openssl
+          if [ "$PUBLIC_KEYS" = none ]; then
+            echo "::notice::No yagura-update.txt, because the app has no public key for updates"
+            echo "sha256=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ -n "$PUBLIC_KEYS" ] || stop "check-tag has not said which public keys the app has"
+          [ -n "$UPDATE_KEY" ] || stop "UPDATE_KEY secret is not set, but the app has public keys for updates"
+
+          key() { printf '%s\n' "$UPDATE_KEY" | tr -d '\r'; }
+          # Asks for no passphrase, but fails if there is one.
+          PUBLIC="$(key | "$OPENSSL" rsa -passin pass: -pubout 2>/dev/null)" || stop "UPDATE_KEY is not a private RSA key"
+          case "$PUBLIC_KEYS" in
+            *"$PUBLIC"*) ;;
+            *) stop "UPDATE_KEY belongs to none of the public keys in the app" ;;
+          esac
+
+          LIST="$RUNNER_TEMP/yagura-update"
+          row() { # name, size, SHA-256
+            # The app takes nothing above 100 MB.
+            if ! [[ "$2" =~ ^[1-9][0-9]{0,8}$ && "$3" =~ ^[0-9a-f]{64}$ ]] || [ "$2" -gt 104857600 ]; then
+              stop "Bad size or checksum of $1"
+            fi
+            echo "$1 $2 $3" >> "$LIST.txt"
+          }
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-.+)?$ ]] || stop "Not a version: $GITHUB_REF_NAME"
+          printf 'yagura update 1\nversion %s\n' "${GITHUB_REF_NAME#v}" > "$LIST.txt"
+          MACOS_SIZE="$(wc -c < yagura-macos.zip | tr -d ' ')"
+          MACOS_SHA256="$(shasum -a 256 yagura-macos.zip | cut -d' ' -f1)"
+          row yagura-macos.zip "$MACOS_SIZE" "$MACOS_SHA256"
+          row yagura-windows-setup.exe "$WINDOWS_SIZE" "$WINDOWS_SHA256"
+
+          key | "$OPENSSL" dgst -sha256 -sign /dev/stdin -out "$LIST.sig" "$LIST.txt"
+          echo "$PUBLIC" > "$LIST.pem"
+          "$OPENSSL" dgst -sha256 -verify "$LIST.pem" -signature "$LIST.sig" "$LIST.txt"
+          SIGNATURE="$("$OPENSSL" base64 -A -in "$LIST.sig")"
+          cat "$LIST.txt"
+          case "$GITHUB_REF_NAME" in
+            *-*)
+              echo "::notice::UPDATE_KEY works. A pre-release has no yagura-update.txt."
+              echo "sha256=none" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              { cat "$LIST.txt"; echo "signature $SIGNATURE"; } > yagura-update.txt
+              SHA256="$(shasum -a 256 yagura-update.txt | cut -d' ' -f1)"
+              echo "sha256=$SHA256" | tee -a "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ steps.list.outputs.sha256 != 'none' }}
+        with:
+          name: yagura-update
+          path: yagura-update.txt
+          if-no-files-found: error
+          retention-days: 14
+
   build-windows:
     needs: [deps, check-tag]
     if: ${{ !failure() && !cancelled() }}
@@ -289,6 +383,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      size: ${{ steps.hash.outputs.size }}
       sha256: ${{ steps.hash.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -328,6 +423,8 @@ jobs:
         run: |
           SHA256="$(sha256sum dist/yagura-windows-setup.exe | cut -d' ' -f1)"
           echo "sha256=$SHA256" | tee -a "$GITHUB_OUTPUT"
+          SIZE="$(wc -c < dist/yagura-windows-setup.exe | tr -d ' ')"
+          echo "size=$SIZE" | tee -a "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -367,17 +464,25 @@ jobs:
           name: yagura-macos
           path: dist
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.sign-macos.outputs.list_sha256 != 'none' }}
+        with:
+          name: yagura-update
+          path: dist
+
       # Compare with what the build and signing jobs said. Another job could
       # replace an artifact, but not the outputs of a job.
       - name: Verify checksums
         env:
           WINDOWS_SHA256: ${{ needs.build-windows.outputs.sha256 }}
           MACOS_SHA256: ${{ needs.sign-macos.outputs.sha256 }}
+          LIST_SHA256: ${{ needs.sign-macos.outputs.list_sha256 }}
         run: |
           cd dist
           {
             echo "$MACOS_SHA256  yagura-macos.zip"
             echo "$WINDOWS_SHA256  yagura-windows-setup.exe"
+            [ "$LIST_SHA256" = none ] || echo "$LIST_SHA256  yagura-update.txt"
           } > SHA256SUMS.txt
           cat SHA256SUMS.txt
           # Let no empty or malformed value through.
@@ -399,7 +504,10 @@ jobs:
       - name: Publish release
         env:
           ATTESTED: ${{ !github.event.repository.private }}
+          LIST_SHA256: ${{ needs.sign-macos.outputs.list_sha256 }}
         run: |
+          FILES=(dist/yagura-macos.zip dist/yagura-windows-setup.exe dist/SHA256SUMS.txt)
+          [ "$LIST_SHA256" = none ] || FILES+=(dist/yagura-update.txt)
           case "$GITHUB_REF_NAME" in
             v*-*) FLAGS=(--prerelease --latest=false) ;;
             *) FLAGS=(--latest) ;;
@@ -412,11 +520,11 @@ jobs:
             echo "  SmartScreen stops it, choose \"More info\" and then \"Run anyway\"."
             echo
             echo "SHA-256 checksums are in \`SHA256SUMS.txt\` (\`shasum -a 256 --ignore-missing -c SHA256SUMS.txt\`)."
+            [ "$LIST_SHA256" = none ] || echo "\`yagura-update.txt\` is for yagura itself, to update."
             if [ "$ATTESTED" = true ]; then
               echo "To check that a file was built by GitHub Actions in this repository:"
               echo "\`gh attestation verify <file> -R $GH_REPO\`"
             fi
           } > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" --verify-tag "${FLAGS[@]}" \
-            --title "yagura $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" \
-            dist/yagura-macos.zip dist/yagura-windows-setup.exe dist/SHA256SUMS.txt
+            --title "yagura $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" "${FILES[@]}"
