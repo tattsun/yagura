@@ -323,7 +323,8 @@ fn read_layout(words: &[String], panes: usize) -> Layout {
             return layout;
         }
     }
-    Layout::side_by_side(0..panes.max(1) as u64)
+    // Those of a tab with more are not opened, but a row of them is as deep as it is long.
+    Layout::side_by_side(0..panes.clamp(1, MAX_PANES) as u64)
 }
 
 /// Which of these folders are there. One on a share that does not answer in time counts
@@ -1005,6 +1006,20 @@ folder = \"/home/me/app\"
         let tabs = vec![one("/home/me").tabs.remove(0); MAX_PANES + 10];
         let (open, _) = Open::read(&Open { tabs, active: 0 }.to_text(None)).unwrap();
         assert_eq!(open.tabs.len(), MAX_PANES);
+    }
+
+    /// The main thread on Windows has a stack of that size. If it ran over, yagura would
+    /// not start as long as the file is there.
+    #[test]
+    fn a_tab_with_very_many_panes_does_no_harm() {
+        let huge = format!("version = 1\n[[tabs]]\n{}", "[[tabs.panes]]\n".repeat(69_000));
+        assert!(huge.len() as u64 <= MAX_BYTES);
+        let most = format!("version = 1\n[[tabs]]\n{}", "[[tabs.panes]]\n".repeat(MAX_PANES));
+        let read = move || {
+            assert!(Open::read(&huge).unwrap().0.tabs.is_empty());
+            assert_eq!(Open::read(&most).unwrap().0.tabs[0].layout.leaves().len(), MAX_PANES);
+        };
+        std::thread::Builder::new().stack_size(1 << 20).spawn(read).unwrap().join().unwrap();
     }
 
     /// Nothing that a program says and nothing it was told gets into the file. What there
