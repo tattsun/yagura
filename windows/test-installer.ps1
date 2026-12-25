@@ -164,7 +164,8 @@ try {
     @"
     set TEMP=%~dp0temp
     set TMP=%~dp0temp
-    start "" /wait "%~dp0yagura-windows-setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /SP- /CURRENTUSER "/DIR=%~dp0app"
+    start "" /wait "%~dp0yagura-windows-setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /SP- /CURRENTUSER "/DIR=%~dp0app" "/LOG=%~dp0theirs.log"
+    echo Setup has ended with %ERRORLEVEL%
     copy "%~dp0$(Split-Path -Leaf $test)" "%~dp0app\test.exe"
     "%~dp0app\test.exe" $ask
 "@ | Set-Content "$theirs\ask.cmd" -Encoding ascii
@@ -186,7 +187,7 @@ try {
     Check 'the settings and the colors are still there' ((Get-Hashes $others) -eq $before)
     Check 'what was kept for updates is gone' (-not (Test-Path "$data\updates"))
 } catch {
-    Get-ChildItem "$work\*.log" | ForEach-Object { "--- $($_.Name)"; Get-Content $_ | Select-Object -Last 30 }
+    Get-ChildItem "$work\*.log", "$work\theirs\theirs.log" -ErrorAction Ignore | ForEach-Object { "--- $($_.Name)"; Get-Content $_ | Select-Object -Last 30 }
     throw
 } finally {
     Stop-Yagura
