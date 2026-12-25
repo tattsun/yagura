@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=yagura
+GenericName=Terminal
+GenericName[ja]=ターミナル
+Comment=Run several AI coding agents side by side
+Comment[ja]=複数のAIコーディングエージェントを並べて動かす
+Keywords=shell;prompt;command;commandline;agent;
+Keywords[ja]=シェル;プロンプト;コマンド;端末;エージェント;
+Exec=yagura
+Icon=yagura
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=yagura
