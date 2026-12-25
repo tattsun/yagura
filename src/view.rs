@@ -30,7 +30,7 @@ use crate::title;
 
 /// The size of a new window, in logical pixels: with the usual font, the terminal
 /// in it has more than 80 columns and 30 rows.
-pub const WINDOW: (f64, f64) = (1240.0, 760.0);
+pub const WINDOW: (f32, f32) = (1240.0, 760.0);
 
 /// How wide the sidebar is when nobody has said, in characters, in a small window and
 /// in a large one, and the least and the most it can be.
@@ -725,7 +725,7 @@ mod tests {
     #[test]
     fn a_new_window_has_room_for_a_terminal() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
-            let size = (WINDOW.0 as f32 * scale, WINDOW.1 as f32 * scale);
+            let size = (WINDOW.0 * scale, WINDOW.1 * scale);
             let m = metrics_in(size, scale);
             let main = Areas::of(size, Some(usual_sidebar_w(size.0, &m)), 0, &m).main;
             let frames = Frames::of(main, &m);

@@ -207,11 +207,17 @@ last one was. **Nothing else is started.** What was on the screen and the progra
 ran do not come back, but you can [go on with a
 conversation](#go-on-with-a-conversation) with one key.
 
+The window is also as large as it was and in the same place, or fills the screen again,
+and the sidebar is as wide as you dragged it. If the screen is gone or has become
+smaller, the window moves to where you can see all of it, and gets smaller if it has to.
+With Wayland, only the size comes back: the system decides on the place.
+
 - It is written down a few seconds after you change something. So it is also there after
   a crash or a power cut, and when yagura restarts to update itself.
 - To start with one new tab for once, close the last tab yourself, or start yagura with
   `yagura --new` (on macOS `open -n -a yagura --args --new`). To always do that, set
-  [`restore`](docs/configuration.md#startup) to `false`.
+  [`restore`](docs/configuration.md#startup) to `false`. After you closed the last tab,
+  the window still opens where it was; with the other two, it does not.
 - If a folder is gone, its pane starts in your home folder, and a line at the bottom says
   so.
 - If yagura crashes or is killed in the first 10 seconds, it does not open the same again,
@@ -221,11 +227,12 @@ conversation](#go-on-with-a-conversation) with one key.
   quit last comes back.
 
 What is written down is only this: the names you gave to tabs, their folders and
-projects, how they are split, on Windows which shell they run, and the word `claude` or
-`codex` for a pane where one of them runs. Not what is on the
-screen, no titles set by programs, no commands or their arguments, no environment
-variables and not where an `ssh` went. It stays on your computer, in a folder that only
-you can read, next to the [colors of the projects](#what-it-does):
+projects, how they are split, on Windows which shell they run, the word `claude` or
+`codex` for a pane where one of them runs, the size and the place of the window, and the
+width of the sidebar. Not what is on the screen, no titles set by programs, no commands
+or their arguments, no environment variables and not where an `ssh` went. It stays on
+your computer, in a folder that only you can read, next to the [colors of the
+projects](#what-it-does):
 
 | | |
 |---|---|

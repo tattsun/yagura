@@ -1,6 +1,7 @@
 //! What was open the last time, and how it comes back: the tabs in their order, how they
 //! are split, and the folder and the shell of every pane. Of an agent that ran there, only
-//! which one it was (see `resume`).
+//! which one it was (see `resume`). The window is where it was and as large as it was (see
+//! `bounds`).
 //!
 //! Each yagura has a file of its own for that. It is written a moment after something
 //! has changed, so it is also there if yagura was killed or the power went off:
@@ -21,7 +22,8 @@
 //! **Which one is brought back.** The latest that no running yagura has. But if another
 //! yagura runs, only one that was left behind by a crash or that is to start again: after
 //! a power cut, two that were open come back when yagura is started twice, and otherwise
-//! a second window is a new one.
+//! a second window is a new one. When the user has closed all tabs, only the window is
+//! left, and any file with tabs goes first.
 //!
 //! **What must never happen** is that yagura does not start. A file that makes no sense
 //! is put aside, one from a later version is left alone, and one that yagura has crashed
@@ -40,6 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::bounds::{Bounds, Fills};
 use crate::diag;
 use crate::pane::{Layout, SplitDir};
 use crate::resume::Agent;
@@ -76,6 +79,9 @@ const LEFT_BEHIND: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// What a yagura has open.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Open {
+    pub window: Option<Bounds>,
+    /// How wide the user has made the sidebar, in logical pixels.
+    pub sidebar: Option<f32>,
     /// In the order of the list.
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -133,6 +139,20 @@ impl Open {
             text += &format!("ended = \"{word}\"\n");
         }
         text += &format!("active = {}\n", self.active);
+        if let Some(sidebar) = self.sidebar {
+            text += &format!("sidebar = {sidebar}\n");
+        }
+        if let Some(Bounds { size, frame, at, fills }) = self.window {
+            text += "\n[window]\n";
+            for (key, pair) in [("size", Some(size)), ("frame", Some(frame)), ("at", at)] {
+                if let Some((a, b)) = pair {
+                    text += &format!("{key} = [{a}, {b}]\n");
+                }
+            }
+            if let Some((_, word)) = Fills::ALL.iter().find(|(value, _)| Some(*value) == fills) {
+                text += &format!("fills = \"{word}\"\n");
+            }
+        }
         for tab in &self.tabs {
             text += "\n[[tabs]]\n";
             let mut set = |key: &str, value: Option<&str>| {
@@ -218,13 +238,40 @@ impl Open {
         table.read("ended", &mut ended, unknown)?;
         table.read("active", &mut active, unknown)?;
         table.read("tabs", &mut tabs, unknown)?;
+        let (mut window, mut sidebar) = (Window(None), None);
+        table.read("window", &mut window, unknown)?;
+        table.read("sidebar", &mut sidebar, unknown)?;
         let mut panes = 0;
         tabs.retain(|tab| {
             panes += tab.panes.len();
             !tab.panes.is_empty() && panes <= MAX_PANES
         });
         let ended = Ended::ALL.iter().find(|(_, word)| *word == ended).map(|(ended, _)| *ended);
-        Ok(Ok((Self { tabs, active }, ended)))
+        Ok(Ok((Self { window: window.0, sidebar, tabs, active }, ended)))
+    }
+}
+
+/// None if there can be no such window.
+struct Window(Option<Bounds>);
+
+impl FromToml for Window {
+    fn from_toml(item: Item, unknown: &mut Vec<Unknown>) -> toml::Result<Self> {
+        let mut table = item.into_table()?;
+        let mut pairs = [None; 3];
+        for (key, pair) in ["size", "frame", "at"].into_iter().zip(&mut pairs) {
+            let mut both = Vec::<f32>::new();
+            table.read(key, &mut both, unknown)?;
+            if let [a, b] = both[..]
+                && a.abs().max(b.abs()) < 100_000.0
+            {
+                *pair = Some((a, b));
+            }
+        }
+        let [size, frame, at] = pairs;
+        let mut fills = String::new();
+        table.read("fills", &mut fills, unknown)?;
+        let fills = Fills::ALL.iter().find(|(_, word)| *word == fills).map(|(fills, _)| *fills);
+        Ok(Self(size.map(|size| Bounds { size, frame: frame.unwrap_or_default(), at, fills })))
     }
 }
 
@@ -390,7 +437,8 @@ impl Place {
             }
         }
         if bring_back {
-            found.sort_by_key(|file| std::cmp::Reverse(file.written));
+            let last = |file: &Found| std::cmp::Reverse(file.written);
+            found.sort_by_key(|file| (file.open.tabs.is_empty(), last(file)));
             let wanted = |file: &Found| !others || file.ended != Some(Ended::Quit);
             if let Some(at) = found.iter().position(wanted) {
                 let Found { place, open, .. } = found.remove(at);
@@ -436,7 +484,9 @@ impl Place {
         file.take(MAX_BYTES + 1).read_to_end(&mut text)?;
         let text = String::from_utf8(text).ok().filter(|text| text.len() as u64 <= MAX_BYTES);
         match text.map_or(Err(Useless::Broken), |text| Open::read(&text)) {
-            Ok((open, ended)) if !open.tabs.is_empty() => Ok(Some((written, open, ended))),
+            Ok((open, ended)) if !open.tabs.is_empty() || open.window.is_some() => {
+                Ok(Some((written, open, ended)))
+            }
             Err(Useless::Newer) => Err(io::Error::other("it is from a later version")),
             Ok(_) | Err(Useless::Broken) => {
                 self.put_aside("it makes no sense")?;
@@ -535,9 +585,8 @@ fn forget_all(folder: &Path) -> io::Result<()> {
 
 /// What is left of a yagura that ends.
 pub enum Last {
-    /// This comes back.
+    /// This comes back. Without tabs if the user has closed them all.
     Open(Open, Ended),
-    /// The user has closed everything.
     Nothing,
     /// What is written down already.
     AsItWas,
@@ -545,6 +594,8 @@ pub enum Last {
 
 enum Order {
     Write(Open),
+    /// What was written down is about to be brought back.
+    Try(Sender<()>),
     /// Says something when it is done.
     End(Last, Sender<()>),
 }
@@ -611,15 +662,27 @@ impl Keeper {
                 return None;
             }
         };
-        if open.is_some() {
-            place.trying();
-        }
-        let survived = open.is_some().then(|| Instant::now() + SURVIVED);
         let (writer, orders) = channel();
-        std::thread::spawn(move || write_down(place, &orders, survived));
+        std::thread::spawn(move || write_down(place, &orders));
         self.writer = Some(writer);
         self.rhythm = Rhythm::default();
         open
+    }
+
+    /// To be called right before the tabs are brought back. If yagura crashes with them, that
+    /// is not tried again.
+    pub fn trying(&self) {
+        self.tell(Order::Try);
+    }
+
+    /// Returns when it is done. But not never, if the disk does not answer.
+    fn tell(&self, order: impl FnOnce(Sender<()>) -> Order) {
+        let Some(writer) = &self.writer else { return };
+        let (tell, done) = channel();
+        let _ = writer.send(order(tell));
+        if done.recv_timeout(Duration::from_secs(5)) == Err(RecvTimeoutError::Timeout) {
+            diag::log("restore: could not write it down in time");
+        }
     }
 
     /// Whether to call [`Self::saw`] now. It is the user who changes what is open, so that
@@ -642,19 +705,15 @@ impl Keeper {
     /// The last thing. When this returns, another yagura can bring back what is written
     /// down.
     pub fn end(&mut self, last: Last) {
-        let Some(writer) = self.writer.take() else { return };
         let last = if self.paused { Last::AsItWas } else { last };
-        let (tell, done) = channel();
-        let _ = writer.send(Order::End(last, tell));
-        // Not for ever, if the disk does not answer.
-        if done.recv_timeout(Duration::from_secs(5)) == Err(RecvTimeoutError::Timeout) {
-            diag::log("restore: could not write it down in time");
-        }
+        self.tell(|done| Order::End(last, done));
+        self.writer = None;
     }
 }
 
 /// The thread of a [`Keeper`].
-fn write_down(place: Place, orders: &Receiver<Order>, mut survived: Option<Instant>) {
+fn write_down(place: Place, orders: &Receiver<Order>) {
+    let mut survived: Option<Instant> = None;
     loop {
         let order = match survived {
             Some(at) => orders.recv_timeout(at.saturating_duration_since(Instant::now())),
@@ -662,6 +721,11 @@ fn write_down(place: Place, orders: &Receiver<Order>, mut survived: Option<Insta
         };
         match order {
             Ok(Order::Write(open)) => place.write_down(&open, None),
+            Ok(Order::Try(done)) => {
+                place.trying();
+                survived = Some(Instant::now() + SURVIVED);
+                let _ = done.send(());
+            }
             Ok(Order::End(last, done)) => {
                 match last {
                     Last::Open(open, ended) => place.write_down(&open, Some(ended)),
@@ -797,7 +861,12 @@ mod tests {
         let layout = Layout::Leaf(0);
         let panes = vec![pane(folder)];
         let tab = Tab { name: None, project: Some(folder.into()), layout, focus: 0, panes };
-        Open { tabs: vec![tab], active: 0 }
+        Open { tabs: vec![tab], ..Open::default() }
+    }
+
+    fn window() -> Bounds {
+        let fills = Some(Fills::Maximized);
+        Bounds { size: (1240.0, 760.5), frame: (16.0, 39.0), at: Some((-1920.0, 25.0)), fills }
     }
 
     fn everything() -> Open {
@@ -828,7 +897,8 @@ mod tests {
         };
         // Whatever a directory can be called.
         let odd = one("/home/me/a\nb\t\"c\" = 1 # \u{1b}[31m\u{7f}日本 🦀\\");
-        Open { tabs: [vec![first], odd.tabs, one("/home/me").tabs].concat(), active: 1 }
+        let tabs = [vec![first], odd.tabs, one("/home/me").tabs].concat();
+        Open { window: Some(window()), sidebar: Some(310.5), tabs, active: 1 }
     }
 
     #[test]
@@ -897,6 +967,28 @@ folder = \"/home/me/app\"
             assert_eq!(read(other), Ok(None), "{other}");
         }
         assert_eq!(read("[\"claude\"]"), Err(Useless::Broken));
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_is_left_out() {
+        let read = |window: &str| {
+            let text = format!("version = 1\nsidebar = 300\n[window]\n{window}\n");
+            let (open, _) = Open::read(&(text + "[[tabs]]\n[[tabs.panes]]\n")).unwrap();
+            assert_eq!((open.sidebar, open.tabs.len()), (Some(300.0), 1));
+            open.window
+        };
+        let normal = Bounds { size: (900.0, 600.5), frame: (0.0, 0.0), at: None, fills: None };
+        assert_eq!(read("size = [900, 600.5]"), Some(normal));
+        let whole = "size = [900, 600.5]\nframe = [2, 30]\nat = [-5, 7]\nfills = \"fullscreen\"";
+        let (frame, at, fills) = ((2.0, 30.0), Some((-5.0, 7.0)), Some(Fills::Fullscreen));
+        assert_eq!(read(whole), Some(Bounds { frame, at, fills, ..normal }));
+        // It opens without what is not known.
+        for odd in ["at = [1]", "at = []", "at = [1, 1e9]", "fills = 'both'", "frame = [1, 2, 3]"] {
+            assert_eq!(read(&format!("size = [900, 600.5]\n{odd}")), Some(normal), "{odd}");
+        }
+        for odd in ["", "at = [1, 2]", "size = [900]", "size = [900, 1e30]"] {
+            assert_eq!(read(odd), None, "{odd}");
+        }
     }
 
     #[test]
@@ -1004,7 +1096,7 @@ folder = \"/home/me/app\"
     #[test]
     fn there_are_not_too_many_panes() {
         let tabs = vec![one("/home/me").tabs.remove(0); MAX_PANES + 10];
-        let (open, _) = Open::read(&Open { tabs, active: 0 }.to_text(None)).unwrap();
+        let (open, _) = Open::read(&Open { tabs, ..Open::default() }.to_text(None)).unwrap();
         assert_eq!(open.tabs.len(), MAX_PANES);
     }
 
@@ -1027,7 +1119,11 @@ folder = \"/home/me/app\"
     /// at by whoever adds it.
     #[test]
     fn there_is_no_place_for_secrets() {
-        let Open { tabs, active: _ } = everything();
+        let Open { window, sidebar: _, tabs, active: _ } = everything();
+        let Bounds { size: _, frame: _, at: _, fills } = window.unwrap();
+        match fills.unwrap() {
+            Fills::Maximized | Fills::Fullscreen => {}
+        }
         let Tab { name: _, project: _, layout: _, focus: _, panes } = &tabs[0];
         let Pane { folder: _, shell, agent } = &panes[1];
         // One of a few.
@@ -1127,6 +1223,25 @@ folder = \"/home/me/app\"
         // Of the others, only what crashed lately is of use to a second yagura.
         assert_eq!(lab.names(), ["1.toml", "3.toml"]);
         assert_eq!(lab.start().1, Some(one("/crashed/lately")));
+    }
+
+    /// When the user has closed all tabs.
+    #[test]
+    fn only_the_window_comes_back() {
+        let lab = Lab::new("window");
+        let only = Open { window: Some(window()), sidebar: Some(280.0), ..Open::default() };
+        lab.leave(&only, Some(Ended::Quit), 0);
+        let (place, open) = lab.start();
+        assert_eq!((place.number, open), (1, Some(only.clone())));
+        // Nobody wants two windows in the same place.
+        assert_eq!(lab.start().1, None);
+        drop(place);
+        // Tabs from before are worth more, and come with a window of their own.
+        lab.leave(&one("/home/me/app"), Some(Ended::Quit), 60);
+        assert_eq!(lab.names(), ["1.toml", "2.toml"]);
+        let (place, open) = lab.start();
+        assert_eq!((place.number, open), (2, Some(one("/home/me/app"))));
+        assert_eq!(lab.names(), ["2.toml"]);
     }
 
     #[test]
@@ -1230,7 +1345,7 @@ folder = \"/home/me/app\"
     #[test]
     fn a_tab_without_any_of_its_folders_belongs_to_home() {
         let tabs = ["/app", "/old", "/lib"].map(|folder| one(folder).tabs.remove(0)).into();
-        let mut open = Open { tabs, active: 0 };
+        let mut open = Open { tabs, ..Open::default() };
         open.tabs[2].panes.push(pane("/old"));
         let there = |_| HashSet::from(["/app", "/lib"].map(PathBuf::from));
         assert_eq!(open.leave_gone_folders(Some(Path::new("/home/me")), |_| true, there), 2);
@@ -1335,7 +1450,6 @@ folder = \"/home/me/app\"
         // Once without, and what is there stays.
         let (mut keeper, open) = start(Some(true), true);
         assert_eq!(open, None);
-        // The user has closed all tabs.
         keeper.end(Last::Nothing);
         let (mut keeper, open) = start(Some(true), false);
         assert_eq!(open, Some(one("/home/me")));
