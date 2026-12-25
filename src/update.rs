@@ -45,12 +45,23 @@ use crate::signature::{PublicKey, Signature, base64};
 /// - if anybody else may have seen a private key, its public half has to go from here
 ///   in the next release. Until then, installed versions still believe it.
 ///
-/// As long as there are none, yagura has no updates at all (see [`POSSIBLE`]).
-const KEYS: &[&str] = &[];
+/// As long as there are none, yagura has no updates at all (see [`possible`]).
+///
+/// release.yml reads the same file. If there are keys in it, a release without a list
+/// that one of them has signed is not published.
+const KEYS: &str = include_str!("update-keys.pem");
 
 /// Whether this yagura could update itself. If not, it must not ask whether it
 /// should, nor look for a new version.
-pub const POSSIBLE: bool = !KEYS.is_empty();
+pub fn possible() -> bool {
+    !keys_in(KEYS).is_empty()
+}
+
+/// Each of the keys in a file, still as PEM. Between them there may be comments.
+fn keys_in(file: &str) -> Vec<&str> {
+    let parts = file.split_inclusive("-----END PUBLIC KEY-----");
+    parts.filter_map(|part| Some(&part[part.find("-----BEGIN PUBLIC KEY-----")?..])).collect()
+}
 
 /// The file for this system.
 const FILE: &str = if cfg!(windows) { "yagura-windows-setup.exe" } else { "yagura-macos.zip" };
@@ -124,7 +135,7 @@ pub enum Refusal {
 #[cfg(any(windows, target_os = "macos"))]
 pub fn read(list: &[u8]) -> Result<Option<Release>, Refusal> {
     let running = Version::new(env!("CARGO_PKG_VERSION")).ok_or(Refusal::Contents)?;
-    read_as(list, FILE, running, |text, signature| signed_by(KEYS, text, signature))
+    read_as(list, FILE, running, |text, signature| signed_by(&keys_in(KEYS), text, signature))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -189,6 +200,11 @@ fn hash(text: &str) -> Option<[u8; 32]> {
     let bytes = text.as_bytes().chunks(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?));
     bytes.collect::<Option<Vec<u8>>>()?.try_into().ok()
 }
+
+/// The other side: what release.yml does.
+#[cfg(all(test, unix))]
+#[path = "../tests/update/release.rs"]
+mod release;
 
 #[cfg(test)]
 mod tests {
@@ -322,12 +338,28 @@ mod tests {
     /// None, or two that work, so that one of them can be replaced.
     #[test]
     fn there_is_a_spare_key() {
-        assert_eq!(POSSIBLE, !KEYS.is_empty());
-        assert!(matches!(KEYS.len(), 0 | 2));
-        for key in KEYS {
-            assert!(PublicKey::from_pem(key).is_some());
-            assert_eq!(KEYS.iter().filter(|other| *other == key).count(), 1);
-            assert!(!TEST_KEYS.contains(key));
+        let keys = keys_in(KEYS);
+        assert_eq!(possible(), !keys.is_empty());
+        assert!(matches!(keys.len(), 0 | 2));
+        let key = |pem: &&str| PublicKey::from_pem(pem).expect("a key that works");
+        let (real, test): (Vec<_>, Vec<_>) =
+            (keys.iter().map(key).collect(), TEST_KEYS.iter().map(key).collect());
+        assert!(real.iter().all(|key| !test.contains(key)));
+        assert!(real.len() < 2 || real[0] != real[1]);
+        // Nothing else is in the file that the release could take for a key, or not.
+        let comments = keys.iter().fold(KEYS.to_string(), |rest, key| rest.replacen(key, "#", 1));
+        assert!(comments.lines().all(|line| line.starts_with('#')), "{comments}");
+        assert!(!comments.contains("-----") && !KEYS.contains('\r'));
+    }
+
+    #[test]
+    fn keys_are_found_between_comments() {
+        assert!(keys_in("").is_empty());
+        assert!(keys_in("# -----BEGIN\n# -----END PUBLIC KEY-----\n").is_empty());
+        let file = format!("# One\n{}# and another\n{}", TEST_KEYS[0], TEST_KEYS[1]);
+        for file in [file.replace("\r\n", "\n"), file.replace('\r', "").replace('\n', "\r\n")] {
+            let keys = keys_in(&file).into_iter().map(PublicKey::from_pem);
+            assert!(keys.eq(TEST_KEYS.into_iter().map(PublicKey::from_pem)));
         }
     }
 
@@ -391,7 +423,7 @@ mod tests {
             assert_eq!(read(BY_1, &TEST_KEYS[1..]), Err(Refusal::Signature));
             assert_eq!(read(BY_1, &[]), Err(Refusal::Signature));
             // As it is now: nobody has a key, so nothing is believed.
-            if !POSSIBLE {
+            if !possible() {
                 assert_eq!(super::super::read(BY_1.as_bytes()), Err(Refusal::Signature));
             }
         }
