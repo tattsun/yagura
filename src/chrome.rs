@@ -8,7 +8,7 @@ use crate::color::Rgb;
 use crate::keys::{caps_width, draw_caps};
 use crate::lang::Hints;
 use crate::pane::Rect;
-use crate::sidebar::{Group, TabRow, draw_state, fade};
+use crate::sidebar::{Button, Group, TabRow, draw_state, fade};
 use crate::theme::{Theme, Tint};
 
 const RADIUS: f32 = 7.0;
@@ -157,21 +157,34 @@ fn draw_input(text: &str, x: f32, middle: f32, right: f32, ink: Rgb, c: &mut Can
     caret.x + caret.w - x
 }
 
+/// Left and right of what the button at the end of the tabs says.
+const SWITCH_PADDING: f32 = 9.0;
+
 /// The tabs in a row at the top.
 pub struct TopTabs<'a> {
     pub groups: &'a [Group],
-    pub new_tab: &'a str,
+    pub new_tab: &'a Button,
+    /// Puts them in the sidebar.
+    pub switch: &'a Button,
 }
 
 impl TopTabs<'_> {
     pub fn draw(&self, bar: Rect, theme: &Theme, c: &mut Canvas) {
+        /// As wide as a tab gets, and how much of that the words of a button may not
+        /// take from it.
+        const TAB: (f32, f32) = (190.0, 150.0);
         c.fill(bar, theme.sidebar);
         c.click(bar, Hit::Nothing);
         let gap = c.px(4.0);
-        let button_w = c.width(self.new_tab, Font::NORMAL) + c.px(24.0);
-        let room = bar.w - button_w - gap;
+        let button_w = c.width("+", Font::NORMAL) + c.px(24.0);
         let count: usize = self.groups.iter().map(|group| group.tabs.len()).sum();
-        let each = (room / count.max(1) as f32).min(c.px(190.0));
+        let room = |switch_w: f32| bar.w - switch_w - button_w - gap;
+        // In a very small window, there is a key for it.
+        let least = count as f32 * c.px(TAB.1);
+        let switch =
+            (bar.w >= c.px(180.0)).then(|| self.switch_for(|w| room(w) >= least, c));
+        let room = room(switch.as_ref().map_or(0.0, |(_, w)| *w));
+        let each = (room / count.max(1) as f32).min(c.px(TAB.0));
         let middle = bar.y + bar.h / 2.0;
         let start = |i: usize| bar.x + gap + i as f32 * each;
         let mut tabs = Vec::with_capacity(count);
@@ -195,11 +208,40 @@ impl TopTabs<'_> {
             self.draw_tab(pill, middle, tab, theme.project(color), theme, c);
             c.fade = None;
         }
-        let x = start(count);
-        let button = Rect { x, w: button_w, ..bar };
+        let button = Rect { x: start(count), w: button_w, ..bar };
         c.click(button, Hit::NewTab);
-        let left = x + c.px(12.0);
-        c.text(self.new_tab, Font::NORMAL, theme.soft_text, left, middle, button_w - c.px(12.0));
+        let plate = |all: Rect, c: &Canvas| {
+            let (x, w) = (all.x.round(), (all.w - gap).round());
+            Rect { x, y: bar.y + c.px(4.0), w, h: bar.h - c.px(8.0) }
+        };
+        let ink = if self.new_tab.hovered { theme.hovered_ink } else { theme.soft_text };
+        if self.new_tab.hovered {
+            c.round(plate(button, c), theme.hovered, c.px(RADIUS));
+        }
+        let left = button.x + (button_w - gap - c.width("+", Font::NORMAL)) / 2.0;
+        c.text("+", Font::NORMAL, ink, left, middle, button_w);
+        if let Some((switch, w)) = switch {
+            // At the end of the window, so that it stays where it is.
+            let all = Rect { x: bar.x + bar.w - w, w, ..bar };
+            c.click(all, Hit::SwitchList);
+            switch.draw(plate(all, c), Hit::SwitchList, c.px(SWITCH_PADDING), theme, c);
+        }
+    }
+
+    /// The button at the right end with as much of what it says as `fits` allows,
+    /// and how wide that is.
+    fn switch_for(&self, fits: impl Fn(f32) -> bool, c: &mut Canvas) -> (Button, f32) {
+        let Button { mark, label, keys, hovered } = self.switch.clone();
+        let none = String::new;
+        let mut choices = [(label, keys.clone()), (none(), keys), (none(), none())]
+            .map(|(label, keys)| Button { mark, label, keys, hovered })
+            .map(|button| {
+                let w = button.width(c.px(SWITCH_PADDING), c) + c.px(4.0);
+                (button, w)
+            })
+            .into_iter();
+        let last = choices.next_back().expect("there are three");
+        choices.find(|(_, w)| fits(*w)).unwrap_or(last)
     }
 
     fn draw_tab(
@@ -532,9 +574,10 @@ fn wrap(text: &str, font: Font, width: f32, c: &mut Canvas) -> Vec<String> {
 pub mod tests {
     use super::*;
     use crate::canvas::tests::{Monospace, metrics};
-    use crate::canvas::{Label, Measure, Picture};
+    use crate::canvas::{Label, Measure, Picture, TabsAt};
     use crate::color::Palette;
     use crate::lang::Lang;
+    use crate::sidebar::tests::button;
 
     pub const SIZES: [(f32, f32); 6] =
         [(1100.0, 750.0), (2560.0, 1400.0), (640.0, 400.0), (300.0, 200.0), (150.0, 90.0), (60.0, 40.0)];
@@ -670,7 +713,9 @@ pub mod tests {
             let groups: Vec<_> = groups.collect();
             for (w, _) in SIZES {
                 let picture = draw(w, BAR, 1.0, |bar, theme, c| {
-                    TopTabs { groups: &groups, new_tab: "+" }.draw(bar, theme, c);
+                    let new_tab = &button(None, "New tab", "Ctrl+B c");
+                    let switch = &button(Some(TabsAt::Left), "Sidebar", "Ctrl+Shift+B");
+                    TopTabs { groups: &groups, new_tab, switch }.draw(bar, theme, c);
                 });
                 let hits = picture.hits.iter().filter(|(rect, hit)| {
                     assert!(rect.x + rect.w <= w.max(110.0), "{hit:?} in {w}");
@@ -685,6 +730,29 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    /// The button that puts the tabs in the sidebar is at the right end whatever is
+    /// open, and says as much as the tabs leave room for.
+    #[test]
+    fn the_tabs_at_the_top_can_go_back_to_the_sidebar() {
+        let said = |count: usize, w: f32| -> Vec<String> {
+            let tabs = (0..count).map(|i| row(i, State::Idle)).collect();
+            let groups = [Group { name: "harbor".into(), color: 0, tabs }];
+            let picture = draw(w, BAR, 1.0, |bar, theme, c| {
+                let new_tab = &button(None, "New tab", "Ctrl+B c");
+                let switch = &button(Some(TabsAt::Left), "Sidebar", "Ctrl+Shift+B");
+                TopTabs { groups: &groups, new_tab, switch }.draw(bar, theme, c);
+            });
+            assert_eq!(picture.hit(w as f64 - 1.0, 0.0), Some(Hit::SwitchList), "{count} in {w}");
+            let labels = picture.layers[0].labels.iter().map(|label| label.text.clone());
+            labels.filter(|text| text.contains("Sidebar") || text.contains("Ctrl")).collect()
+        };
+        assert_eq!(said(2, 1240.0), ["Sidebar", "Ctrl+Shift+B"]);
+        assert_eq!(said(6, 1240.0), ["Ctrl+Shift+B"]);
+        assert_eq!(said(12, 1240.0), [""; 0]);
+        assert_eq!(said(45, 640.0), [""; 0]);
+        assert_eq!(said(1, 300.0), [""; 0]);
     }
 
     #[test]

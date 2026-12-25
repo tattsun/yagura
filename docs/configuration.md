@@ -110,7 +110,7 @@ palette = [
 
 | Setting | Type | Default | Meaning |
 |---|---|---|---|
-| `tab_list` | string | `"sidebar"` | Where the tabs are: `"sidebar"` (on the left, grouped by project) or `"top"`. A key switches between the two until the file changes next. |
+| `tab_list` | string | `"sidebar"` | Where the tabs are: `"sidebar"` (on the left, grouped by project) or `"top"`. A button next to the tabs and [a key](../README.md#keys) switch between the two until the file changes next. |
 | `sidebar_width` | number | automatic | Width of the sidebar in logical pixels, kept between 10 and 60 characters. You can also drag its edge; the width you drag to is not saved. |
 | `language` | string | `"auto"` | The language of yagura's own text: `"en"` for English, `"ja"` for Japanese, or `"auto"`: Japanese if your system is in Japanese, otherwise English. |
 

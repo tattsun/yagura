@@ -13,6 +13,7 @@ use crate::config::Message;
 use crate::drag::Refusal;
 use crate::keys::Key;
 use crate::pane::Toward;
+use crate::shortcuts::Os;
 use crate::title;
 use crate::toml::{Problem, Type, Wanted, What};
 
@@ -60,6 +61,16 @@ impl Lang {
 
     pub fn new_tab(self) -> &'static str {
         self.pick("New tab", "新規タブ")
+    }
+
+    /// On the buttons that put the tabs somewhere else: at the top of the window,
+    /// and from there back in the sidebar.
+    pub fn tabs_at_top(self) -> &'static str {
+        self.pick("Tabs on top", "タブを上に")
+    }
+
+    pub fn tabs_in_sidebar(self) -> &'static str {
+        self.pick("Sidebar", "サイドバー")
     }
 
     /// In front of what is typed to search the scrollback.
@@ -331,8 +342,42 @@ impl Lang {
     }
 
     /// The title of that list.
-    pub fn prefix_keys_title(self, prefix: &str) -> String {
-        self.pick(format!("Keys after {prefix}"), format!("{prefix} に続けて押すキー"))
+    pub fn keys(self) -> &'static str {
+        self.pick("Keys", "キーの一覧")
+    }
+
+    /// The keys that work without the prefix, in the order of the README. Two keys
+    /// have a space between them, as in all of the list.
+    fn shortcuts(self, os: Os) -> Vec<(String, &'static str)> {
+        let mac = os == Os::Mac;
+        // With one more key held than the others.
+        let more = |key: &str| if mac { format!("⌘⇧{key}") } else { format!("Ctrl+Shift+Alt+{key}") };
+        let both = |one: &str, other: &str| format!("{} {}", os.chord(one), os.chord(other));
+        let arrow = self.pick("Arrow", "矢印");
+        let (tabs, arrow) = match mac {
+            true => (both("}", "{"), format!("⌘⌥{arrow}")),
+            false => ("Ctrl+Tab Ctrl+Shift+Tab".into(), os.chord(arrow)),
+        };
+        // The other systems have only one shell to offer.
+        let pick = (os == Os::Windows)
+            .then(|| (more("T"), self.pick("New tab, pick a shell", "シェルを選んで新しいタブ")));
+        let mut keys = vec![(os.chord("T"), self.pick("New tab", "新しいタブ"))];
+        keys.extend(pick);
+        keys.extend([
+            (os.chord("W"), self.pick("Close the pane", "ペインを閉じる")),
+            (tabs, self.pick("Next, previous tab", "次のタブ、前のタブ")),
+            (os.chord("1-9"), self.pick("Go to tab 1 to 9", "1〜9番目のタブ")),
+            (os.chord("J"), self.pick("Next tab to look at", "入力待ちか完了のタブ")),
+            (os.chord("P"), self.pick("Find a tab", "タブを探す")),
+            (os.chord("B"), self.pick("Tabs on top, and back", "タブを上に、左に")),
+            (os.chord("D"), self.pick("Split right", "右に分割")),
+            (more("D"), self.pick("Split down", "下に分割")),
+            (both("]", "["), self.pick("Next, previous pane", "次のペイン、前のペイン")),
+            (arrow, self.pick("Go to the pane there", "その方向のペインへ")),
+            (os.chord("F"), self.pick("Search", "検索")),
+            (both("C", "V"), self.pick("Copy, paste", "コピー、貼り付け")),
+        ]);
+        keys
     }
 
     /// All keys after the prefix and what they do, in groups. Two keys have a
@@ -340,40 +385,41 @@ impl Lang {
     fn prefix_keys(self) -> Vec<(&'static str, Hints)> {
         let arrow = self.pick("Arrow", "矢印");
         vec![
-            (self.pick("Tabs", "タブ"), vec![
+            (self.pick("general", "全般"), vec![
+                ("?", self.pick("This list", "この一覧")),
+                ("[", self.pick("Copy mode", "コピーモード")),
+                ("]", self.pick("Paste", "貼り付け")),
+            ]),
+            (self.pick("tabs", "タブ"), vec![
                 ("c", self.pick("New tab", "新しいタブ")),
                 ("n p", self.pick("Next, previous tab", "次のタブ、前のタブ")),
-                ("l", self.pick("The tab you were in before", "直前のタブ")),
+                ("l", self.pick("The tab you came from", "直前のタブ")),
                 ("1-9 0", self.pick("Go to tab 1 to 9, 10", "1〜9番目、10番目のタブ")),
                 ("w f", self.pick("Find a tab", "タブを探す")),
                 (",", self.pick("Rename the tab", "タブの名前を変える")),
                 ("&", self.pick("Close the tab", "タブを閉じる")),
             ]),
-            (self.pick("Panes", "ペイン"), vec![
-                ("% \"", self.pick("Split to the right, down", "右に分割、下に分割")),
+            (self.pick("panes", "ペイン"), vec![
+                ("% \"", self.pick("Split right, down", "右に分割、下に分割")),
                 (arrow, self.pick("Go to the pane there", "その方向のペインへ")),
-                ("o ;", self.pick("Next pane, the one before", "次のペイン、直前のペイン")),
-                ("q", self.pick("Number them, to go to one", "番号を出して選ぶ")),
+                ("o ;", self.pick("Next, last used pane", "次のペイン、直前のペイン")),
+                ("q", self.pick("Pick one by its number", "番号を出して選ぶ")),
                 ("z", self.pick("Zoom, and back", "最大化と、その取り消し")),
-                ("{ }", self.pick("Swap with previous, next", "前、次のペインと入れ替え")),
-                ("!", self.pick("Move to a tab of its own", "独立したタブに")),
+                ("{ }", self.pick("Swap: previous, next", "前、次のペインと入れ替え")),
+                ("!", self.pick("Make it a tab", "独立したタブに")),
                 ("x", self.pick("Close the pane", "ペインを閉じる")),
-            ]),
-            (self.pick("Size and layout", "大きさと並べ方"), vec![
                 (self.pick("Ctrl+Arrow", "Ctrl+矢印"), self.pick("Move an edge", "境界を動かす")),
                 (self.pick("Alt+Arrow", "Alt+矢印"), self.pick("The same, by 5", "境界を5ずつ動かす")),
+            ]),
+            (self.pick("layout", "並べ方"), vec![
                 ("E", self.pick("Make all the same size", "大きさをそろえる")),
                 ("Ctrl+o", self.pick("Rotate the panes", "位置を順に送る")),
                 ("Space", self.pick("Next of these five:", "次の並べ方(下の5つ)")),
                 ("Alt+1", self.pick("Side by side", "左右に並べる")),
                 ("Alt+2", self.pick("Stacked", "上下に並べる")),
-                ("Alt+3", self.pick("A large one at the top", "大きいペインを上に")),
-                ("Alt+4", self.pick("A large one on the left", "大きいペインを左に")),
+                ("Alt+3", self.pick("Large one at the top", "大きいペインを上に")),
+                ("Alt+4", self.pick("Large one on the left", "大きいペインを左に")),
                 ("Alt+5", self.pick("Tiled", "タイル状")),
-            ]),
-            (self.pick("Text", "文字"), vec![
-                ("[", self.pick("Copy mode", "コピーモード")),
-                ("]", self.pick("Paste", "貼り付け")),
             ]),
         ]
     }
@@ -394,15 +440,18 @@ impl Lang {
         ]
     }
 
-    /// The list of all these keys. `prefix` twice sends it to the program.
-    pub fn all_keys(self, prefix: &str) -> Vec<(String, Vec<Key>)> {
-        let mut groups = self.prefix_keys();
-        groups.push((self.pick("In copy mode", "コピーモードの中"), self.copy_keys()));
-        let mut groups: Vec<_> =
-            groups.into_iter().map(|(name, keys)| (name.to_string(), Key::all(keys))).collect();
-        let text = &mut groups[3].1;
-        text.push(Key { keys: prefix.into(), does: self.send_prefix(prefix) });
-        text.extend(Key::all(vec![("?", self.pick("This list", "この一覧"))]));
+    /// The list of all these keys: first those that need no prefix. `prefix` twice
+    /// sends it to the program.
+    pub fn all_keys(self, prefix: &str, os: Os) -> Vec<(String, Vec<Key>)> {
+        let any_time = self.shortcuts(os).into_iter();
+        let any_time = any_time.map(|(keys, does)| Key { keys, does: does.into() }).collect();
+        let mut groups = vec![(self.pick("At any time", "いつでも").to_string(), any_time)];
+        groups.extend(self.prefix_keys().into_iter().map(|(name, keys)| {
+            let after = self.pick(format!("After {prefix}: "), format!("{prefix} のあと: "));
+            (after + name, Key::all(keys))
+        }));
+        groups[1].1.push(Key { keys: prefix.into(), does: self.send_prefix(prefix) });
+        groups.push((self.pick("In copy mode", "コピーモードの中").into(), Key::all(self.copy_keys())));
         groups
     }
 
@@ -716,8 +765,9 @@ mod tests {
     fn the_list_of_keys_is_complete() {
         use crate::copy_mode::Command;
         use crate::prefix::Press;
-        let all = Lang::En.all_keys("Ctrl+B");
-        let (in_copy_mode, after_prefix) = all.split_last().unwrap();
+        let all = Lang::En.all_keys("Ctrl+B", Os::HERE);
+        // The first ones are checked in `shortcuts`.
+        let (in_copy_mode, after_prefix) = all[1..].split_last().unwrap();
         let after_prefix = after_prefix.iter().flat_map(|(_, keys)| keys);
         let listed: Vec<&str> = after_prefix.flat_map(|key| key.keys.split(' ')).collect();
         // Of the capital letters, only E.

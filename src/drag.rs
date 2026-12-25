@@ -19,7 +19,7 @@ use winit::window::CursorIcon;
 
 use super::WinState;
 use crate::agent::State;
-use crate::canvas::{Canvas, Font, Places};
+use crate::canvas::{Canvas, Font, Hit, Places};
 use crate::lang::{Hints, Lang};
 use crate::order::{self, Dragged};
 use crate::pane::{Layout, Recent, Rect, Room, Toward};
@@ -214,10 +214,10 @@ impl WinState {
         }
     }
 
-    /// The mouse is on the name of this pane now.
-    pub fn hover(&mut self, pane: Option<u64>) {
-        if pane != self.hovered {
-            self.hovered = pane;
+    /// The mouse is on this now, or on nothing that shows it.
+    pub fn hover(&mut self, hit: Option<Hit>) {
+        if hit != self.hovered {
+            self.hovered = hit;
             self.window.request_redraw();
         }
     }
