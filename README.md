@@ -228,11 +228,11 @@ With Wayland, only the size comes back: the system decides on the place.
 
 What is written down is only this: the names you gave to tabs, their folders and
 projects, how they are split, on Windows which shell they run, the word `claude` or
-`codex` for a pane where one of them runs, the size and the place of the window, and the
-width of the sidebar. Not what is on the screen, no titles set by programs, no commands
-or their arguments, no environment variables and not where an `ssh` went. It stays on
-your computer, in a folder that only you can read, next to the [colors of the
-projects](#what-it-does):
+`codex` for a pane where one of them runs and the number of its conversation, the size
+and the place of the window, and the width of the sidebar. Not what is on the screen,
+no titles set by programs, no commands or their arguments, no environment variables and
+not where an `ssh` went. It stays on your computer, in a folder that only you can read,
+next to the [colors of the projects](#what-it-does):
 
 | | |
 |---|---|
@@ -248,14 +248,24 @@ yagura types the command that goes on with the conversation:
 
 | | |
 |---|---|
-| One pane with it in that folder | `claude --continue` or `codex resume --last`: the latest conversation of the folder |
-| Several of them in the same folder, or one that you have started there since | `claude --resume` or `codex resume`: you choose from its list |
+| The agent has said which conversation it was | `claude --resume` or `codex resume` with its number: that conversation |
+| It has not, and there was one pane with it in that folder | `claude --continue` or `codex resume --last`: the latest conversation of the folder |
+| It has not, and there were several of them in the same folder, or you have started one there since | `claude --resume` or `codex resume`: you choose from its list |
 
 Nothing runs before you ask for it. As soon as you type anything yourself into the pane,
 the offer is gone.
 
-- yagura knows which agent ran in which folder, and not which conversation it was. If you
-  have used the agent there in another terminal since, that is the latest one.
+- Codex says which conversation it is in, with the [Program Resume
+  Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (OSC 7577,
+  revision 0.6), once there is something in it. It does not on Windows, with a
+  `CODEX_HOME` of your own, or if it may write everywhere. Claude Code does not, unless
+  you give it a [hook](https://code.claude.com/docs/en/hooks) for that.
+- Without that, yagura only knows which agent ran in which folder. If you have used the
+  agent there in another terminal since, that is the latest conversation.
+- yagura never runs a command that a program sends with this protocol. All it takes from
+  it is the number of the conversation. It only listens to programs that were started in
+  the pane, and not to what comes over `ssh` or is in a file, and it does not listen at
+  all if it runs as root or administrator.
 - What you started the agent with, such as `--model`, is not written down, and so not in
   the command either.
 - Panes with cmd have no such offer: cmd would rather run a `claude.bat` that lies in the

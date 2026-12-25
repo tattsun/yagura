@@ -169,7 +169,7 @@ impl TermSession {
             cell_height: cell_h,
         };
         let mut options = tty::Options::default();
-        let recall = recall::Token::new().filter(|_| recalls);
+        let recall = recalls.then(recall::Token::for_pane).flatten();
         if let Some(token) = &recall {
             options.env.insert(recall::VARIABLE.into(), token.as_str().into());
         }

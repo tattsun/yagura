@@ -40,13 +40,14 @@ const MAX_KNOWN: usize = 64;
 pub struct Token(String);
 
 impl Token {
-    /// None if yagura should not listen here: with the rights of an administrator, it would
-    /// have more of them than some of the programs that report. Or if there is nothing
-    /// random in this system.
-    pub fn new() -> Option<Self> {
-        if has_all_rights() {
-            return None;
-        }
+    /// For a pane in which yagura may listen. With the rights of an administrator, it does
+    /// not: it would have more of them than some of the programs that report.
+    pub fn for_pane() -> Option<Self> {
+        if has_all_rights() { None } else { Self::new() }
+    }
+
+    /// None if there is nothing random in this system.
+    fn new() -> Option<Self> {
         let mut bytes = [0; 32];
         fill_randomly(&mut bytes).then(|| Self(hex(&bytes)))
     }
@@ -263,6 +264,11 @@ fn is_absolute(path: &str) -> bool {
 pub mod tests {
     use super::*;
     use crate::status::tests::encode;
+
+    /// Whoever runs the tests.
+    pub fn token() -> Token {
+        Token::new().unwrap()
+    }
 
     const TOKEN: &str = "dummy-token-replace-me";
     const T: u64 = 1_795_543_200;
@@ -522,8 +528,7 @@ pub mod tests {
 
     #[test]
     fn no_two_tokens_are_the_same() {
-        // There is none if the tests run as root.
-        let (Some(one), Some(two)) = (Token::new(), Token::new()) else { return };
+        let [one, two] = [Token::new(), Token::new()].map(Option::unwrap);
         assert_ne!(one.0, two.0);
         assert!(one.0.len() == 64 && one.0.bytes().all(|b| b.is_ascii_alphanumeric()));
     }

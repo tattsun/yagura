@@ -122,7 +122,7 @@ mod tests {
 
     use super::*;
     use crate::procinfo::{self, Pid};
-    use crate::recall::{self, Token};
+    use crate::recall;
     use crate::resume::Agent;
     use crate::status::Says;
     use crate::status::tests::encode;
@@ -153,17 +153,15 @@ mod tests {
             let args = ["tap::tests::child", "--exact", "--ignored", "--nocapture"];
             let shell = tty::Shell::new(program, args.map(String::from).to_vec());
             let mut options = tty::Options { shell: Some(shell), ..tty::Options::default() };
-            // There is none if the tests run as root.
-            let token = Token::new();
-            let known = token.as_ref().map(|token| token.as_str().into());
-            options.env.extend(known.map(|token| (recall::VARIABLE.to_string(), token)));
+            let token = recall::tests::token();
+            options.env.insert(recall::VARIABLE.into(), token.as_str().into());
             let size = WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
             let (sender, events) = channel();
             let ear = Ear(sender);
             let grid = GridSize { cols: 80, rows: 24 };
             let term = Arc::new(FairMutex::new(Term::new(Config::default(), &grid, ear.clone())));
             let records = Arc::new(Mutex::new(Records::default()));
-            let recalls = Arc::new(Mutex::new(Recalls::new(token)));
+            let recalls = Arc::new(Mutex::new(Recalls::new(Some(token))));
             let pty = tty::new(&options, size, 0).unwrap();
             #[cfg(unix)]
             let pid = pty.child().id();
@@ -208,22 +206,19 @@ mod tests {
         let running = Running::start();
         assert_eq!(running.says(Says::Blocked), "Really?");
         // It has said how to go on with it before that.
-        let listens = Token::new().is_some();
         let start = Instant::now();
-        let its_own = loop {
-            let kin = |pid| procinfo::kin(pid, running.pid);
-            let id = running.recalls.lock().unwrap().of(Some(Agent::Codex), start, kin);
-            // On Windows, it takes a moment until the processes are known.
-            if id.is_some() || !listens || start.elapsed() > Duration::from_secs(5) {
-                break id;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        let conversation = |of: Pid| {
+            let kin = |pid| procinfo::kin(pid, of);
+            running.recalls.lock().unwrap().of(Some(Agent::Codex), start, kin)
         };
-        assert_eq!(its_own.is_some(), listens);
-        let mut recalls = running.recalls.lock().unwrap();
-        let elsewhere = |pid| procinfo::kin(pid, Pid::Local(1));
-        assert_eq!(recalls.of(Some(Agent::Claude), start, elsewhere), None);
-        drop(recalls);
+        while conversation(running.pid).is_none() {
+            // On Windows, it takes a moment until the processes are known.
+            assert!(start.elapsed() < Duration::from_secs(20), "it has not said it");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // It runs below the tests, and not below itself.
+        let tests = conversation(Pid::Local(std::process::id()));
+        assert_eq!((tests.is_some(), conversation(Pid::Local(u32::MAX))), (true, None));
         running.notifier.notify(&b"y"[..]);
         let answers = running.says(Says::Done);
         if cfg!(unix) {
@@ -248,10 +243,8 @@ mod tests {
             }
         });
         let mut say = |text: &str| output.write_all(text.as_bytes()).unwrap();
-        if std::env::var_os(recall::VARIABLE).is_some() {
-            let id = "0199a213-81c0-7800-8aa1-bbab2a035a53";
-            say(&recall::tests::from_here(&["codex", "resume", id]));
-        }
+        let id = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+        say(&recall::tests::from_here(&["codex", "resume", id]));
         say(&format!("one\x1b]7501;state=blocked:msg={}\x1b\\two\r\n", encode(b"Really?")));
         keys.recv().unwrap();
         say("\x1b]7501;?\x07\x1b[c");
