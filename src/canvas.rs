@@ -28,6 +28,33 @@ pub struct Metrics {
     pub cell: (f32, f32),
     /// Of the window (2 on a Retina display).
     pub scale: f32,
+    pub air: Air,
+}
+
+/// How much space there is between things: from 0, where every character counts, to
+/// 1, as in the design, which was made for a large window. It grows little by little
+/// with the window, so that nothing jumps while the user resizes it, and nothing
+/// changes back and forth. What goes from left to right only depends on the width:
+/// a program must not break its lines anew because the window got higher.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Air {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Air {
+    /// From where to where a window gets more of it, in the design: about 1540 to 2110
+    /// pixels wide and 920 to 1320 high with the usual text. A window that fills the
+    /// screen of a small laptop has none.
+    const WIDTH: (f32, f32) = (1331.0, 1830.0);
+    const HEIGHT: (f32, f32) = (797.0, 1144.0);
+
+    pub fn of(window: (f32, f32), font_px: f32) -> Self {
+        let part = |length: f32, (from, to): (f32, f32)| {
+            ((length * DESIGN_FONT_PX / font_px - from) / (to - from)).clamp(0.0, 1.0)
+        };
+        Self { x: part(window.0, Self::WIDTH), y: part(window.1, Self::HEIGHT) }
+    }
 }
 
 impl Metrics {
@@ -35,6 +62,28 @@ impl Metrics {
     /// scale of the window.
     pub fn px(&self, length: f32) -> f32 {
         (length * self.font_px / DESIGN_FONT_PX).round()
+    }
+
+    /// A width that has more or less air in it: one length in the design for a small
+    /// window, and one for a large one.
+    pub fn airy_x(&self, tight: f32, roomy: f32) -> f32 {
+        self.exact_x(tight, roomy).round()
+    }
+
+    /// The same for a height.
+    pub fn airy_y(&self, tight: f32, roomy: f32) -> f32 {
+        self.exact_y(tight, roomy).round()
+    }
+
+    /// The same, but not in whole pixels. What a terminal has room for is counted with
+    /// these: if several lengths got a pixel longer at once, a window that is one pixel
+    /// wider would have a column less.
+    pub fn exact_x(&self, tight: f32, roomy: f32) -> f32 {
+        (tight + (roomy - tight) * self.air.x) * self.font_px / DESIGN_FONT_PX
+    }
+
+    pub fn exact_y(&self, tight: f32, roomy: f32) -> f32 {
+        (tight + (roomy - tight) * self.air.y) * self.font_px / DESIGN_FONT_PX
     }
 
     /// The width of a thin line. Lines follow the scale only: next to large text
@@ -442,8 +491,14 @@ pub mod tests {
 
     /// Text 15 points large, as it is without settings.
     pub fn metrics(scale: f32) -> Metrics {
+        metrics_in((1440.0 * scale, 800.0 * scale), scale)
+    }
+
+    /// The same in a window of that size.
+    pub fn metrics_in(window: (f32, f32), scale: f32) -> Metrics {
         let font_px = 15.0 * scale;
-        Metrics { font_px, cell: ((font_px * 0.6).round(), (font_px * 1.35).round()), scale }
+        let cell = ((font_px * 0.6).round(), (font_px * 1.35).round());
+        Metrics { font_px, cell, scale, air: Air::of(window, font_px) }
     }
 
     #[test]

@@ -16,7 +16,7 @@ use cosmic_text::{
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
-use crate::canvas::{Cut, Font, Label, Layer, Measure, Metrics as Lengths, Picture, Shape};
+use crate::canvas::{Air, Cut, Font, Label, Layer, Measure, Metrics as Lengths, Picture, Shape};
 use crate::color::Rgb;
 use crate::diag;
 use crate::error::{Result, chain};
@@ -684,7 +684,8 @@ impl Gfx {
 
     pub fn metrics(&self) -> Lengths {
         let cell = (self.cell_w, self.cell_h);
-        Lengths { font_px: self.texts.lines.font_px, cell, scale: self.scale }
+        let font_px = self.texts.lines.font_px;
+        Lengths { font_px, cell, scale: self.scale, air: Air::of(self.size(), font_px) }
     }
 
     /// The language the OS is in, as a locale without its region ("ja").
