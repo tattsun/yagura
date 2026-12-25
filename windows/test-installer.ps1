@@ -1,0 +1,131 @@
+# Builds the installer with the debug yagura.exe of `cargo test`, and installs and
+# updates yagura with it, by hand and as a yagura does that updates itself.
+#
+#   cargo test --locked --target x86_64-pc-windows-msvc
+#   windows\test-installer.ps1
+#
+# Only for CI: it would replace the yagura that is installed for you, and remove it in
+# the end.
+param([string] $Script = "$PSScriptRoot\yagura.iss")
+
+$ErrorActionPreference = 'Stop'
+if (-not $env:CI) { throw 'This is for CI: it replaces and removes the installed yagura.' }
+
+$work = Join-Path ([IO.Path]::GetTempPath()) "yagura-installer-$PID"
+New-Item -ItemType Directory $work | Out-Null
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q /DProfile=debug "/O$work" $Script
+if ($LASTEXITCODE) { throw 'ISCC failed' }
+$setup = "$work\yagura-windows-setup.exe"
+
+# With a space, as a folder of one's own may have.
+$dir = "$work\in here"
+$exe = "$dir\yagura.exe"
+$new = (Get-FileHash "$PSScriptRoot\..\target\x86_64-pc-windows-msvc\debug\yagura.exe").Hash
+
+function Check($what, $ok) {
+    if (-not $ok) { throw "Not so: $what" }
+    "  ok: $what"
+}
+
+# What is installed before an update: something at the end of the file makes it another
+# one, and it still runs.
+function Set-Old {
+    [IO.File]::AppendAllText($exe, 'old')
+    $script:old = (Get-FileHash $exe).Hash
+}
+function Test-Exe($hash) { (Get-FileHash $exe).Hash -eq $hash }
+
+function Get-Yagura { @(Get-Process yagura -ErrorAction Ignore | Where-Object Path -eq $exe) }
+function Start-Yagura {
+    $process = Start-Process $exe -PassThru
+    Start-Sleep 2
+    if ($process.HasExited) { throw "yagura does not run here: $($process.ExitCode)" }
+    $process
+}
+function Stop-Yagura {
+    Get-Yagura | ForEach-Object { $_.Kill(); $_.WaitForExit() }
+}
+
+# Starts the installer as somebody does who wants no questions.
+function Start-Setup($name, $more) {
+    "$name $more" | Out-Host
+    $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/SP-', '/NORESTART', '/NOCANCEL',
+        '/NOCLOSEAPPLICATIONS', '/CURRENTUSER', "/DIR=`"$dir`"", "/LOG=`"$work\$name.log`"") + $more
+    $script:start = Get-Date
+    Start-Process $setup -ArgumentList $arguments -PassThru
+}
+# Its exit code, and in $seconds how long it took.
+function Wait-Setup($process) {
+    if (-not $process.WaitForExit(90000)) { $process.Kill($true); throw 'Setup does not end' }
+    $script:seconds = ((Get-Date) - $start).TotalSeconds
+    $process.ExitCode
+}
+function Invoke-Setup($name, $more) { Wait-Setup (Start-Setup $name $more) }
+
+try {
+    # By hand, without the two parameters: it neither waits nor starts anything.
+    $code = Invoke-Setup 'first' @()
+    Check 'it is installed' (($code -eq 0) -and (Test-Exe $new))
+    Check 'nothing was started' ((Get-Yagura).Count -eq 0)
+
+    foreach ($none in @(), @('/UPDATE=0', '/RELAUNCH=0')) {
+        Set-Old
+        $yagura = Start-Yagura
+        $code = Invoke-Setup 'in-use' $none
+        Check 'it gives up at once' (($code -eq 5) -and ($seconds -lt 20))
+        Check 'the old one is still there and runs' ((Test-Exe $old) -and -not $yagura.HasExited)
+        Check 'nothing else was started' ((Get-Yagura).Count -eq 1)
+        Stop-Yagura
+
+        $code = Invoke-Setup 'over-it' $none
+        Check 'the new one is there' (($code -eq 0) -and (Test-Exe $new))
+        Check 'nothing was started' ((Get-Yagura).Count -eq 0)
+    }
+
+    # As an update: yagura still runs for a moment.
+    Set-Old
+    $yagura = Start-Yagura
+    $process = Start-Setup 'update' @('/UPDATE=1')
+    Start-Sleep 8
+    Check 'it waits' (-not $process.HasExited -and (Test-Exe $old))
+    Stop-Yagura
+    $code = Wait-Setup $process
+    Check 'then the new one is there' (($code -eq 0) -and (Test-Exe $new))
+    Check 'nothing was started' ((Get-Yagura).Count -eq 0)
+
+    # The same, and back again at once.
+    Set-Old
+    $yagura = Start-Yagura
+    $process = Start-Setup 'relaunch' @('/UPDATE=1', '/RELAUNCH=1')
+    Start-Sleep 3
+    Stop-Yagura
+    $code = Wait-Setup $process
+    Check 'the new one is there' (($code -eq 0) -and (Test-Exe $new))
+    Start-Sleep 2
+    Check 'and it runs' ((Get-Yagura).Count -eq 1)
+    Stop-Yagura
+
+    # The power went off at the wrong moment.
+    Remove-Item $exe
+    $code = Invoke-Setup 'missing' @('/UPDATE=1')
+    Check 'it is there again' (($code -eq 0) -and (Test-Exe $new) -and ($seconds -lt 20))
+
+    # yagura does not end.
+    Set-Old
+    $yagura = Start-Yagura
+    $code = Invoke-Setup 'too-long' @('/UPDATE=1', '/RELAUNCH=1')
+    Check 'it gives up after 30 seconds' (($code -eq 7) -and ($seconds -ge 29))
+    Check 'the old one is still there and runs' ((Test-Exe $old) -and -not $yagura.HasExited)
+    Start-Sleep 2
+    Check 'and another one was started' ((Get-Yagura).Count -eq 2)
+    Stop-Yagura
+
+    $process = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -PassThru
+    $process.WaitForExit()
+    Check 'it is gone' (($process.ExitCode -eq 0) -and -not (Test-Path $exe))
+} catch {
+    Get-ChildItem "$work\*.log" | ForEach-Object { "--- $($_.Name)"; Get-Content $_ | Select-Object -Last 30 }
+    throw
+} finally {
+    Stop-Yagura
+}

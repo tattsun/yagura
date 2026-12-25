@@ -74,6 +74,9 @@ The tests cover little of what is special about macOS and Windows, apart from
 something for one of them, please say in the pull request what you tried there, and
 what you could not.
 
+On Windows, CI also installs yagura and updates it, with
+[`windows/test-installer.ps1`](windows/test-installer.ps1).
+
 The signatures in `tests/update` are made by `make.sh` there, with keys that it
 throws away. No private key is ever committed, not even one for tests.
 
@@ -244,3 +247,7 @@ these stay as they are:
 - **The keys that sign it.** The app has the public halves of two, and either will
   do. Replace one at a time, in a release that the other one signs. As long as the
   app has none, it cannot update itself and says nothing about it.
+- **How the installer for Windows is called**: with `/VERYSILENT /SUPPRESSMSGBOXES
+  /SP- /NORESTART /NOCANCEL /NOCLOSEAPPLICATIONS /CURRENTUSER`, the folder in `/DIR`,
+  and `/UPDATE=1`, perhaps with `/RELAUNCH=1`. The last two are our own, and
+  [`windows/yagura.iss`](windows/yagura.iss) says what they mean.
