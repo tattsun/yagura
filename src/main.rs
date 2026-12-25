@@ -289,7 +289,7 @@ impl Project {
 struct Seen {
     /// None for a shell at its prompt.
     program: Option<String>,
-    /// The name of that shell.
+    /// The name of that shell. None as long as it is not known.
     shell: Option<String>,
     cwd: Option<PathBuf>,
     project: Project,
@@ -311,6 +311,17 @@ impl Seen {
         let project = Project { root: PathBuf::from("-"), fs };
         let (program, shell, cwd, part) = (None, None, None, None);
         Self { program, shell, cwd, project, color: 0, part, elsewhere: None }
+    }
+
+    /// This program runs now, or a shell if there is none. `name` asks the system what
+    /// the shell is called, which is only done when it may be another one than before.
+    fn runs(&mut self, program: Option<String>, name: impl FnOnce() -> Option<String>) {
+        if program.is_none() && (self.program.is_some() || self.shell.is_none()) {
+            // On macOS a shell is started by `login`, which is in the foreground until
+            // the shell takes over. That is not its name, so ask again next time.
+            self.shell = name().filter(|name| name != "login");
+        }
+        self.program = program;
     }
 
     /// It is in this directory now. `repository` finds the Git repository of one.
@@ -431,15 +442,12 @@ impl Pane {
     /// Find out what runs here now, and where.
     fn look(&mut self, colors: &mut ProjectColors) {
         let pid = self.session.foreground_pid();
-        let (program, cwd) = (procinfo::foreground_program(pid), procinfo::cwd_of(pid));
+        let (program, cwd) = (procinfo::foreground_program(pid), self.session.cwd_of(pid));
         let repository = |cwd: &Path| procinfo::git_root(pid, cwd);
         if let Some(is_repository) = self.seen.is_in(cwd, Instant::now(), repository) {
             self.seen.color = self.seen.project.color(colors, is_repository);
         }
-        if program.is_none() && (self.seen.program.is_some() || self.seen.shell.is_none()) {
-            self.seen.shell = procinfo::name_of(pid);
-        }
-        self.seen.program = program;
+        self.seen.runs(program, || procinfo::name_of(pid));
     }
 
     /// Read from its screen what the agent is doing, if that may have changed.
@@ -1274,7 +1282,7 @@ impl WinState {
             .get(self.active)
             .map(|t| t.focused())
             .filter(|pane| shell::current(&pane.profile) == *profile)
-            .and_then(|pane| procinfo::cwd_of(pane.session.foreground_pid()));
+            .and_then(|pane| pane.session.cwd_of(pane.session.foreground_pid()));
         let (cols, rows) = self.dims_of(rect);
         TermSession::new(
             proxy.clone(),
@@ -3791,6 +3799,75 @@ mod tests {
         assert_eq!(go(Some("/src/site/img"), 2.98), site);
         assert_eq!(go(Some("/tmp"), 3.0).0, None);
         assert_eq!(go(Some("/tmp"), 4.1), (Some(false), "/tmp".into(), Some("".into())));
+    }
+
+    #[test]
+    fn a_shell_is_not_called_login_and_its_name_is_not_asked_for_all_the_time() {
+        use super::{Seen, shell::Fs};
+        let mut seen = Seen::new(Fs::Host);
+        let mut look = |program: Option<&str>, name: &str| {
+            let mut asked = false;
+            seen.runs(program.map(String::from), || {
+                asked = true;
+                Some(name.into())
+            });
+            (seen.program.clone().or(seen.shell.clone()), asked)
+        };
+        let is = |name: &str, asked: bool| (Some(name.to_string()), asked);
+        // It may want a password first, and then there is no name yet.
+        assert_eq!(look(None, "login"), (None, true));
+        assert_eq!(look(None, "login"), (None, true));
+        // Nobody has to run anything for the name of the shell, and it stays.
+        assert_eq!(look(None, "zsh"), is("zsh", true));
+        assert_eq!(look(None, "zsh"), is("zsh", false));
+        // Only a program makes a difference.
+        assert_eq!(look(Some("vim"), "vim"), is("vim", false));
+        assert_eq!(look(None, "fish"), is("fish", true));
+        assert_eq!(look(None, "fish"), is("fish", false));
+    }
+
+    /// A real terminal, as in a new tab. Nothing is typed into it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_shell_has_its_folder_at_once_and_soon_its_name() {
+        use super::{Seen, procinfo, procinfo::Pid, shell::Fs, term};
+        use alacritty_terminal::{event::WindowSize, tty};
+        use std::time::{Duration, Instant};
+        let folder = std::env::current_dir().unwrap().join("src");
+        let options = tty::Options { working_directory: Some(folder.clone()), ..Default::default() };
+        let size = WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
+        let pty = tty::new(&options, size, 0).unwrap();
+        let login = pty.child().id();
+        let started_as = procinfo::name_of(Pid::Local(login));
+
+        let mut seen = Seen::new(Fs::Host);
+        let mut looks = Vec::new();
+        let start = Instant::now();
+        // What is in the foreground when the tab opens.
+        let mut pid = login;
+        loop {
+            let cwd = term::cwd_from_the_start(Pid::Local(pid), login, Some(&folder));
+            seen.is_in(cwd, Instant::now(), |_| None);
+            let program = procinfo::foreground_program(Pid::Local(pid));
+            seen.runs(program, || procinfo::name_of(Pid::Local(pid)));
+            let name = seen.program.clone().or(seen.shell.clone());
+            looks.push((pid, name.clone(), seen.cwd.clone(), seen.project.root.clone()));
+            if name.is_some() || start.elapsed() > Duration::from_secs(10) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            pid = procinfo::foreground_pid(pty.file()).unwrap_or(login);
+        }
+        // This waits for the shell to end, which may take forever, since nobody reads
+        // what it has written.
+        std::thread::spawn(move || drop(pty));
+
+        assert_eq!(started_as.as_deref(), Some("login"));
+        assert_eq!(looks[0], (login, None, Some(folder.clone()), folder.clone()));
+        let in_folder = |look: &(u32, _, Option<_>, _)| look.2.as_ref() == Some(&folder) && look.3 == folder;
+        assert!(looks.iter().all(in_folder), "{looks:?}");
+        let (pid, name, ..) = looks.last().unwrap();
+        assert!(*pid != login && name.as_ref().is_some_and(|name| name != "login"), "{looks:?}");
     }
 
     #[test]
