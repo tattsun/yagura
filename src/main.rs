@@ -6,6 +6,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod agent;
+mod browser;
 mod canvas;
 mod chrome;
 mod color;
