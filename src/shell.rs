@@ -276,6 +276,12 @@ fn detect(wsl_distro: Option<&str>) -> Vec<Profile> {
     profiles
 }
 
+/// A text from the part of the registry that belongs to the user.
+#[cfg(windows)]
+pub fn user_registry_string(key: &str, name: &str) -> Option<String> {
+    wsl::reg_string(key, name)
+}
+
 /// Reading WSL's own registry keys is instant, unlike asking `wsl.exe -l`,
 /// which starts the VM just to answer.
 #[cfg(windows)]
@@ -351,7 +357,7 @@ mod wsl {
         out
     }
 
-    fn reg_string(path: &str, value: &str) -> Option<String> {
+    pub fn reg_string(path: &str, value: &str) -> Option<String> {
         let (path, value) = (wide(path), wide(value));
         let mut bytes: u32 = 0;
         let rc = unsafe {

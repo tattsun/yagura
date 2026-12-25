@@ -86,7 +86,7 @@ fn append(file: &Path, line: &str) {
 }
 
 /// Where programs keep what they want to remember and the user does not edit.
-fn directory() -> Option<PathBuf> {
+pub fn directory() -> Option<PathBuf> {
     let dir = |name| std::env::var_os(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
     let base = if cfg!(windows) {
         dir("LOCALAPPDATA")?

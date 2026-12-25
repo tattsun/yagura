@@ -38,17 +38,22 @@ features = ["vulkan", "gles"]
 
 [target.'cfg(windows)'.dependencies]
 # Native Windows shells: process tree, PEB reads and the WSL-installed probe;
-# where programs and DLLs are loaded from; and signatures of updates.
+# where programs and DLLs are loaded from; and updates: their signatures, a folder
+# that only the user can write to, and who yagura runs as.
 windows-sys = { version = "0.61", features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

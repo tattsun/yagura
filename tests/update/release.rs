@@ -96,6 +96,17 @@ fn the_signing_job_gets_the_keys_of_the_app() {
     assert!(!job.run("Read the public keys for updates", &[]).worked);
 }
 
+/// Without the mark, nobody would ever get an update. With it in a build that is not for
+/// a tag, somebody's own yagura would be replaced.
+#[test]
+fn only_a_build_for_a_tag_updates_itself() {
+    let mark = "\nenv:\n  YAGURA_RELEASE: \
+        ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}\n";
+    assert_eq!(WORKFLOW.matches(mark).count(), 1);
+    assert_eq!(WORKFLOW.matches("YAGURA_RELEASE").count(), 1);
+    assert!(WORKFLOW.contains("cargo build --release"));
+}
+
 /// A private key that `openssl` has just made, and its public half.
 #[cfg(target_os = "macos")]
 fn new_key(options: &[&str]) -> (String, String) {

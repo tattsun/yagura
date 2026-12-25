@@ -120,6 +120,14 @@ try {
     Check 'and another one was started' ((Get-Yagura).Count -eq 2)
     Stop-Yagura
 
+    # What yagura itself does to get there (tests/update/windows.rs).
+    $env:YAGURA_TEST_SETUP = $setup
+    $env:YAGURA_TEST_FOLDER = $dir
+    cargo test --locked --target x86_64-pc-windows-msvc --bin yagura -- `
+        --ignored --nocapture the_installer_takes_over | Tee-Object -Variable lines
+    Check 'yagura hands over to it' (($LASTEXITCODE -eq 0) -and ($lines -match 'ok\. 1 passed'))
+    Stop-Yagura
+
     $process = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -PassThru
     $process.WaitForExit()
     Check 'it is gone' (($process.ExitCode -eq 0) -and -not (Test-Path $exe))
