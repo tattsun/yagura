@@ -69,7 +69,7 @@ as_me() {
     setpriv --reuid=me --regid=me --init-groups env HOME=$home SHELL=/usr/bin/a-shell "$@"
 }
 
-starts() { # program
+starts() { # program, what it draws with
     rm -rf $home/shell $state
     as_me "$1" &
     local yagura=$!
@@ -82,7 +82,7 @@ starts() { # program
     kill $yagura || return 1
     wait $yagura || true
     cat $state/yagura.log
-    [ -s $home/shell ] && grep -q ' GPU: ' $state/yagura.log && ! grep -q panic $state/yagura.log
+    [ -s $home/shell ] && grep -q " GPU: .*($2)" $state/yagura.log && ! grep -q panic $state/yagura.log
 }
 
 # What yagura itself writes down for a user stays, as on other systems.
@@ -90,16 +90,20 @@ nothing_is_left() {
     ! find / -xdev -name '*yagura*' -not -path '/packages/*' -not -path "$state*" | grep .
 }
 
-apt-get update -qq
-apt-get install -qqy "./$package" > /tmp/apt 2>&1 || { cat /tmp/apt; exit 1; }
-check "yagura of the .deb starts" starts yagura
-apt-get remove -qqy yagura > /tmp/apt 2>&1 || { cat /tmp/apt; exit 1; }
+apt() { apt-get -qqy "$@" > /tmp/apt 2>&1 || { cat /tmp/apt; exit 1; }; }
+
+# Only with what it cannot do without.
+apt update
+apt install --no-install-recommends "./$package"
+check "yagura of the .deb starts" starts yagura Gl
+apt remove yagura
 check "nothing of the .deb is left" nothing_is_left
 
-# As the README says. The libraries are still there.
+# As the README says. The libraries are still there, and now those for Vulkan too.
+apt install libvulkan1 mesa-vulkan-drivers
 as_me mkdir -p $home/.local
 as_me tar -xzf "${package%.deb}.tar.gz" -C $home/.local --strip-components=1
-check "yagura of the .tar.gz starts" starts $home/.local/bin/yagura
+check "yagura of the .tar.gz starts" starts $home/.local/bin/yagura Vulkan
 as_me sh -euc 'cd ~/.local
     rm -r bin/yagura share/applications/yagura.desktop share/doc/yagura
     rm share/icons/hicolor/*/apps/yagura.png'

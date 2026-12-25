@@ -28,8 +28,8 @@ esac
 # tool finds them: dpkg-shlibdeps only sees what is linked. So the names that are in the
 # program have to be exactly these.
 #
-# It does not start without those for the display, which are small. Which of X11 and
-# Wayland it needs is only clear then. It draws with Vulkan, or else with EGL.
+# Whether it needs those for X11 or those for Wayland is only clear when it starts. It
+# draws with Vulkan, or else with EGL. So Vulkan is only recommended.
 depends="
     libX11.so.6             libx11-6
     libX11-xcb.so.1         libx11-xcb1
@@ -43,8 +43,10 @@ depends="
     libEGL.so.1             libegl1"
 recommends="
     libvulkan.so.1          libvulkan1"
-# The drivers for these two, unless there are others, and a font whose characters line up.
-drivers_and_fonts="mesa-vulkan-drivers | vulkan-icd, libgl1-mesa-dri, fonts-dejavu-core"
+# What they need in turn does not follow from that: drivers, which also draw where there
+# is no graphics card. And yagura does not start if the system has no font at all.
+depends_too="libgl1-mesa-dri, fonts-dejavu-core"
+recommends_too="mesa-vulkan-drivers | vulkan-icd"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -104,8 +106,8 @@ Version: $(echo "$version" | tr - '~')
 Architecture: $arch
 Maintainer: BettaLab <https://github.com/tattsun/yagura/issues>
 Installed-Size: $(du -k --apparent-size -s "$tmp/root/usr" | cut -f1)
-Depends: ${linked:?}, $(packages "$depends")
-Recommends: $(packages "$recommends"), $drivers_and_fonts
+Depends: ${linked:?}, $(packages "$depends"), $depends_too
+Recommends: $(packages "$recommends"), $recommends_too
 Section: x11
 Priority: optional
 Homepage: https://github.com/tattsun/yagura

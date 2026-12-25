@@ -86,8 +86,8 @@ tar -xzf yagura-linux-x86_64.tar.gz -C ~/.local --strip-components=1
 ```
 
 - If `~/.local/bin` is new, log out and in again, so that your desktop looks there.
-- It needs libraries that a desktop usually has: those of X11 (with Xcursor and Xi) or
-  Wayland, xkbcommon, and Vulkan or EGL.
+- It needs what a desktop usually has: the libraries of X11 (with Xcursor and Xi) or
+  Wayland, xkbcommon, and Vulkan or EGL with a driver, and at least one font.
 - To uninstall it:
 
   ```sh
