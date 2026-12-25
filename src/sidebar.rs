@@ -45,6 +45,8 @@ pub struct TabRow {
     pub time: String,
     /// What the agent in it does right now, or empty.
     pub activity: String,
+    /// There is a conversation from the last time to go on with.
+    pub resumes: bool,
     pub selected: bool,
     /// The user is dragging it somewhere else.
     pub gone: bool,
@@ -414,6 +416,26 @@ impl TabRow {
         self.state == State::Working && !self.activity.is_empty()
     }
 
+    pub fn has_mark(&self) -> bool {
+        self.state != State::Idle || self.resumes
+    }
+
+    /// See [`draw_state`]. An agent that runs counts for more than one that is gone.
+    pub fn draw_mark(
+        &self,
+        x: f32,
+        middle: f32,
+        ink: Option<crate::color::Rgb>,
+        tint: &Tint,
+        theme: &Theme,
+        c: &mut Canvas,
+    ) {
+        if self.state == State::Idle && self.resumes {
+            c.hollow(x, middle, ink.unwrap_or(theme.soft_text));
+        }
+        draw_state(self.state, x, middle, ink, tint, theme, c);
+    }
+
     fn draw(
         &self,
         row: Rect,
@@ -437,7 +459,7 @@ impl TabRow {
         };
         let middle = row.y + padding + c.px(LINE / 2.0);
         let mut x = row.x + columns.inner;
-        draw_state(self.state, x + c.px(6.0), middle, self.selected.then_some(ink), tint, theme, c);
+        self.draw_mark(x + c.px(6.0), middle, self.selected.then_some(ink), tint, theme, c);
         x += c.px(14.0) + columns.gap;
         if let Some(width) = columns.number {
             let number = (self.index + 1).to_string();
@@ -646,6 +668,7 @@ pub mod tests {
             state: State::Idle,
             time: String::new(),
             activity: String::new(),
+            resumes: false,
             selected: index == 0,
             gone: false,
         }

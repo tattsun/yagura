@@ -136,6 +136,7 @@ has finished ([more about it](../README.md#what-it-does)).
 |---|---|---|---|
 | `names` | array of strings | `["claude", "codex", "gemini", "aider", "goose", "amp", "cursor-agent"]` | The programs that count as an agent. Your list replaces this one. |
 | `quiet_ms` | integer | `1500` | After this many milliseconds without output, an agent has stopped working: it waits for you if there is a question on its screen, and has finished if not. Agents that [say what they are doing](../README.md#programs-that-say-what-they-are-doing) are taken at their word instead. |
+| `resume` | `"ask"`, `"off"` | `"ask"` | Whether yagura offers to [go on with a conversation](../README.md#go-on-with-a-conversation) that was open the last time. With `"off"`, it does not, and does not write down which agent ran either. |
 
 ## `[updates]` (macOS and Windows only)
 

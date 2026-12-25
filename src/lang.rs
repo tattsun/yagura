@@ -462,6 +462,12 @@ impl Lang {
         self.pick(format!("copy mode {at}/{all}"), format!("コピーモード {at}/{all}"))
     }
 
+    /// On the frame of a pane: what to click on to go on with the conversation that an
+    /// agent had there.
+    pub fn resume(self, agent: &str) -> String {
+        self.pick(format!("Continue {agent}"), format!("続きあり: {agent}"))
+    }
+
     /// The keys after the prefix that are needed most, for as long as yagura waits
     /// for one of them. The last one leads to all others. `split`: the tab has
     /// several panes.
@@ -626,6 +632,7 @@ impl Lang {
             ("?", self.pick("This list", "この一覧")),
             ("[", self.pick("Copy mode", "コピーモード")),
             ("]", self.pick("Paste", "貼り付け")),
+            ("r", self.pick("Continue a conversation", "会話の続き")),
         ];
         if updates {
             general.push(("u", self.pick("Updates", "自動更新")));

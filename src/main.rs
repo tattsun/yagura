@@ -30,6 +30,7 @@ mod prefix;
 mod procinfo;
 mod project_colors;
 mod restore;
+mod resume;
 mod shell;
 mod shortcuts;
 mod sidebar;
@@ -103,6 +104,7 @@ use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
 use prefix::{Action, Prefix, Press};
 use project_colors::ProjectColors;
 use restore::{Ended, Keeper, Last};
+use resume::{Agent, Offer, Place, Trace};
 use shell::Profile;
 use shortcuts::{Os, Shortcut};
 use status::{Says, Word};
@@ -439,6 +441,10 @@ struct Pane {
     /// Since when there has been nothing but a shell at its prompt.
     bare_since: Option<Instant>,
     seen: Seen,
+    /// The agent that runs here, to go on with it the next time.
+    trace: Trace,
+    /// The conversation from the last time that the user can go on with.
+    offer: Option<Offer>,
     /// The last directory it was known to be in. That is not always the one now: a
     /// program that runs as another user does not say it.
     place: Option<PathBuf>,
@@ -509,6 +515,8 @@ impl Pane {
             told_at: None,
             ran: None,
             bare_since: None,
+            trace: Trace::default(),
+            offer: None,
             seen,
             place,
             cursor: CursorDamper::default(),
@@ -625,6 +633,7 @@ impl Pane {
             records.looked();
         }
         self.word = records.word();
+        self.trace.saw(agent.as_deref().and_then(Agent::of), now);
         self.ran = agent.map(|name| (name, now));
     }
 
@@ -672,9 +681,29 @@ impl Pane {
         }
     }
 
+    /// What the user can go on with here. Not while a program runs, not before the shell
+    /// is where the agent was, and not in one that would run something else.
+    fn offered(&self) -> Option<&Offer> {
+        let offer = self.offer.as_ref()?;
+        let waits = self.bare_since.is_some_and(|since| since.elapsed() >= AT_PROMPT);
+        let shell = self.seen.shell.as_deref().is_some_and(resume::may_type_into);
+        let there = self.seen.cwd.as_ref() == Some(&offer.at.folder);
+        (waits && self.seen.program.is_none() && shell && there).then_some(offer)
+    }
+
+    /// Whether what is offered here, or what runs here, will be something else in a moment
+    /// without anybody doing anything.
+    fn offer_due(&self) -> bool {
+        self.trace.fades()
+            || self.offer.is_some()
+                && self.bare_since.is_some_and(|since| since.elapsed() < AT_PROMPT)
+    }
+
     /// The user has typed something for the program here. `enter`: that was the
     /// Enter key, which sends what was typed before.
     fn typed(&mut self, enter: bool) {
+        // A command would come after it, in the same line.
+        self.offer = None;
         let now = Instant::now();
         self.output.stir(now);
         // One key can be the answer to a question. And what was sent to the shell
@@ -1262,9 +1291,44 @@ impl WinState {
                 }
             }
         }
+        self.follow_conversations();
         self.follow_projects();
         self.update_dock_badge();
         true
+    }
+
+    /// Notice where agents run: a conversation that is offered in the same folder may no
+    /// longer be the latest one there.
+    fn follow_conversations(&mut self) {
+        if self.tabs.iter().flat_map(|tab| &tab.panes).all(|pane| pane.offer.is_none()) {
+            return;
+        }
+        let panes = self.tabs.iter().flat_map(|tab| &tab.panes);
+        let runs = |pane: &Pane| {
+            let place = Place { folder: pane.place.clone()?, fs: pane.profile.fs() };
+            Some((pane.trace.agent()?, place))
+        };
+        let running: Vec<(Agent, Place)> = panes.filter_map(runs).collect();
+        let panes = self.tabs.iter_mut().flat_map(|tab| &mut tab.panes);
+        for offer in panes.filter_map(|pane| pane.offer.as_mut()) {
+            running.iter().for_each(|(agent, at)| offer.saw(*agent, at));
+        }
+    }
+
+    /// Go on with the conversation that was in a pane: type the command for it.
+    fn resume(&mut self, id: u64) {
+        let pane = self.tabs.iter_mut().flat_map(|tab| &mut tab.panes).find(|pane| pane.id == id);
+        let Some(pane) = pane else { return };
+        // Everything may have changed since it was drawn.
+        pane.look(&mut self.project_colors);
+        let Some(command) = pane.offered().map(Offer::command) else { return };
+        pane.copy = None;
+        pane.session.term.lock().selection = None;
+        pane.session.scroll_to_bottom();
+        pane.session.write(format!("{command}\r").into_bytes());
+        pane.typed(true);
+        self.sync_ime();
+        self.window.request_redraw();
     }
 
     /// How long an agent has to write nothing until it counts as having stopped.
@@ -1313,6 +1377,7 @@ impl WinState {
             matches!(p.state(), State::Resting | State::Working | State::NeedsInput)
                 || p.seen.elsewhere.is_some()
                 || p.agent.owed
+                || p.offer_due()
                 || p.output.last().is_some_and(|at| at.elapsed() < SETTLE)
         }) || self.tabs.iter().any(|t| t.new_project().is_some())
     }
@@ -1492,11 +1557,17 @@ impl WinState {
 
     /// What there is to bring back the next time, if nothing changes.
     fn open_now(&self) -> restore::Open {
+        let resumes = self.config.agents.resume != "off";
+        // One that nobody has gone on with yet is there the next time as well.
+        let agent = |pane: &Pane| {
+            pane.trace.agent().or(pane.offer.as_ref().map(|offer| offer.agent))
+        };
         let tabs = self.tabs.iter().map(|tab| {
             let leaves = tab.layout.leaves();
             let panes = leaves.iter().filter_map(|id| tab.pane(*id)).map(|pane| restore::Pane {
                 folder: pane.place.clone(),
                 shell: pane.profile.mark(),
+                agent: agent(pane).filter(|_| resumes),
             });
             restore::Tab {
                 name: tab.name.clone(),
@@ -1524,7 +1595,7 @@ impl WinState {
         for tab in &mut open.tabs {
             tab.project.take_if(|_| tab.panes.first().is_some_and(is_gone));
             for pane in tab.panes.iter_mut().filter(|pane| is_gone(pane)) {
-                pane.folder = None;
+                (pane.folder, pane.agent) = (None, None);
             }
         }
         let on_host = |pane: &restore::Pane| shell_of(pane).fs() == shell::Fs::Host;
@@ -1534,6 +1605,11 @@ impl WinState {
             // It takes some of the room for the panes.
             self.notice.push(Message::FoldersGone(gone));
         }
+
+        if self.config.agents.resume == "off" {
+            open.tabs.iter_mut().flat_map(|tab| &mut tab.panes).for_each(|pane| pane.agent = None);
+        }
+        let mut offers = resume::offers(&open, |pane| shell_of(pane).fs()).into_iter();
 
         let area = self.content_rect();
         let count = open.tabs.iter().map(|tab| tab.panes.len()).sum::<usize>();
@@ -1552,12 +1628,14 @@ impl WinState {
             };
             let mut panes = Vec::new();
             for ((id, part), pane) in parts.into_iter().zip(tab.panes) {
+                let offer = offers.next().flatten();
                 let (profile, folder) = (shell_of(&pane), pane.folder);
                 match self.start_session(proxy, id, part, &profile, folder.clone()) {
                     Ok(session) => {
                         let colors = &mut self.project_colors;
-                        let pane =
+                        let mut pane =
                             Pane::brought_back(&project, folder, id, session, profile, colors);
+                        pane.offer = offer;
                         panes.push(pane);
                     }
                     Err(err) => {
@@ -2185,6 +2263,9 @@ impl WinState {
                 });
         }
         self.sidebar_on = config.ui.tab_list == "sidebar";
+        if config.agents.resume == "off" {
+            self.tabs.iter_mut().flat_map(|tab| &mut tab.panes).for_each(|pane| pane.offer = None);
+        }
         if config.terminal.scrollback != self.config.terminal.scrollback {
             for pane in self.tabs.iter().flat_map(|tab| &tab.panes) {
                 pane.session.set_scrollback(config.terminal.scrollback);
@@ -2862,6 +2943,7 @@ fn do_action(ws: &mut WinState, action: Action, proxy: &EventLoopProxy<UserEvent
         Action::CopyMode => ws.enter_copy_mode(),
         Action::Paste => paste(ws),
         Action::ListKeys => ws.key_list = Some(0),
+        Action::Resume => ws.resume(ws.tabs[ws.active].active_pane),
         Action::Updates => {
             if let Some(corner) = &mut ws.corner {
                 corner.open_for_keys(Instant::now());
@@ -3710,7 +3792,7 @@ impl ApplicationHandler<UserEvent> for App {
                     ws.set_cursor(icon);
                     ws.hover(hit.filter(|hit| match hit {
                         Hit::PaneName(_) => icon == CursorIcon::Grab,
-                        Hit::NewTab | Hit::SwitchList => {
+                        Hit::NewTab | Hit::SwitchList | Hit::Resume(_) => {
                             icon == CursorIcon::Pointer && !modal && ws.key_list.is_none()
                         }
                         _ => false,
@@ -3785,6 +3867,10 @@ impl ApplicationHandler<UserEvent> for App {
                                 }
                             }
                             Hit::PaneName(id) => ws.grab(Held::Pane(id)),
+                            Hit::Resume(id) => {
+                                ws.focus_pane(id);
+                                ws.resume(id);
+                            }
                             Hit::NewTab => ws.pick_shell(&self.proxy),
                             Hit::SwitchList => ws.switch_list(),
                             Hit::Waiting { tab, pane } => {

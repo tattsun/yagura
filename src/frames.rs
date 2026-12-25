@@ -146,6 +146,8 @@ pub struct Framed {
     pub zoomed: String,
     /// Where it is scrolled to in copy mode.
     pub copying: String,
+    /// The conversation that can go on here.
+    pub resume: Option<Resume>,
     /// The key that selects it, while the user is asked for one.
     pub number: Option<char>,
     /// It can be dragged by its name, and whether the mouse is on that.
@@ -153,6 +155,18 @@ pub struct Framed {
     pub hovered: bool,
     /// It is being dragged, but still here until it is let go.
     pub gone: bool,
+}
+
+/// What to click on to go on with a conversation.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Resume {
+    pub label: String,
+    /// For when there is less room.
+    pub short: String,
+    /// The keys that do the same, or empty.
+    pub keys: String,
+    /// The mouse is on it.
+    pub hovered: bool,
 }
 
 pub fn draw(frames: &Frames, panes: &[Framed], tint: &Tint, theme: &Theme, c: &mut Canvas) {
@@ -220,6 +234,42 @@ impl Framed {
                 let color = if bright { tint.text } else { theme.soft_text };
                 c.text(&self.zoomed, Font::SMALL, color, right - w + gap, middle, text_w + 1.0);
                 right -= w + gap;
+            }
+        }
+
+        if let Some(resume) = &self.resume {
+            // First without the keys, and then without all but the name.
+            let (label, short) = (&resume.label, &resume.short);
+            let ways = [(label, &*resume.keys), (label, ""), (short, "")].map(|(text, keys)| {
+                let (text_w, keys_w) = (c.width(text, Font::SMALL), c.width(keys, Font::SMALL));
+                let between = if keys.is_empty() { 0.0 } else { 1.75 * gap };
+                (text, keys, text_w, keys_w, text_w + between + keys_w + 2.0 * gap)
+            });
+            if let Some((text, keys, text_w, keys_w, w)) =
+                ways.into_iter().find(|(.., w)| fits(*w, right, c))
+            {
+                let h = c.px(20.0);
+                let pill = Rect { x: (right - w).round(), y: (middle - h / 2.0).round(), w, h };
+                clear(pill.x - gap / 2.0, w + gap, c);
+                let (color, ink, soft_ink) = if resume.hovered {
+                    (tint.held, tint.held_ink, tint.held_ink)
+                } else if bright {
+                    (tint.color, tint.ink, tint.soft_ink)
+                } else {
+                    (theme.panel, theme.text, theme.soft_text)
+                };
+                c.round(pill, color, c.px(5.0));
+                if !bright && !resume.hovered {
+                    c.frame(pill, theme.line, c.m.thin(), c.px(5.0));
+                }
+                c.text(text, Font::SMALL, ink, pill.x + gap, middle, text_w + 1.0);
+                let keys_x = pill.x + w - gap - keys_w;
+                c.text(keys, Font::SMALL, soft_ink, keys_x, middle, keys_w + 1.0);
+                // As with the name: not over the terminal.
+                let (above, below) = (c.px(6.0), c.px(9.0));
+                let place = Rect { x: pill.x, y: middle - above, w, h: above + below };
+                c.click(place, Hit::Resume(self.id));
+                right = pill.x - gap;
             }
         }
 
@@ -342,7 +392,8 @@ mod tests {
         // A small, a middle and a large window have more and more space.
         let windows = [(1240.0, 760.0), (1800.0, 1100.0), (2560.0, 1400.0)];
         let widths = [2.0, 40.0, 100.0, 250.0, 900.0];
-        for (window, w) in windows.iter().flat_map(|window| widths.map(|w| (*window, w))) {
+        let sizes = windows.iter().flat_map(|window| widths.map(|w| (*window, w)));
+        for ((window, w), resumes) in sizes.flat_map(|size| [(size, false), (size, true)]) {
             let m = metrics_in(window, 1.0);
             let part = Rect { x: 10.0, y: 20.0, w, h: 300.0 };
             let pane = Framed {
@@ -354,6 +405,12 @@ mod tests {
                 detail: "とても長い名前 ".repeat(20),
                 zoomed: "zoomed (3 panes)".into(),
                 copying: "Copy mode 120/4000".into(),
+                resume: resumes.then(|| Resume {
+                    label: "続きあり: Claude Code".into(),
+                    short: "Claude Code".into(),
+                    keys: "Ctrl+B r".into(),
+                    hovered: false,
+                }),
                 number: Some('1'),
                 movable: true,
                 hovered: true,
@@ -375,13 +432,18 @@ mod tests {
             // space above it.
             let (frame, text) = (frames.frame(part), frames.text(part));
             for (rect, hit) in &c.picture.hits {
-                assert_eq!(*hit, Hit::PaneName(1));
+                assert!(matches!(hit, Hit::PaneName(1) | Hit::Resume(1)));
                 assert!(rect.y + rect.h <= text.y, "over the terminal in {w}");
                 assert!(rect.x >= frame.x && rect.x + rect.w <= frame.x + frame.w);
                 assert!(frame.y - rect.y <= frames.gap.1 / 2.0, "nothing left of the edge");
                 assert!(rect.h >= 17.0, "hard to grab in {window:?}");
             }
             assert_eq!(c.picture.hits.is_empty(), w < 100.0);
+            // It is not only said, one can click on it.
+            let says = c.picture.layers[0].labels.iter().any(|l| l.text.contains("Claude Code"));
+            let place = c.picture.hits.iter().any(|(_, hit)| *hit == Hit::Resume(1));
+            assert!(says == place && (!place || resumes), "in {w}");
+            assert!(place || !resumes || w < 900.0);
         }
     }
 }

@@ -28,6 +28,8 @@ you, and which one is done.
   - green ✓ — it has finished or exited, and you have not looked yet
   - red ✗ — it says that it has failed, and you have not looked yet
   - a small grey dot — it is at its prompt, and there is nothing new to see
+  - a small grey circle — it ran here the last time, and you can [go on with the
+    conversation](#go-on-with-a-conversation)
 
   A card above the tabs shows who is waiting, for how long and what for, until there
   is an answer. Click on it to go there. If the tabs are at the top, the line at the
@@ -200,7 +202,8 @@ mistakes are shown at the bottom of the window.
 yagura opens what was open when it ended: the tabs in their order, with the names you
 gave them, how they were split, and in every pane a new shell in the folder where the
 last one was. **Nothing else is started.** What was on the screen and the programs that
-ran do not come back.
+ran do not come back, but you can [go on with a
+conversation](#go-on-with-a-conversation) with one key.
 
 - It is written down a few seconds after you change something. So it is also there after
   a crash or a power cut, and when yagura restarts to update itself.
@@ -214,7 +217,8 @@ ran do not come back.
   quit last comes back.
 
 What is written down is only this: the names you gave to tabs, their folders and
-projects, how they are split, and on Windows which shell they run. Not what is on the
+projects, how they are split, on Windows which shell they run, and the word `claude` or
+`codex` for a pane where one of them runs. Not what is on the
 screen, no titles set by programs, no commands or their arguments, no environment
 variables and not where an `ssh` went. It stays on your computer, in a folder that only
 you can read, next to the [colors of the projects](#what-it-does):
@@ -224,6 +228,28 @@ you can read, next to the [colors of the projects](#what-it-does):
 | macOS | `~/Library/Application Support/yagura/restore` |
 | Windows | `%LOCALAPPDATA%\yagura\restore` (it goes away when you uninstall yagura) |
 | Linux | `~/.local/state/yagura/restore` (or in `$XDG_STATE_HOME`) |
+
+### Go on with a conversation
+
+If Claude Code or Codex ran in a pane when yagura ended, the frame of the pane says
+`Continue Claude Code` the next time. Press <kbd>Ctrl+B</kbd> `r`, or click on it, and
+yagura types the command that goes on with the conversation:
+
+| | |
+|---|---|
+| One pane with it in that folder | `claude --continue` or `codex resume --last`: the latest conversation of the folder |
+| Several of them in the same folder, or one that you have started there since | `claude --resume` or `codex resume`: you choose from its list |
+
+Nothing runs before you ask for it. As soon as you type anything yourself into the pane,
+the offer is gone.
+
+- yagura knows which agent ran in which folder, and not which conversation it was. If you
+  have used the agent there in another terminal since, that is the latest one.
+- What you started the agent with, such as `--model`, is not written down, and so not in
+  the command either.
+- Panes with cmd have no such offer: cmd would rather run a `claude.bat` that lies in the
+  folder. Neither do panes in which something has changed the folder since.
+- To turn it off, set [`resume`](docs/configuration.md#agents) to `"off"`.
 
 ### Choose a shell on Windows
 
@@ -319,6 +345,7 @@ these. If you wait a moment, the most important ones are shown below the panes, 
 | Ctrl+O | Rotate the panes |
 | `[` | [Copy mode](#copy-mode): select and copy text with the keyboard |
 | `]` | Paste |
+| `r` | [Go on with the conversation](#go-on-with-a-conversation) that was in the pane the last time |
 | `u` | [Updates](#updates) (macOS and Windows): what there is, and whether yagura may install them |
 | `?` | List all keys: these, those above and those of copy mode |
 | Ctrl+B | Send Ctrl+B to the program |
@@ -340,6 +367,7 @@ What is not like in tmux:
   are counted from 1 as well, and the tenth is `0`.
 - There are no sessions. `d` and the other keys for them do nothing, and neither do
   the rest of tmux's keys that are not in the table, such as `:` and `t`.
+- `r` does not draw the window again, which yagura never needs.
 - `x` and `&` only ask when a program is running.
 - After you close a tab, you are in the one next to it.
 - `!` does nothing if the tab has only one pane.

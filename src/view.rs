@@ -16,12 +16,13 @@ use crate::canvas::{Canvas, Font, Hit, Measure, Metrics, Picture, TabsAt};
 use crate::chrome::{BAR, Input, List, ListRow, Notice, Question, StatusLine, TopTabs, WaitingNote};
 use crate::config::Message;
 use crate::drag::Carried;
-use crate::frames::{self, Framed, Frames};
+use crate::frames::{self, Framed, Frames, Resume};
 use crate::keys::{Guide, Key, KeyList};
 use crate::lang::{Closing, Hints};
 use crate::links::Destination;
 use crate::news;
 use crate::pane::Rect;
+use crate::resume::Offer;
 use crate::shortcuts::Os;
 use crate::sidebar::{Button, Group, Scroll, Sidebar, TabRow, Waiting};
 use crate::theme::{Theme, Tint};
@@ -281,6 +282,7 @@ impl WinState {
                 self.lang.short_time(since.elapsed(), state == State::Working)
             }),
             activity: pane.activity().to_string(),
+            resumes: tab.panes.iter().any(|pane| pane.offered().is_some()),
             selected: index == self.active,
             gone: self.is_gone(index),
         }
@@ -435,6 +437,17 @@ impl WinState {
         }
     }
 
+    fn resume_words(&self, tab: &Tab, pane: &Pane, offer: &Offer) -> Resume {
+        // The key is for the pane with the focus.
+        let chord = self.prefix.chord.filter(|_| pane.id == tab.active_pane);
+        Resume {
+            label: self.lang.resume(offer.agent.name()),
+            short: offer.agent.name().into(),
+            keys: chord.map_or(String::new(), |chord| format!("{} r", chord.label())),
+            hovered: self.hovered == Some(Hit::Resume(pane.id)),
+        }
+    }
+
     fn pane_words(&self) -> Vec<Framed> {
         let tab = &self.tabs[self.active];
         let row_name = tab.row_name();
@@ -464,6 +477,7 @@ impl WinState {
                     },
                     copying: copy
                         .map_or(String::new(), |copy| self.lang.copy_position(copy.position())),
+                    resume: pane.offered().map(|offer| self.resume_words(tab, pane, offer)),
                     number: self.numbers_until.and_then(|_| number_of(pane.id)),
                     // Alone it is the tab itself, which is in the list.
                     movable: tab.panes.len() > 1,
