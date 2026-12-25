@@ -89,6 +89,9 @@ macOS; [the README](README.md#keys) has the others.
 - **Throughput**: `make bigfile`, then `time cat /tmp/big.txt` in yagura.
 - **Tabs**: ⌘T starts in the same directory; ⌘W, ⌘1–9, ⌘{ and ⌘}, clicking,
   dragging. `exit` closes the tab, and in the last tab, yagura.
+- **Tabs on top**: the button below the tabs puts them at the top, and the one at the
+  right end brings them back, as ⌘B does. Each of them says so in a window of the usual
+  size, and is still there in a small one and with 30 tabs.
 - **Panes**: ⌘D, ⌘⇧D, ⌘[ and ⌘], ⌘⌥ with an arrow, dragging the line between.
 - **Dragging**, with the tabs in the sidebar and at the top. What runs goes on, and
   can still be scrolled back.

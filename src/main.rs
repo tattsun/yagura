@@ -25,6 +25,7 @@ mod prefix;
 mod procinfo;
 mod project_colors;
 mod shell;
+mod shortcuts;
 mod sidebar;
 // Nothing uses this one and `update` yet.
 #[cfg(any(windows, target_os = "macos", test))]
@@ -94,6 +95,7 @@ use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
 use prefix::{Action, Prefix, Press};
 use project_colors::ProjectColors;
 use shell::Profile;
+use shortcuts::{Os, Shortcut};
 use term::{CursorDamper, EventProxy, MouseRequest, TabId, TermSession};
 use theme::{Theme, Tint};
 use title::OscTitle;
@@ -813,8 +815,8 @@ struct WinState {
     mouse_last_cell: Option<(u64, usize, usize)>,
     /// What the user drags with the mouse.
     drag: Option<Drag>,
-    /// The pane whose name the mouse is on.
-    hovered: Option<u64>,
+    /// What the mouse is on, if that shows.
+    hovered: Option<Hit>,
     last_ime_pos: Option<Rect>,
     frames: u32,
     frame_accum_ms: f32,
@@ -1370,7 +1372,13 @@ impl WinState {
     }
 
     /// Move pane focus directionally (Cmd+Opt+arrows).
-    fn focus_direction(&mut self, dx: i32, dy: i32) {
+    fn focus_direction(&mut self, toward: Toward) {
+        let (dx, dy) = match toward {
+            Toward::Left => (-1, 0),
+            Toward::Right => (1, 0),
+            Toward::Up => (0, -1),
+            Toward::Down => (0, 1),
+        };
         let tab = &self.tabs[self.active];
         let (rects, _) = tab.layout.pane_rects(self.content_rect());
         if let Some(id) = pane::neighbor(&rects, tab.active_pane, dx, dy) {
@@ -1644,6 +1652,31 @@ impl WinState {
     fn step_tab(&mut self, delta: isize) {
         let n = self.tabs.len() as isize;
         self.select_tab((self.active as isize + delta).rem_euclid(n) as usize);
+    }
+
+    /// Go to the next tab that waits for the user or is done, and to the pane in it.
+    fn go_to_next_waiting(&mut self) {
+        let calls = |state: State| matches!(state, State::NeedsInput | State::Done);
+        let count = self.tabs.len();
+        let next = (1..=count)
+            .map(|step| (self.active + step) % count)
+            .find(|&index| calls(self.tabs[index].state()));
+        let Some(index) = next else { return };
+        let pane = self.tabs[index].panes.iter().find(|pane| calls(pane.state));
+        if let Some(id) = pane.map(|pane| pane.id) {
+            self.select_tab(index);
+            self.focus_pane(id);
+        }
+    }
+
+    /// Puts the tabs at the top if they are in the sidebar, and the other way round.
+    fn switch_list(&mut self) {
+        self.sidebar_on = !self.sidebar_on;
+        // What the mouse was on is somewhere else now.
+        self.hovered = None;
+        self.set_cursor(CursorIcon::Default);
+        self.resize_sessions();
+        self.window.request_redraw();
     }
 
     /// The projects of the tabs, for `order`.
@@ -2507,6 +2540,36 @@ fn do_action(ws: &mut WinState, action: Action, proxy: &EventLoopProxy<UserEvent
     false
 }
 
+/// The same for a key that works without the prefix.
+fn do_shortcut(ws: &mut WinState, shortcut: Shortcut, proxy: &EventLoopProxy<UserEvent>) -> bool {
+    match shortcut {
+        Shortcut::NewTab => ws.new_tab(proxy, shell::default_profile()),
+        Shortcut::PickShell => ws.pick_shell(proxy),
+        Shortcut::ClosePane => return close_pane_guarded(ws),
+        Shortcut::NextTab => ws.step_tab(1),
+        Shortcut::PreviousTab => ws.step_tab(-1),
+        Shortcut::GoToTab(index) => ws.select_tab(index),
+        Shortcut::NextWaiting => ws.go_to_next_waiting(),
+        Shortcut::FindTab => {
+            if ws.switcher.is_some() {
+                ws.switcher = None;
+                ws.window.request_redraw();
+            } else {
+                ws.find_tab("");
+            }
+        }
+        Shortcut::SwitchList => ws.switch_list(),
+        Shortcut::Split(dir) => ws.split_active(dir, proxy),
+        Shortcut::NextPane => ws.cycle_pane(1),
+        Shortcut::PreviousPane => ws.cycle_pane(-1),
+        Shortcut::Focus(toward) => ws.focus_direction(toward),
+        Shortcut::Search => ws.toggle_search(),
+        Shortcut::Copy => copy_selection(ws),
+        Shortcut::Paste => paste(ws),
+    }
+    false
+}
+
 /// A key press that may be the prefix or come after it. Returns whether it is
 /// dealt with.
 fn prefix_press(
@@ -2937,166 +3000,13 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
-                // The app chord: plain Cmd on macOS; Ctrl+Shift on Windows
-                // and Linux (Windows-Terminal style), where Super belongs to
-                // the OS and plain Ctrl belongs to the terminal.
-                #[cfg(target_os = "macos")]
-                let app_chord = ws.modifiers.super_key();
-                #[cfg(not(target_os = "macos"))]
-                let app_chord = ws.modifiers.control_key() && ws.modifiers.shift_key();
-                if app_chord {
-                    // Chord key: on macOS the logical key (Shift is part of
-                    // some bindings: "{", "D"); elsewhere the layout key
-                    // without modifiers, since Shift is spent on the chord.
-                    #[cfg(target_os = "macos")]
-                    let chord_key = event.logical_key.clone();
-                    #[cfg(not(target_os = "macos"))]
-                    let chord_key = event.key_without_modifiers();
-                    if let Key::Character(s) = &chord_key {
-                        match s.as_str() {
-                            "c" => {
-                                copy_selection(ws);
-                                return;
-                            }
-                            "v" => {
-                                paste(ws);
-                                return;
-                            }
-                            "f" => {
-                                ws.toggle_search();
-                                return;
-                            }
-                            "t" | "T" => {
-                                // Pick a shell: Cmd+Shift+T on macOS; Shift is
-                                // part of the chord elsewhere, so Alt.
-                                #[cfg(target_os = "macos")]
-                                let pick = ws.modifiers.shift_key();
-                                #[cfg(not(target_os = "macos"))]
-                                let pick = ws.modifiers.alt_key();
-                                if pick {
-                                    ws.pick_shell(&self.proxy);
-                                } else {
-                                    ws.new_tab(&self.proxy, shell::default_profile());
-                                }
-                                return;
-                            }
-                            "w" => {
-                                if close_pane_guarded(ws) {
-                                    event_loop.exit();
-                                }
-                                return;
-                            }
-                            "d" | "D" => {
-                                // Stacked split: Cmd+Shift+D on macOS; Shift
-                                // is part of the chord elsewhere, so Alt.
-                                #[cfg(target_os = "macos")]
-                                let stacked = ws.modifiers.shift_key();
-                                #[cfg(not(target_os = "macos"))]
-                                let stacked = ws.modifiers.alt_key();
-                                let dir = if stacked {
-                                    SplitDir::Stacked
-                                } else {
-                                    SplitDir::SideBySide
-                                };
-                                ws.split_active(dir, &self.proxy);
-                                return;
-                            }
-                            "[" => {
-                                ws.cycle_pane(-1);
-                                return;
-                            }
-                            "]" => {
-                                ws.cycle_pane(1);
-                                return;
-                            }
-                            "b" => {
-                                ws.sidebar_on = !ws.sidebar_on;
-                                ws.resize_sessions();
-                                ws.window.request_redraw();
-                                return;
-                            }
-                            "p" => {
-                                if ws.switcher.is_some() {
-                                    ws.switcher = None;
-                                    ws.window.request_redraw();
-                                } else {
-                                    ws.find_tab("");
-                                }
-                                return;
-                            }
-                            "j" => {
-                                let n = ws.tabs.len();
-                                for k in 1..=n {
-                                    let i = (ws.active + k) % n;
-                                    if matches!(
-                                        ws.tabs[i].state(),
-                                        State::NeedsInput | State::Done
-                                    ) {
-                                        // Focus the pane that wants attention.
-                                        if let Some(p) = ws.tabs[i].panes.iter().find(|p| {
-                                            matches!(
-                                                p.state,
-                                                State::NeedsInput | State::Done
-                                            )
-                                        }) {
-                                            let id = p.id;
-                                            ws.select_tab(i);
-                                            ws.focus_pane(id);
-                                        }
-                                        break;
-                                    }
-                                }
-                                return;
-                            }
-                            "{" => {
-                                ws.step_tab(-1);
-                                return;
-                            }
-                            "}" => {
-                                ws.step_tab(1);
-                                return;
-                            }
-                            _ => {
-                                if let Ok(n) = s.parse::<usize>() {
-                                    if (1..=9).contains(&n) {
-                                        ws.select_tab(n - 1);
-                                        return;
-                                    }
-                                }
-                            }
-                        }
+                // The popup to choose from has Tab for its own rows.
+                let shortcut = Shortcut::of(&press, Os::HERE)
+                    .filter(|_| ws.switcher.is_none() || !shortcuts::is_tab(&press));
+                if let Some(shortcut) = shortcut {
+                    if do_shortcut(ws, shortcut, &self.proxy) {
+                        event_loop.exit();
                     }
-                    // Directional pane focus: Cmd+Opt+Arrow on macOS,
-                    // Ctrl+Shift+Arrow (the bare chord) elsewhere.
-                    #[cfg(target_os = "macos")]
-                    let pane_nav = ws.modifiers.alt_key();
-                    #[cfg(not(target_os = "macos"))]
-                    let pane_nav = true;
-                    if pane_nav {
-                        if let Key::Named(named) = &event.logical_key {
-                            let dir = match named {
-                                NamedKey::ArrowLeft => Some((-1, 0)),
-                                NamedKey::ArrowRight => Some((1, 0)),
-                                NamedKey::ArrowUp => Some((0, -1)),
-                                NamedKey::ArrowDown => Some((0, 1)),
-                                _ => None,
-                            };
-                            if let Some((dx, dy)) = dir {
-                                ws.focus_direction(dx, dy);
-                                return;
-                            }
-                        }
-                    }
-                }
-                // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs on Cmd-less platforms
-                // (the switcher popup keeps Tab for its own row cycling).
-                #[cfg(not(target_os = "macos"))]
-                if ws.modifiers.control_key()
-                    && !ws.modifiers.alt_key()
-                    && matches!(event.logical_key, Key::Named(NamedKey::Tab))
-                    && ws.switcher.is_none()
-                {
-                    ws.step_tab(if ws.modifiers.shift_key() { -1 } else { 1 });
                     return;
                 }
                 if ws.switcher.is_some() {
@@ -3390,10 +3300,13 @@ impl ApplicationHandler<UserEvent> for App {
                         },
                     };
                     ws.set_cursor(icon);
-                    ws.hover(match hit {
-                        Some(Hit::PaneName(id)) if icon == CursorIcon::Grab => Some(id),
-                        _ => None,
-                    });
+                    ws.hover(hit.filter(|hit| match hit {
+                        Hit::PaneName(_) => icon == CursorIcon::Grab,
+                        Hit::NewTab | Hit::SwitchList => {
+                            icon == CursorIcon::Pointer && !modal && ws.key_list.is_none()
+                        }
+                        _ => false,
+                    }));
                 }
             }
             WindowEvent::CursorLeft { .. } => ws.hover(None),
@@ -3460,6 +3373,7 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             Hit::PaneName(id) => ws.grab(Held::Pane(id)),
                             Hit::NewTab => ws.pick_shell(&self.proxy),
+                            Hit::SwitchList => ws.switch_list(),
                             Hit::Waiting { tab, pane } => {
                                 ws.select_tab(tab);
                                 ws.focus_pane(pane);

@@ -17,7 +17,8 @@ you, and which one is done.
 - **Tabs grouped by project.** A tab belongs to the Git repository its shell is
   in. Every project has a color and keeps it: its name, the selected tab, the frame
   around the selected pane and the line at the bottom are all in it. The list is a
-  sidebar, or a bar at the top if you prefer.
+  sidebar, or a bar at the top if you prefer: `Tabs on top`, below the tabs, puts it
+  there, and the button at the right end of the bar brings it back.
 - **Agent status.** A tab where a known agent runs (Claude Code, Codex, Gemini
   CLI, Aider and others; [the list is yours to change](docs/configuration.md#agents))
   has a mark:
@@ -168,6 +169,7 @@ Good to know:
   to put it next to another one, or onto the tabs to make it a tab of its own. You see
   where it goes before you let go. <kbd>Esc</kbd>, or letting go anywhere else, leaves
   everything as it was.
+- <kbd>Ctrl+B</kbd> `?` lists all of them, together with the keys of tmux below.
 - These keys cannot be changed.
 
 ### Keys of tmux
@@ -198,7 +200,7 @@ these. If you wait a moment, the most important ones are shown below the panes, 
 | Ctrl+O | Rotate the panes |
 | `[` | [Copy mode](#copy-mode): select and copy text with the keyboard |
 | `]` | Paste |
-| `?` | List all of these keys, and those of copy mode |
+| `?` | List all keys: these, those above and those of copy mode |
 | Ctrl+B | Send Ctrl+B to the program |
 
 - Programs that use <kbd>Ctrl+B</kbd> themselves now need it twice. Another key, or

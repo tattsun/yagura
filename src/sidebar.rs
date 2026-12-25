@@ -8,7 +8,7 @@
 //! agents first, then what the first one asks.
 
 use crate::agent::State;
-use crate::canvas::{Canvas, Font, Hit};
+use crate::canvas::{Canvas, Font, Hit, MARK, TabsAt};
 use crate::lang::Lang;
 use crate::pane::Rect;
 use crate::theme::{Theme, Tint, mix};
@@ -49,15 +49,26 @@ pub struct TabRow {
     pub gone: bool,
 }
 
+/// Something to click on.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Button {
+    pub mark: Option<TabsAt>,
+    pub label: String,
+    /// The keys that do the same, or empty.
+    pub keys: String,
+    /// The mouse is on it.
+    pub hovered: bool,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Sidebar {
     pub lang: Lang,
     /// The one that is shown in full comes first.
     pub waiting: Vec<Waiting>,
     pub groups: Vec<Group>,
-    pub new_tab: String,
-    /// The keys for it, or empty.
-    pub new_tab_keys: String,
+    pub new_tab: Button,
+    /// Puts the tabs at the top, or back here.
+    pub switch: Button,
 }
 
 /// How far down the list is scrolled.
@@ -113,8 +124,20 @@ const RADIUS: f32 = 7.0;
 const ROOMY: Spacing = Spacing { above_heading: 13.0, below_heading: 6.0, padding: 6.0 };
 const DENSE: Spacing = Spacing { above_heading: 7.0, below_heading: 2.0, padding: 2.0 };
 
-/// The height of the button for a new tab.
-const FOOTER: f32 = LINE + 20.0;
+/// The height of a button at the bottom, and the space above and below them.
+const BUTTON: f32 = 22.0;
+const FOOTER_EDGE: f32 = 5.0;
+/// Between its mark, its label and its keys.
+const BUTTON_GAP: f32 = 9.0;
+
+/// In a sidebar that is lower than this, the buttons share a row.
+const LOW: f32 = 420.0;
+
+/// The height of the buttons with that space.
+fn footer_h(area: Rect, c: &Canvas) -> f32 {
+    let rows = if area.h < c.px(LOW) { 1.0 } else { 2.0 };
+    2.0 * c.px(FOOTER_EDGE) + rows * c.px(BUTTON)
+}
 
 /// The height of a card with a question, and the space around it. What the
 /// spacing is may not depend on whether an agent waits right now.
@@ -152,7 +175,7 @@ impl Sidebar {
         c.click(area, Hit::Nothing);
         let tabs: usize = self.groups.iter().map(|group| group.tabs.len()).sum();
         let columns = Columns::of(area.w, c, tabs);
-        let footer_h = c.px(FOOTER);
+        let footer_h = footer_h(area, c);
         let room = area.h - footer_h;
         let card = Card::for_room(self, room * 0.5, c);
         let list_top = card.as_ref().map_or(c.px(4.0), |card| c.px(12.0) + card.h + c.px(6.0));
@@ -163,7 +186,7 @@ impl Sidebar {
             let tab = c.px(LINE + 2.0 * spacing.padding);
             self.groups.len() as f32 * heading + tabs as f32 * tab
         };
-        let roomy = height(&ROOMY, c) <= area.h - c.px(FOOTER + USUAL_CARD);
+        let roomy = height(&ROOMY, c) <= room - c.px(USUAL_CARD);
         let spacing = if roomy { ROOMY } else { DENSE };
         let overflows = self.draw_list(list, &spacing, &columns, theme, scroll, c);
 
@@ -184,7 +207,7 @@ impl Sidebar {
             };
             card.draw(self, place, theme, c);
         }
-        self.draw_footer(footer, columns.outer + columns.inner, theme, c);
+        self.draw_footer(footer, &columns, theme, c);
     }
 
     /// Returns whether there is more of it than fits.
@@ -284,18 +307,60 @@ impl Sidebar {
         all > list.h
     }
 
-    fn draw_footer(&self, footer: Rect, padding: f32, theme: &Theme, c: &mut Canvas) {
-        let left = footer.x + padding;
-        let right = footer.x + footer.w - padding;
-        let first = footer.y + c.px(8.0 + LINE / 2.0);
-        let keys = Font::SMALL;
-        let (label_w, keys_w) = (c.width(&self.new_tab, keys), c.width(&self.new_tab_keys, keys));
-        c.text(&self.new_tab, keys, theme.soft_text, left, first, right - left);
-        if label_w + keys_w + c.px(10.0) <= right - left {
-            let x = right - keys_w;
-            c.text(&self.new_tab_keys, keys, theme.soft_text, x, first, keys_w + 1.0);
+    fn draw_footer(&self, footer: Rect, columns: &Columns, theme: &Theme, c: &mut Canvas) {
+        // The space around the buttons belongs to none of them.
+        let first = Rect {
+            x: footer.x + columns.outer,
+            y: footer.y + c.px(FOOTER_EDGE),
+            w: footer.w - 2.0 * columns.outer,
+            h: c.px(BUTTON),
+        };
+        let second = Rect { y: first.y + first.h, ..first };
+        if second.y + second.h <= footer.y + footer.h {
+            self.new_tab.draw(first, Hit::NewTab, columns.inner, theme, c);
+            self.switch.draw(second, Hit::SwitchList, columns.inner, theme, c);
+            return;
         }
-        c.click(footer, Hit::NewTab);
+        let mark_w = (c.px(MARK.0) + 2.0 * columns.inner.min(c.px(8.0))).min(first.w / 2.0);
+        let mark = Rect { x: first.x + first.w - mark_w, w: mark_w, ..first };
+        let switch = Button { label: String::new(), keys: String::new(), ..self.switch };
+        switch.draw(mark, Hit::SwitchList, (mark_w - c.px(MARK.0)) / 2.0, theme, c);
+        let first = Rect { w: first.w - mark_w, ..first };
+        self.new_tab.draw(first, Hit::NewTab, columns.inner, theme, c);
+    }
+}
+
+impl Button {
+    /// How wide it has to be for all it says.
+    pub fn width(&self, padding: f32, c: &mut Canvas) -> f32 {
+        let words = [&self.label, &self.keys].into_iter().filter(|words| !words.is_empty());
+        let widths: Vec<f32> = words.map(|words| c.width(words, Font::SMALL)).collect();
+        let mark = self.mark.map(|_| c.px(MARK.0));
+        let parts = mark.into_iter().chain(widths);
+        let all: f32 = parts.map(|w| w + c.px(BUTTON_GAP)).sum();
+        (all - c.px(BUTTON_GAP) + 2.0 * padding).ceil()
+    }
+
+    /// The keys are left out if there is no room for them.
+    pub fn draw(&self, place: Rect, hit: Hit, padding: f32, theme: &Theme, c: &mut Canvas) {
+        c.click(place, hit);
+        if self.hovered {
+            c.round(place, theme.hovered, c.px(RADIUS));
+        }
+        let ink = if self.hovered { theme.hovered_ink } else { theme.soft_text };
+        let middle = place.y + place.h / 2.0;
+        let (mut left, right) = (place.x + padding, place.x + place.w - padding);
+        if let Some(tabs) = self.mark {
+            c.window_mark(left, middle, ink, tabs);
+            left += c.px(MARK.0) + c.px(BUTTON_GAP);
+        }
+        let font = Font::SMALL;
+        let (label_w, keys_w) = (c.width(&self.label, font), c.width(&self.keys, font));
+        c.text(&self.label, font, ink, left, middle, right - left);
+        let gap = if self.label.is_empty() { 0.0 } else { c.px(BUTTON_GAP) };
+        if label_w + gap + keys_w <= right - left {
+            c.text(&self.keys, font, ink, right - keys_w, middle, keys_w + 1.0);
+        }
     }
 }
 
@@ -495,10 +560,10 @@ impl Card {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
-    use crate::canvas::{Measure, Picture};
     use crate::canvas::tests::{Monospace, metrics};
+    use crate::canvas::{Measure, Picture};
     use crate::color::Palette;
 
     fn tab(index: usize, name: &str) -> TabRow {
@@ -511,6 +576,10 @@ mod tests {
             selected: index == 0,
             gone: false,
         }
+    }
+
+    pub fn button(mark: Option<TabsAt>, label: &str, keys: &str) -> Button {
+        Button { mark, label: label.into(), keys: keys.into(), hovered: false }
     }
 
     /// `tabs` of them in three projects.
@@ -533,8 +602,8 @@ mod tests {
             lang: Lang::En,
             waiting: waiting.collect(),
             groups: groups.collect(),
-            new_tab: "New tab".into(),
-            new_tab_keys: "Ctrl+B c".into(),
+            new_tab: button(None, "New tab", "Ctrl+B c"),
+            switch: button(Some(TabsAt::Top), "Tabs on top", "Ctrl+Shift+B"),
         }
     }
 
@@ -611,7 +680,7 @@ mod tests {
     fn a_new_state_moves_no_tab_to_another_place_in_the_list() {
         let mut view = sidebar(9, 0);
         let order = |view: &Sidebar| {
-            let picture = draw(view, 306.0, 711.0, &mut Scroll::default());
+            let picture = draw(view, 306.0, 800.0, &mut Scroll::default());
             rows(&picture).iter().map(|(index, _)| *index).collect::<Vec<_>>()
         };
         let before = order(&view);
@@ -693,7 +762,36 @@ mod tests {
         for pane in 100..103 {
             assert!(others.contains(&Hit::Waiting { tab: pane as usize - 100, pane }), "{pane}");
         }
-        assert_eq!(picture.hit(100.0, 700.0), Some(Hit::NewTab));
+        assert_eq!(picture.hit(100.0, 675.0), Some(Hit::NewTab));
+        assert_eq!(picture.hit(100.0, 695.0), Some(Hit::SwitchList));
+    }
+
+    /// The way to the tabs at the top is there in every sidebar, and says what it
+    /// does wherever there is room for it.
+    #[test]
+    fn the_buttons_fit_every_sidebar() {
+        for scale in [1.0, 1.5, 2.0] {
+            for w in [90.0, 135.0, 200.0, 324.0, 540.0] {
+                for h in [150.0, 400.0, 711.0] {
+                    let (w, h) = (w * scale, h * scale);
+                    let picture = draw_at(&sidebar(6, 0), w, h, scale, &mut Scroll::default());
+                    let place = |wanted: Hit| {
+                        let found = picture.hits.iter().find(|(_, hit)| *hit == wanted);
+                        found.unwrap_or_else(|| panic!("no {wanted:?} in {w} by {h}")).0
+                    };
+                    let (new, switch) = (place(Hit::NewTab), place(Hit::SwitchList));
+                    assert!(new.within(switch).w * new.within(switch).h <= 0.0);
+                    for button in [new, switch] {
+                        assert!(button.h >= 24.0 * scale && button.w >= 24.0 * scale);
+                        assert!(button.x + button.w <= w && button.y + button.h <= h);
+                    }
+                    let texts = texts(&picture);
+                    let roomy = w >= 324.0 * scale && h >= 711.0 * scale;
+                    assert!(!roomy || texts.contains(&"Tabs on top"), "{texts:?}");
+                    assert!(!roomy || texts.contains(&"Ctrl+Shift+B"), "{texts:?}");
+                }
+            }
+        }
     }
 
     #[test]

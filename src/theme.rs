@@ -68,6 +68,9 @@ pub struct Theme {
     /// Of a key, drawn as on a keyboard, and its name.
     pub key: Rgb,
     pub key_ink: Rgb,
+    /// Behind a button of the sidebar that the mouse is on, and text on it.
+    pub hovered: Rgb,
+    pub hovered_ink: Rgb,
     /// Of the card of an agent that waits, with text on it as in `Tint`.
     pub amber: Rgb,
     pub amber_ink: Rgb,
@@ -88,6 +91,7 @@ impl Theme {
         let sidebar = mix(bg, fg, 0.045);
         let panel = mix(bg, fg, 0.07);
         let behind = [bg, sidebar, panel];
+        let hovered = mix(bg, fg, 0.15);
         let dark = luminance(bg) < 0.18;
         // So that the background can be the color of its name.
         let key = readable(mix(fg, bg, 0.12), &[bg], 5.5);
@@ -102,6 +106,8 @@ impl Theme {
             soft_text: readable(mix(bg, fg, 0.65), &behind, TEXT),
             key,
             key_ink: readable(bg, &[key], TEXT),
+            hovered,
+            hovered_ink: readable(fg, &[hovered], TEXT),
             amber: AMBER,
             amber_ink: [0x2c, 0x1a, 0x00],
             amber_soft_ink: [0x5a, 0x3a, 0x08],
