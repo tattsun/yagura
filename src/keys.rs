@@ -3,6 +3,7 @@
 
 use crate::canvas::{Canvas, Font};
 use crate::chrome::panel;
+use crate::color::Rgb;
 use crate::pane::Rect;
 use crate::theme::{Theme, Tint};
 
@@ -39,6 +40,29 @@ pub fn caps_width(keys: &str, c: &mut Canvas) -> f32 {
 
 /// Draws keys the way they are on a keyboard, as far as there is room.
 pub fn draw_caps(keys: &str, x: f32, middle: f32, right: f32, theme: &Theme, c: &mut Canvas) {
+    draw_caps_in((theme.key, theme.key_ink), keys, x, middle, right, c);
+}
+
+/// On something that has the color of a key itself, which nobody could tell from it.
+pub fn draw_caps_on_key(
+    keys: &str,
+    x: f32,
+    middle: f32,
+    right: f32,
+    theme: &Theme,
+    c: &mut Canvas,
+) {
+    draw_caps_in((theme.key_ink, theme.key), keys, x, middle, right, c);
+}
+
+fn draw_caps_in(
+    (cap, ink): (Rgb, Rgb),
+    keys: &str,
+    x: f32,
+    middle: f32,
+    right: f32,
+    c: &mut Canvas,
+) {
     let mut x = x.round();
     for name in keys.split(' ') {
         let w = cap_width(name, c);
@@ -46,11 +70,11 @@ pub fn draw_caps(keys: &str, x: f32, middle: f32, right: f32, theme: &Theme, c: 
             return;
         }
         let h = c.px(CAP.0);
-        c.round(Rect { x, y: (middle - h / 2.0).round(), w, h }, theme.key, c.px(4.0));
+        c.round(Rect { x, y: (middle - h / 2.0).round(), w, h }, cap, c.px(4.0));
         let name_w = c.width(name, Font::SMALL_BOLD);
         // A small letter is narrower than the least that is worth drawing.
         let room = name_w.max(c.m.cell.0) + 1.0;
-        c.text(name, Font::SMALL_BOLD, theme.key_ink, x + (w - name_w) / 2.0, middle, room);
+        c.text(name, Font::SMALL_BOLD, ink, x + (w - name_w) / 2.0, middle, room);
         x += w + c.px(CAP_GAP);
     }
 }

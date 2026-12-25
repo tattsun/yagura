@@ -5,7 +5,7 @@
 use crate::agent::State;
 use crate::canvas::{Canvas, Cut, Font, Hit};
 use crate::color::Rgb;
-use crate::keys::{caps_width, draw_caps};
+use crate::keys::{caps_width, draw_caps, draw_caps_on_key};
 use crate::lang::Hints;
 use crate::news::Pill;
 use crate::pane::Rect;
@@ -519,7 +519,8 @@ pub fn draw_answers(
         let mut x = button.x + ((button_w - text_w) / 2.0).max(c.px(6.0));
         let end = button.x + button_w - c.px(6.0);
         if key_w > 0.0 {
-            draw_caps(key, x, middle, end, theme, c);
+            let draw = if main { draw_caps_on_key } else { draw_caps };
+            draw(key, x, middle, end, theme, c);
             x += key_w;
         }
         c.text(label, Font::BOLD, ink, x, middle, (end - x).min(label_w + 1.0));
@@ -649,11 +650,20 @@ pub mod tests {
         [(1100.0, 750.0), (2560.0, 1400.0), (640.0, 400.0), (300.0, 200.0), (150.0, 90.0), (60.0, 40.0)];
 
     pub fn draw(w: f32, h: f32, scale: f32, what: impl Fn(Rect, &Theme, &mut Canvas)) -> Picture {
-        let theme = Theme::new(&Palette::default());
+        draw_in(&Theme::new(&Palette::default()), w, h, scale, what)
+    }
+
+    fn draw_in(
+        theme: &Theme,
+        w: f32,
+        h: f32,
+        scale: f32,
+        what: impl Fn(Rect, &Theme, &mut Canvas),
+    ) -> Picture {
         let m = metrics(scale);
         let mut measure = Monospace(m.font_px);
         let mut c = Canvas::new(m, &mut measure);
-        what(Rect { x: 0.0, y: 0.0, w: w * scale, h: h * scale }, &theme, &mut c);
+        what(Rect { x: 0.0, y: 0.0, w: w * scale, h: h * scale }, theme, &mut c);
         c.picture
     }
 
@@ -866,6 +876,43 @@ pub mod tests {
                 if w >= 150.0 {
                     check(&picture, w, scale);
                 }
+            }
+        }
+    }
+
+    /// Also on the button that stands out, which has the color of a key.
+    #[test]
+    fn a_key_on_a_button_looks_like_one() {
+        let light = Palette { bg: [0xfd, 0xf6, 0xe3], fg: [0x58, 0x6e, 0x75], ..Palette::default() };
+        let luminance = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let contrast = |a: [f32; 3], b: [f32; 3]| {
+            let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        for palette in [Palette::default(), light] {
+            let theme = Theme::new(&palette);
+            let answers = [("1", true), ("2", false)]
+                .map(|(key, main)| Answer { key, label: "Do it", main, hit: Hit::Confirm(main) });
+            let picture = draw_in(&theme, 400.0, 100.0, 1.0, |area, theme, c| {
+                c.fill(area, theme.panel);
+                draw_answers(&answers, area.w, 0.0, area.w, theme, c);
+            });
+            for Answer { key, main, .. } in answers {
+                let layer = &picture.layers[0];
+                let name = layer.labels.iter().find(|label| label.text == key).unwrap();
+                let behind: Vec<[f32; 3]> = layer
+                    .shapes
+                    .iter()
+                    .filter(|[x, y, w, h, ..]| {
+                        let inside = |at: f32, from: f32, len: f32| at > from && at < from + len;
+                        inside(name.x, *x, *w) && inside(name.middle, *y, *h)
+                    })
+                    .map(|shape| [shape[4], shape[5], shape[6]])
+                    .collect();
+                let [.., button, cap] = behind[..] else { panic!("no key is drawn") };
+                let ink = name.color.map(crate::theme::to_linear);
+                assert!(contrast(cap, button) >= 3.0, "{key}, {main}: {cap:?} on {button:?}");
+                assert!(contrast(ink, cap) >= 4.5, "{key}, {main}: {ink:?} on {cap:?}");
             }
         }
     }
