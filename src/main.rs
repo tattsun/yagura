@@ -1015,7 +1015,7 @@ impl WinState {
 
     /// Whether a window pixel position is on the edge of the sidebar.
     fn on_sidebar_edge(&self, x: f64) -> bool {
-        self.sidebar_on && (x - self.sidebar_w() as f64).abs() <= 5.0
+        self.sidebar_on && (x - self.sidebar_w() as f64).abs() <= 5.0 * self.gfx.scale() as f64
     }
 
     /// Re-derive every pane's agent state and title. Throttled to avoid hammering

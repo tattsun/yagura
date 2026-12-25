@@ -8,7 +8,8 @@ use crate::sidebar::draw_state;
 use crate::theme::{Theme, Tint};
 
 /// The same for all panes of a window, so that a pane has as many characters
-/// wherever it is. All in physical pixels.
+/// wherever it is. All in physical pixels, but not in whole ones: only where
+/// something is drawn is rounded (see [`Metrics::exact_x`]).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Frames {
     /// Around all of them: left and right, top, and bottom.
@@ -20,6 +21,9 @@ pub struct Frames {
     line: f32,
     /// Between the line and the text: left and right, top, and bottom.
     padding: (f32, f32, f32),
+    /// How far from the middle of a gap one can at least take hold of it. A gap that
+    /// is a few pixels wide would be hard to hit.
+    reach: f32,
     /// Too small for anything but a line over the edge of the text.
     bare: bool,
 }
@@ -29,25 +33,21 @@ impl Frames {
     /// the text.
     pub fn of(area: Rect, m: &Metrics) -> Self {
         let (columns, rows) = (area.w / m.cell.0, area.h / m.cell.1);
-        let px = |length| m.px(length);
-        if columns >= 60.0 && rows >= 16.0 {
+        if columns >= 24.0 && rows >= 7.0 {
             Self {
-                side: px(13.0),
-                top: px(13.0),
-                bottom: px(12.0),
-                gap: (px(12.0), px(18.0)),
+                side: m.exact_x(5.0, 13.0),
+                // The names in the lines at the top need the space above them.
+                top: m.exact_y(10.0, 13.0),
+                bottom: m.exact_y(5.0, 12.0),
+                gap: (m.exact_x(6.0, 12.0), m.exact_y(14.0, 18.0)),
                 line: m.thick(),
-                padding: (px(13.0), px(13.0), px(6.0)),
-                bare: false,
-            }
-        } else if columns >= 24.0 && rows >= 7.0 {
-            Self {
-                side: px(5.0),
-                top: px(10.0),
-                bottom: px(5.0),
-                gap: (px(6.0), px(14.0)),
-                line: m.thick(),
-                padding: (px(5.0), px(9.0), px(2.0)),
+                padding: (
+                    m.exact_x(5.0, 13.0),
+                    m.exact_y(9.0, 13.0),
+                    m.exact_y(4.0, 6.0),
+                ),
+                // Over the line, but not over the text.
+                reach: m.px(5.0),
                 bare: false,
             }
         } else {
@@ -58,6 +58,7 @@ impl Frames {
                 gap: (DIVIDER_PX, DIVIDER_PX),
                 line: m.thin(),
                 padding: (0.0, 0.0, 0.0),
+                reach: 3.0,
                 bare: true,
             }
         }
@@ -93,18 +94,19 @@ impl Frames {
         }
     }
 
-    /// Where the text is.
+    /// Where the text is. It begins at a whole pixel.
     pub fn text(&self, part: Rect) -> Rect {
         let frame = self.frame(part);
         if self.bare {
             return frame;
         }
-        let (side, top, bottom) = self.padding;
+        let (side, top, _) = self.padding;
+        let extra = self.extra();
         Rect {
-            x: frame.x + self.line + side,
-            y: frame.y + self.line + top,
-            w: (frame.w - 2.0 * (self.line + side)).max(1.0),
-            h: (frame.h - 2.0 * self.line - top - bottom).max(1.0),
+            x: (frame.x + self.line + side).round(),
+            y: (frame.y + self.line + top).round(),
+            w: (part.w - extra.0).max(1.0),
+            h: (part.h - extra.1).max(1.0),
         }
     }
 
@@ -118,11 +120,13 @@ impl Frames {
         (2.0 * (x + self.line + side), 2.0 * (y + self.line) + top + bottom)
     }
 
-    /// The space between two panes, from the line that divides the layout.
+    /// What moves the edge between two panes: the space between them, from the line
+    /// that divides the layout.
     pub fn grip(&self, divider: Rect) -> Rect {
         let (x, y) = self.half_gap();
-        // One that is a few pixels wide would be hard to hit.
-        let (x, y) = if divider.w < divider.h { (x.max(3.0), 0.0) } else { (0.0, y.max(3.0)) };
+        let side_by_side = divider.w < divider.h;
+        let (x, y) =
+            if side_by_side { (x.max(self.reach), 0.0) } else { (0.0, y.max(self.reach)) };
         Rect { x: divider.x - x, y: divider.y - y, w: divider.w + 2.0 * x, h: divider.h + 2.0 * y }
     }
 }
@@ -282,7 +286,7 @@ impl Framed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::canvas::tests::{Monospace, metrics};
+    use crate::canvas::tests::{Monospace, metrics, metrics_in};
     use crate::color::Palette;
     use crate::pane::{Layout, SplitDir};
 
@@ -310,7 +314,12 @@ mod tests {
                     assert!((gap - frames.gap.1).abs() <= 1.0, "{gap}");
                     // Between two frames is something to hold on to.
                     for divider in dividers {
-                        assert!(frames.grip(divider.rect).within(frame(0)).w <= 3.0);
+                        let grip = frames.grip(divider.rect);
+                        assert!(grip.w.min(grip.h) >= if frames.bare { 8.0 } else { 13.0 * scale });
+                        for (_, part) in &parts {
+                            let over = grip.within(frames.text(*part));
+                            assert!(frames.bare || over.w.min(over.h) <= 0.0, "over the text");
+                        }
                     }
                 }
                 for (_, part) in parts {
@@ -330,7 +339,11 @@ mod tests {
     #[test]
     fn titles_stay_in_their_frame() {
         let theme = Theme::new(&Palette::default());
-        for w in [2.0, 40.0, 100.0, 250.0, 900.0] {
+        // A small, a middle and a large window have more and more space.
+        let windows = [(1240.0, 760.0), (1800.0, 1100.0), (2560.0, 1400.0)];
+        let widths = [2.0, 40.0, 100.0, 250.0, 900.0];
+        for (window, w) in windows.iter().flat_map(|window| widths.map(|w| (*window, w))) {
+            let m = metrics_in(window, 1.0);
             let part = Rect { x: 10.0, y: 20.0, w, h: 300.0 };
             let pane = Framed {
                 id: 1,
@@ -346,9 +359,9 @@ mod tests {
                 hovered: true,
                 gone: false,
             };
-            let frames = Frames::of(area(794.0, 711.0), &metrics(1.0));
+            let frames = Frames::of(area(794.0, 711.0), &m);
             let mut measure = Monospace(15.0);
-            let mut c = Canvas::new(metrics(1.0), &mut measure);
+            let mut c = Canvas::new(m, &mut measure);
             draw(&frames, &[pane], theme.project(0), &theme, &mut c);
             let mut end = 0.0;
             let mut labels = c.picture.layers[0].labels.clone();
@@ -366,6 +379,7 @@ mod tests {
                 assert!(rect.y + rect.h <= text.y, "over the terminal in {w}");
                 assert!(rect.x >= frame.x && rect.x + rect.w <= frame.x + frame.w);
                 assert!(frame.y - rect.y <= frames.gap.1 / 2.0, "nothing left of the edge");
+                assert!(rect.h >= 17.0, "hard to grab in {window:?}");
             }
             assert_eq!(c.picture.hits.is_empty(), w < 100.0);
         }

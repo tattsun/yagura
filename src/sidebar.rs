@@ -8,7 +8,7 @@
 //! agents first, then what the first one asks.
 
 use crate::agent::State;
-use crate::canvas::{Canvas, Font, Hit, MARK, TabsAt};
+use crate::canvas::{Air, Canvas, Font, Hit, MARK, Metrics, TabsAt};
 use crate::lang::Lang;
 use crate::pane::Rect;
 use crate::theme::{Theme, Tint, mix};
@@ -109,20 +109,53 @@ impl Scroll {
     }
 }
 
-/// The heights of the rows of tabs, in the design.
-struct Spacing {
-    above_heading: f32,
-    below_heading: f32,
-    /// Above and below the text of a tab.
-    padding: f32,
-}
-
 const LINE: f32 = 20.0;
 const SECOND_LINE: f32 = 17.0;
 const RADIUS: f32 = 7.0;
 
-const ROOMY: Spacing = Spacing { above_heading: 13.0, below_heading: 6.0, padding: 6.0 };
-const DENSE: Spacing = Spacing { above_heading: 7.0, below_heading: 2.0, padding: 2.0 };
+/// The heights of the rows of tabs.
+struct Spacing {
+    /// The name of a project with the space around it, and where in it the name is.
+    heading: f32,
+    heading_middle: f32,
+    /// Above and below the text of a tab, and all of it without its second line.
+    padding: f32,
+    tab: f32,
+}
+
+impl Spacing {
+    fn of(m: &Metrics) -> Self {
+        let (above, below) = (m.airy_y(7.0, 13.0), m.airy_y(2.0, 6.0));
+        let (line, padding) = (m.px(LINE), m.airy_y(2.0, 6.0));
+        Self {
+            heading: above + line + below,
+            heading_middle: above + m.px(LINE / 2.0),
+            padding,
+            tab: line + 2.0 * padding,
+        }
+    }
+
+    /// The one with the most air that has room for all tabs, or else the tightest.
+    /// Never more than the window has: a few tabs do not need more than others.
+    /// It is one of a few fixed ones, so that a larger window never has lower rows.
+    fn for_room(room: f32, projects: usize, tabs: usize, m: &Metrics) -> Self {
+        let with = |step: i8| {
+            let y = f32::from(step) / f32::from(MOST_AIR);
+            Self::of(&Metrics { air: Air { y, ..m.air }, ..*m })
+        };
+        // As if an agent worked in every third tab: rows that get closer whenever one
+        // starts would be hard to follow.
+        let room = room - (tabs / 3) as f32 * m.px(SECOND_LINE);
+        let fits = |s: &Self| projects as f32 * s.heading + tabs as f32 * s.tab <= room;
+        let most = (m.air.y * f32::from(MOST_AIR)) as i8;
+        (LEAST_AIR..=most).rev().map(with).find(fits).unwrap_or_else(|| with(LEAST_AIR))
+    }
+}
+
+/// The steps between the rows that are the closest together and those in the design.
+/// Below 0 are those for more tabs than would fit into a small window otherwise.
+const LEAST_AIR: i8 = -4;
+const MOST_AIR: i8 = 16;
 
 /// The height of a button at the bottom, and the space above and below them.
 const BUTTON: f32 = 22.0;
@@ -139,9 +172,19 @@ fn footer_h(area: Rect, c: &Canvas) -> f32 {
     2.0 * c.px(FOOTER_EDGE) + rows * c.px(BUTTON)
 }
 
-/// The height of a card with a question, and the space around it. What the
-/// spacing is may not depend on whether an agent waits right now.
-const USUAL_CARD: f32 = 123.0;
+/// The space above a card, and between it and the list.
+fn around_card(m: &Metrics) -> (f32, f32) {
+    (m.airy_y(7.0, 12.0), m.airy_y(3.0, 6.0))
+}
+
+/// The height of a card with a question, and the space around it, as in the design.
+/// What the spacing is may not depend on whether an agent waits right now, and with
+/// a card that grows with the window, a larger one could have less room for the tabs.
+fn usual_card(m: &Metrics) -> f32 {
+    let m = Metrics { air: Air { y: 1.0, ..m.air }, ..*m };
+    let (above, below) = around_card(&m);
+    above + Card::height(Some(2), 0, &m) + below
+}
 
 /// What there is room for from left to right.
 struct Columns {
@@ -158,12 +201,12 @@ impl Columns {
         let wide = |design: f32| width >= c.px(design);
         let (roomy, number, time) = (wide(210.0), wide(140.0), wide(180.0));
         let digits = c.width(&tabs.to_string(), Font::NORMAL);
-        let (padding, gap) = if roomy { (12.0, 9.0) } else { (6.0, 6.0) };
+        let px = |tight, wide| if roomy { c.m.airy_x(tight, wide) } else { c.px(6.0) };
         Self {
-            outer: c.px(padding),
-            inner: c.px(padding),
-            number: number.then(|| digits.max(c.px(16.0))),
-            gap: c.px(gap),
+            outer: px(6.0, 12.0),
+            inner: px(8.0, 12.0),
+            number: number.then(|| digits.max(c.m.airy_x(8.0, 16.0))),
+            gap: px(6.0, 9.0),
             time,
         }
     }
@@ -178,16 +221,12 @@ impl Sidebar {
         let footer_h = footer_h(area, c);
         let room = area.h - footer_h;
         let card = Card::for_room(self, room * 0.5, c);
-        let list_top = card.as_ref().map_or(c.px(4.0), |card| c.px(12.0) + card.h + c.px(6.0));
+        let (above, below) = around_card(&c.m);
+        let list_top = card.as_ref().map_or(c.px(4.0), |card| above + card.h + below);
         let list = Rect { y: area.y + list_top, h: (room - list_top).max(0.0), ..area };
 
-        let height = |spacing: &Spacing, c: &Canvas| {
-            let heading = c.px(spacing.above_heading + LINE + spacing.below_heading);
-            let tab = c.px(LINE + 2.0 * spacing.padding);
-            self.groups.len() as f32 * heading + tabs as f32 * tab
-        };
-        let roomy = height(&ROOMY, c) <= room - c.px(USUAL_CARD);
-        let spacing = if roomy { ROOMY } else { DENSE };
+        let spacing =
+            Spacing::for_room(room - usual_card(&c.m), self.groups.len(), tabs, &c.m);
         let overflows = self.draw_list(list, &spacing, &columns, theme, scroll, c);
 
         let footer = Rect { y: area.y + room, h: footer_h, ..area };
@@ -198,11 +237,10 @@ impl Sidebar {
             c.fill(Rect { h: c.m.thin(), ..footer }, theme.line);
         }
         if let Some(card) = card {
-            let padding = c.px(12.0).min(columns.outer);
             let place = Rect {
-                x: area.x + padding,
-                y: area.y + c.px(12.0),
-                w: area.w - 2.0 * padding,
+                x: area.x + columns.outer,
+                y: area.y + above,
+                w: area.w - 2.0 * columns.outer,
                 h: card.h,
             };
             card.draw(self, place, theme, c);
@@ -220,10 +258,9 @@ impl Sidebar {
         scroll: &mut Scroll,
         c: &mut Canvas,
     ) -> bool {
-        let heading_h = c.px(spacing.above_heading + LINE + spacing.below_heading);
+        let heading_h = spacing.heading;
         let row_h = |tab: &TabRow, c: &Canvas| {
-            let second = if tab.shows_activity() { SECOND_LINE } else { 0.0 };
-            c.px(LINE + 2.0 * spacing.padding + second)
+            spacing.tab + if tab.shows_activity() { c.px(SECOND_LINE) } else { 0.0 }
         };
         // Where everything is, from the top of the list.
         let mut y = 0.0;
@@ -266,7 +303,7 @@ impl Sidebar {
             if let Some(first) = group.tabs.first() {
                 c.click(all, Hit::Project(first.index));
             }
-            let middle = top + y + c.px(spacing.above_heading + LINE / 2.0);
+            let middle = top + y + spacing.heading_middle;
             let left = list.x + columns.outer + c.px(14.0).min(columns.inner);
             let right = list.x + list.w - columns.outer - c.px(2.0);
             let color = theme.project(group.color).color;
@@ -355,9 +392,16 @@ impl Button {
             left += c.px(MARK.0) + c.px(BUTTON_GAP);
         }
         let font = Font::SMALL;
-        let (label_w, keys_w) = (c.width(&self.label, font), c.width(&self.keys, font));
-        c.text(&self.label, font, ink, left, middle, right - left);
-        let gap = if self.label.is_empty() { 0.0 } else { c.px(BUTTON_GAP) };
+        // A part of a word helps nobody. The mark can do without words, and the others
+        // without the last one, which is the caret of a button with a list behind it.
+        let mut label = self.label.as_str();
+        if c.width(label, font) > right - left + 1.0 {
+            let shorter = label.rsplit_once(' ').map_or(label, |(shorter, _)| shorter);
+            label = if self.mark.is_some() { "" } else { shorter };
+        }
+        let (label_w, keys_w) = (c.width(label, font), c.width(&self.keys, font));
+        c.text(label, font, ink, left, middle, right - left);
+        let gap = if label.is_empty() { 0.0 } else { c.px(BUTTON_GAP) };
         if label_w + gap + keys_w <= right - left {
             c.text(&self.keys, font, ink, right - keys_w, middle, keys_w + 1.0);
         }
@@ -390,7 +434,7 @@ impl TabRow {
         } else {
             (theme.text, theme.soft_text)
         };
-        let middle = row.y + c.px(padding + LINE / 2.0);
+        let middle = row.y + padding + c.px(LINE / 2.0);
         let mut x = row.x + columns.inner;
         draw_state(self.state, x + c.px(6.0), middle, self.selected.then_some(ink), tint, theme, c);
         x += c.px(14.0) + columns.gap;
@@ -411,7 +455,7 @@ impl TabRow {
         let font = if self.selected { Font::BOLD } else { Font::NORMAL };
         c.text(&self.name, font, ink, x, middle, name_w);
         if self.shows_activity() {
-            let middle = row.y + c.px(padding + LINE + SECOND_LINE / 2.0 - 1.0);
+            let middle = row.y + padding + c.px(LINE + SECOND_LINE / 2.0 - 1.0);
             c.text(&self.activity, Font::SMALL, soft_ink, x, middle, right - x);
         }
         c.fade = None;
@@ -469,24 +513,32 @@ impl Card {
             .chain([(None, 0)])
             .map(|(question, shown)| {
                 let more = question.is_some() && shown < others;
-                let h = match question {
-                    None => c.px(LINE + 8.0),
-                    Some(lines) => {
-                        let asks =
-                            if lines > 0 { 6.0 + lines as f32 * QUESTION_LINE } else { 0.0 };
-                        let below = shown + usize::from(more);
-                        let rest = match below {
-                            0 => 0.0,
-                            n => 2.0 * OTHERS_GAP + n as f32 * OTHER_LINE - 6.0,
-                        };
-                        c.px(10.0 + LINE + 1.0 + LINE + asks + rest + 11.0)
-                    }
-                };
+                let h = Self::height(question, shown + usize::from(more), &c.m);
                 Self { question, others: shown, more, h }
             });
         let mut all = all.collect::<Vec<_>>();
         let fits = all.iter().position(|card| card.h <= room).unwrap_or(all.len() - 1);
         Some(all.swap_remove(fits))
+    }
+
+    /// Above and below the text, and between the name and the question.
+    fn paddings(m: &Metrics) -> (f32, f32, f32) {
+        (m.airy_y(6.0, 10.0), m.airy_y(7.0, 11.0), m.airy_y(3.0, 6.0))
+    }
+
+    /// `below` is how many lines there are for others.
+    fn height(question: Option<usize>, below: usize, m: &Metrics) -> f32 {
+        let Some(lines) = question else { return m.px(LINE + 8.0) };
+        let (top, bottom, gap) = Self::paddings(m);
+        let asks = if lines > 0 { gap + lines as f32 * m.px(QUESTION_LINE) } else { 0.0 };
+        let rest = match below {
+            0 => 0.0,
+            // The last one has some air of its own at its bottom.
+            n => {
+                m.px(2.0 * OTHERS_GAP - 2.0) + n as f32 * m.px(OTHER_LINE) - m.airy_y(2.0, 4.0)
+            }
+        };
+        top + m.px(LINE + 1.0) + m.px(LINE) + asks + rest + bottom
     }
 
     fn draw(&self, view: &Sidebar, card: Rect, theme: &Theme, c: &mut Canvas) {
@@ -496,7 +548,7 @@ impl Card {
         c.glow(card, theme.amber, if theme.dark { 0.1 } else { 0.35 }, c.px(38.0));
         c.round(card, theme.amber, c.px(RADIUS));
         c.click(card, Hit::Waiting { tab: first.tab, pane: first.pane });
-        let padding = c.px(14.0).min(card.w * 0.08).round();
+        let padding = c.m.airy_x(10.0, 14.0).min(card.w * 0.08).round();
         let (left, right) = (card.x + padding, card.x + card.w - padding);
         let inner = right - left;
         // A text at the right end if there is room for it next to one of at least
@@ -517,7 +569,8 @@ impl Card {
             return;
         };
 
-        let mut middle = card.y + c.px(10.0 + LINE / 2.0);
+        let (top, _, gap) = Self::paddings(&c.m);
+        let mut middle = card.y + top + c.px(LINE / 2.0);
         let project_w = c.width(&first.project, Font::SMALL);
         let since_w = c.width(&first.since, Font::SMALL);
         if project_w + since_w + c.px(8.0) <= inner {
@@ -531,7 +584,7 @@ impl Card {
         c.text(&first.name, Font::LARGE, ink, left, middle, inner);
         let mut y = middle + c.px(LINE / 2.0);
         if question > 0 {
-            y += c.px(6.0);
+            y += gap;
             for line in &first.question[..question] {
                 c.text(line, Font::SMALL, ink, left, y + c.px(QUESTION_LINE / 2.0), inner);
                 y += c.px(QUESTION_LINE);
@@ -562,7 +615,7 @@ impl Card {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::canvas::tests::{Monospace, metrics};
+    use crate::canvas::tests::{Monospace, metrics_in};
     use crate::canvas::{Measure, Picture};
     use crate::color::Palette;
 
@@ -613,7 +666,7 @@ pub mod tests {
 
     fn draw_at(view: &Sidebar, w: f32, h: f32, scale: f32, scroll: &mut Scroll) -> Picture {
         let theme = Theme::new(&Palette::default());
-        let m = metrics(scale);
+        let m = metrics_in((1440.0 * scale, h), scale);
         let mut measure = Monospace(m.font_px);
         let mut c = Canvas::new(m, &mut measure);
         view.draw(Rect { x: 0.0, y: 0.0, w, h }, &theme, scroll, &mut c);
@@ -744,9 +797,54 @@ pub mod tests {
             )
         };
         assert_eq!(shown(711.0), (true, true, 2, false, true));
-        assert_eq!(shown(440.0), (true, true, 0, true, false));
+        assert_eq!(shown(400.0), (true, true, 0, true, false));
         assert_eq!(shown(300.0), (true, false, 0, true, false));
         assert_eq!(shown(120.0), (false, false, 0, false, false));
+    }
+
+    /// While the user makes a window larger, everything in it only grows.
+    #[test]
+    fn rows_do_not_go_back_and_forth_with_the_window() {
+        for (tabs, waiting) in [(3, 0), (10, 1), (16, 4), (24, 0), (45, 9)] {
+            let view = sidebar(tabs, waiting);
+            for scale in [1.0, 1.5, 2.0] {
+                let (mut last, mut lowest) = (0.0, f32::MAX);
+                for h in 360..1400 {
+                    let h = h as f32 * scale;
+                    let picture = draw_at(&view, 306.0 * scale, h, scale, &mut Scroll::default());
+                    // Some of them are cut off at an edge of the list.
+                    let row = rows(&picture).iter().map(|(_, row)| row.h).fold(0.0, f32::max);
+                    assert!(row >= last, "{row} after {last} in {h} with {tabs} tabs");
+                    (last, lowest) = (row, lowest.min(row));
+                }
+                // Enough to hit with the mouse, and as in the design in the end.
+                assert!(lowest >= 24.0 * scale, "{lowest} at {scale}");
+                assert!(tabs > 16 || last >= 36.0 * scale, "{last} at {scale}");
+            }
+        }
+    }
+
+    /// Rows can be closer together, so that is what happens first.
+    #[test]
+    fn the_list_only_scrolls_if_its_rows_are_as_close_as_they_get() {
+        for tabs in 3..40 {
+            let mut view = sidebar(tabs, 1);
+            for tab in view.groups.iter_mut().flat_map(|group| &mut group.tabs) {
+                if tab.index % 3 == 2 {
+                    tab.state = State::Working;
+                    tab.activity = "Running the tests".into();
+                }
+            }
+            for h in [500.0, 640.0, 761.0, 961.0, 1200.0] {
+                let picture = draw(&view, 306.0, h, &mut Scroll::default());
+                let rows = rows(&picture);
+                let row = |i: usize| rows.iter().find(|(index, _)| *index == i).map(|(_, r)| r.h);
+                let all_in_view = row(tabs - 1).is_some_and(|last| last >= row(0).unwrap());
+                let m = metrics_in((1440.0, h), 1.0);
+                let closest = Spacing::for_room(0.0, 3, tabs, &m).tab;
+                assert!(all_in_view || row(0) == Some(closest), "{tabs} tabs in {h}");
+            }
+        }
     }
 
     #[test]
@@ -790,6 +888,30 @@ pub mod tests {
                     assert!(!roomy || texts.contains(&"Tabs on top"), "{texts:?}");
                     assert!(!roomy || texts.contains(&"Ctrl+Shift+B"), "{texts:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_words_of_a_button_are_whole_or_not_there() {
+        for (new, switch) in [("New tab ▾", "Tabs on top"), ("新規タブ ▾", "タブを上に")] {
+            let mut view = sidebar(3, 0);
+            view.new_tab = button(None, new, "Ctrl+B c");
+            view.switch = button(Some(TabsAt::Top), switch, "Ctrl+Shift+B");
+            // An even narrower one has no room for the first words either.
+            for w in 100..400 {
+                let picture = draw(&view, w as f32, 711.0, &mut Scroll::default());
+                let short = new.trim_end_matches(" ▾");
+                for label in &picture.layers[0].labels {
+                    if label.text.starts_with(short) || label.text == switch {
+                        let all = Monospace(15.0).width(&label.text, label.font);
+                        assert!(all <= label.width + 1.0, "{label:?} in {w}");
+                    }
+                }
+                let texts = texts(&picture);
+                assert!(texts.contains(&short) || texts.contains(&new), "{texts:?} in {w}");
+                // What says the most stays the longest. The usual ones have it all.
+                assert!(w < 162 || texts.contains(&switch), "{texts:?} in {w}");
             }
         }
     }

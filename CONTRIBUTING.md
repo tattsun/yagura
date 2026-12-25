@@ -92,6 +92,10 @@ macOS; [the README](README.md#keys) has the others.
 - **Tabs on top**: the button below the tabs puts them at the top, and the one at the
   right end brings them back, as ⌘B does. Each of them says so in a window of the usual
   size, and is still there in a small one and with 30 tabs.
+- **Size of the window**: make it slowly larger and smaller, from less than a laptop
+  has to a full large screen. The sidebar, the rows in it and the space around the
+  panes change little by little and never back and forth, and `stty size` says the
+  same whenever the window is as wide as before.
 - **Panes**: ⌘D, ⌘⇧D, ⌘[ and ⌘], ⌘⌥ with an arrow, dragging the line between.
 - **Dragging**, with the tabs in the sidebar and at the top. What runs goes on, and
   can still be scrolled back.

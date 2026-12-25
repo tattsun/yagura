@@ -509,7 +509,8 @@ impl Layout {
     }
 
     /// Resolve the tree into per-pane pixel rects (visual order) and divider
-    /// bars, within `rect`.
+    /// bars, within `rect`. Not in whole pixels: if every edge were rounded for
+    /// itself, a larger window could have a smaller pane.
     pub fn pane_rects(&self, rect: Rect) -> (Vec<(u64, Rect)>, Vec<Divider>) {
         let mut panes = Vec::new();
         let mut divs = Vec::new();
@@ -530,7 +531,7 @@ impl Layout {
                 let half = DIVIDER_PX / 2.0;
                 let (ra, rb, div) = match dir {
                     SplitDir::SideBySide => {
-                        let pos = (rect.x + rect.w * ratio).round();
+                        let pos = rect.x + rect.w * ratio;
                         (
                             Rect { x: rect.x, y: rect.y, w: pos - half - rect.x, h: rect.h },
                             Rect {
@@ -543,7 +544,7 @@ impl Layout {
                         )
                     }
                     SplitDir::Stacked => {
-                        let pos = (rect.y + rect.h * ratio).round();
+                        let pos = rect.y + rect.h * ratio;
                         (
                             Rect { x: rect.x, y: rect.y, w: rect.w, h: pos - half - rect.y },
                             Rect {
@@ -708,10 +709,10 @@ mod tests {
         other.split(7, 8, SplitDir::Stacked);
         *other.ratio_mut(&[]).unwrap() = 0.25;
         for (side, order, place) in [
-            (Left, [1, 7, 8, 2, 3], Rect { x: 501.0, y: 0.0, w: 249.0, h: 299.0 }),
-            (Right, [1, 2, 7, 8, 3], Rect { x: 752.0, y: 0.0, w: 248.0, h: 299.0 }),
-            (Up, [1, 7, 8, 2, 3], Rect { x: 501.0, y: 0.0, w: 499.0, h: 149.0 }),
-            (Down, [1, 2, 7, 8, 3], Rect { x: 501.0, y: 151.0, w: 499.0, h: 148.0 }),
+            (Left, [1, 7, 8, 2, 3], Rect { x: 501.0, y: 0.0, w: 248.5, h: 299.0 }),
+            (Right, [1, 2, 7, 8, 3], Rect { x: 751.5, y: 0.0, w: 248.5, h: 299.0 }),
+            (Up, [1, 7, 8, 2, 3], Rect { x: 501.0, y: 0.0, w: 499.0, h: 148.5 }),
+            (Down, [1, 2, 7, 8, 3], Rect { x: 501.0, y: 150.5, w: 499.0, h: 148.5 }),
         ] {
             let mut l = Layout::Leaf(1);
             l.split(1, 2, SplitDir::SideBySide);
@@ -831,7 +832,7 @@ mod tests {
         let (panes, _) = l.pane_rects(R);
         // Pane 2 is the a-side of the inner (stacked) split: a quarter height.
         let p2 = panes.iter().find(|(id, _)| *id == 2).unwrap().1;
-        assert_eq!(p2.h, (R.h * 0.25).round() - DIVIDER_PX / 2.0);
+        assert_eq!(p2.h, R.h * 0.25 - DIVIDER_PX / 2.0);
     }
 
     #[test]

@@ -118,8 +118,8 @@ mistakes are shown at the bottom of the window.
 
 ### Choose a shell on Windows
 
-<kbd>Ctrl+Shift+Alt+T</kbd>, or a click on `New tab ▾` below the tabs (`+ ▾` if
-they are at the top), lists your WSL distributions, PowerShell and cmd. Type a few
+<kbd>Ctrl+Shift+Alt+T</kbd>, or a click on `New tab ▾` below the tabs (`+` if they
+are at the top), lists your WSL distributions, PowerShell and cmd. Type a few
 letters to narrow it down, and press <kbd>Enter</kbd>.
 
 A plain new tab opens the first one on the list, which is your default WSL
