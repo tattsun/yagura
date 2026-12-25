@@ -550,6 +550,7 @@ impl WinState {
                         CloseTarget::Window => Closing::Window,
                         CloseTarget::Restart => Closing::Restart,
                     },
+                    self.keeper.is_on(),
                 ),
                 cancel: self.lang.cancel_button(),
                 close: match confirm.target {

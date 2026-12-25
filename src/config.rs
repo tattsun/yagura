@@ -18,6 +18,7 @@ pub struct Config {
     pub clipboard: ClipboardCfg,
     pub colors: Colors,
     pub ui: UiCfg,
+    pub startup: StartupCfg,
     pub keys: KeysCfg,
     pub agents: AgentsCfg,
     pub updates: UpdatesCfg,
@@ -94,6 +95,18 @@ pub struct UiCfg {
 impl Default for UiCfg {
     fn default() -> Self {
         Self { tab_list: "sidebar".into(), sidebar_width: None, language: "auto".into() }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StartupCfg {
+    /// Open what was open the last time (see `restore`).
+    pub restore: bool,
+}
+
+impl Default for StartupCfg {
+    fn default() -> Self {
+        Self { restore: true }
     }
 }
 
@@ -253,7 +266,19 @@ macro_rules! from_table {
     };
 }
 
-from_table!(Config { font, terminal, clipboard, colors, ui, keys, agents, updates, shell, wsl });
+from_table!(Config {
+    font,
+    terminal,
+    clipboard,
+    colors,
+    ui,
+    startup,
+    keys,
+    agents,
+    updates,
+    shell,
+    wsl,
+});
 // Drawing text of size 0 is a panic, and one of `1` is what an editor that saves
 // by itself has written on the way to `18`.
 from_table!(Font { family, size in (4.0..=200.0) });
@@ -265,6 +290,7 @@ from_table!(UiCfg {
     sidebar_width,
     language of (Lang::SETTINGS),
 });
+from_table!(StartupCfg { restore });
 from_table!(KeysCfg { prefix });
 from_table!(AgentsCfg { names, quiet_ms });
 from_table!(UpdatesCfg { mode });
@@ -289,8 +315,8 @@ pub struct Loaded {
     pub problems: Vec<Message>,
 }
 
-/// Something to tell about the settings file. `Lang::message` puts it into words
-/// where it is shown, and not before.
+/// Something to tell about the settings file, or about how yagura has started.
+/// `Lang::message` puts it into words where it is shown, and not before.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     /// Keeps the whole file from being used.
@@ -301,6 +327,8 @@ pub enum Message {
     Unknown { line: usize, what: What },
     /// In place of the ones there is no room for.
     More(usize),
+    /// So many folders from the last time are not there any more.
+    FoldersGone(usize),
 }
 
 impl Message {
@@ -488,6 +516,7 @@ mod tests {
             ("clipboard", ClipboardCfg::KEYS),
             ("colors", Colors::KEYS),
             ("ui", UiCfg::KEYS),
+            ("startup", StartupCfg::KEYS),
             ("keys", KeysCfg::KEYS),
             ("agents", AgentsCfg::KEYS),
             ("updates", UpdatesCfg::KEYS),

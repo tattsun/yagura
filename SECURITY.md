@@ -31,7 +31,8 @@ as the contents of your clipboard:
 
 It is also one when a download, an update or the way we build them lets someone else
 change what you run, or when yagura sends anything before you
-[said that it may](README.md#updates).
+[said that it may](README.md#updates). And when yagura writes down more about your tabs
+than [it says](README.md#the-next-time), or starts more than a shell because of it.
 
 ## What updates rest on
 

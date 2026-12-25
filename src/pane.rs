@@ -294,6 +294,17 @@ impl Layout {
         }
     }
 
+    /// The same places with other panes in them, in visual order.
+    pub fn with_panes(mut self, ids: Vec<u64>) -> Self {
+        self.seat(&mut ids.into_iter());
+        self
+    }
+
+    /// Panes of the same size next to each other. There has to be one at least.
+    pub fn side_by_side(ids: impl Iterator<Item = u64>) -> Self {
+        row(SplitDir::SideBySide, ids.map(|id| (Layout::Leaf(id), 1.0)).collect())
+    }
+
     /// Let two panes change places.
     pub fn swap(&mut self, one: u64, other: u64) {
         let mut ids = self.leaves();

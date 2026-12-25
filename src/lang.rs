@@ -94,8 +94,9 @@ impl Lang {
     }
 
     /// The question before something is closed that still runs programs.
-    /// `running` has their names, at least one.
-    pub fn confirm_close(self, running: &[String], closing: Closing) -> String {
+    /// `running` has their names, at least one. `comes_back`: what is open will be there
+    /// again the next time.
+    pub fn confirm_close(self, running: &[String], closing: Closing, comes_back: bool) -> String {
         let name = running.first().map_or("", String::as_str);
         let running = match running.len() {
             0 | 1 => self.pick(format!("“{name}” is running."), format!("「{name}」が実行中です。")),
@@ -107,6 +108,13 @@ impl Lang {
                 )
             }
         };
+        let next_time = match comes_back {
+            true => self.pick(
+                " Your tabs and folders will be there again the next time.",
+                "次に開くと、タブとフォルダは戻ります。",
+            ),
+            false => "",
+        };
         match closing {
             Closing::Tab(title) => self.pick(
                 format!("{running} Close the tab “{title}”?"),
@@ -117,12 +125,12 @@ impl Lang {
                 format!("{running}ペイン「{title}」を閉じますか?"),
             ),
             Closing::Window => self.pick(
-                format!("{running} Close the window?"),
-                format!("{running}ウィンドウを閉じますか?"),
+                format!("{running} Close the window?{next_time}"),
+                format!("{running}ウィンドウを閉じますか?{next_time}"),
             ),
             Closing::Restart => self.pick(
-                format!("{running} Restart yagura?"),
-                format!("{running}yaguraを再起動しますか?"),
+                format!("{running} Restart yagura?{next_time}"),
+                format!("{running}yaguraを再起動しますか?{next_time}"),
             ),
         }
     }
@@ -756,6 +764,18 @@ impl Lang {
             Message::More(count) => {
                 self.pick(format!("… and {count} more"), format!("… ほか{count}件"))
             }
+            Message::FoldersGone(count) => self.pick(
+                match count {
+                    1 => "1 folder is not there any more. Its pane starts in your home folder".into(),
+                    _ => format!(
+                        "{count} folders are not there any more. Their panes start in your home folder"
+                    ),
+                },
+                format!(
+                    "見つからないフォルダが{count}{}あります。そのペインはホームで開きました",
+                    if count < &10 { "つ" } else { "個" }
+                ),
+            ),
         }
     }
 
@@ -947,21 +967,30 @@ mod tests {
             (3, "“claude” and 2 other processes are running.", "「claude」など3件のプロセスが実行中です。"),
         ] {
             assert_eq!(
-                Lang::En.confirm_close(&names[..n], Closing::Window),
+                Lang::En.confirm_close(&names[..n], Closing::Window, false),
                 format!("{en} Close the window?")
             );
             assert_eq!(
-                Lang::Ja.confirm_close(&names[..n], Closing::Window),
+                Lang::Ja.confirm_close(&names[..n], Closing::Window, false),
                 format!("{ja}ウィンドウを閉じますか?")
             );
         }
         assert_eq!(
-            Lang::En.confirm_close(&names[..1], Closing::Tab("Fix it")),
+            Lang::En.confirm_close(&names[..1], Closing::Tab("Fix it"), true),
             "“claude” is running. Close the tab “Fix it”?"
         );
         assert_eq!(
-            Lang::Ja.confirm_close(&names[..1], Closing::Pane("Fix it")),
+            Lang::Ja.confirm_close(&names[..1], Closing::Pane("Fix it"), true),
             "「claude」が実行中です。ペイン「Fix it」を閉じますか?"
+        );
+        assert_eq!(
+            Lang::En.confirm_close(&names[..1], Closing::Restart, true),
+            "“claude” is running. Restart yagura? \
+             Your tabs and folders will be there again the next time."
+        );
+        assert_eq!(
+            Lang::Ja.confirm_close(&names[..1], Closing::Window, true),
+            "「claude」が実行中です。ウィンドウを閉じますか?次に開くと、タブとフォルダは戻ります。"
         );
     }
 
@@ -1068,6 +1097,16 @@ mod tests {
                 "yagura.toml:3: 「left」という値はありません(使えるのは「sidebar」「top」)",
             ),
             (Message::More(12), "… and 12 more", "… ほか12件"),
+            (
+                Message::FoldersGone(1),
+                "1 folder is not there any more. Its pane starts in your home folder",
+                "見つからないフォルダが1つあります。そのペインはホームで開きました",
+            ),
+            (
+                Message::FoldersGone(12),
+                "12 folders are not there any more. Their panes start in your home folder",
+                "見つからないフォルダが12個あります。そのペインはホームで開きました",
+            ),
         ] {
             assert_eq!(Lang::En.message(&message), en);
             assert_eq!(Lang::Ja.message(&message), ja);

@@ -183,13 +183,16 @@ try {
     Get-Content "$theirs\ask.log" | Tee-Object -Variable lines
     Check 'for anybody else, yagura does it' ([bool] ($lines -match 'ok\. 1 passed'))
 
-    # Of what yagura has written down, only that goes away with it.
+    # Of what yagura has written down, only that goes away with it, and what was open. A
+    # yagura from above has done the latter.
     $before = Get-Hashes $others
+    Check 'what was open is written down' (Test-Path "$data\restore\*.lock")
     $process = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -PassThru
     $process.WaitForExit()
     Check 'it is gone' (($process.ExitCode -eq 0) -and -not (Test-Path $exe))
     Check 'the settings and the colors are still there' ((Get-Hashes $others) -eq $before)
     Check 'what was kept for updates is gone' (-not (Test-Path "$data\updates"))
+    Check 'what was open is gone' (-not (Test-Path "$data\restore"))
 } catch {
     Get-ChildItem "$work\*.log", "$work\theirs\theirs.log" -ErrorAction Ignore | ForEach-Object { "--- $($_.Name)"; Get-Content $_ | Select-Object -Last 30 }
     throw

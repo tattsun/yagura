@@ -46,6 +46,8 @@ you, and which one is done.
 - **[The keys of tmux](#keys-of-tmux)** for tabs and panes, next to keys of its own.
 - **On Windows, WSL and native shells together.** One tab can run Ubuntu, the
   next one PowerShell.
+- **[Everything in its place the next time.](#the-next-time)** Your tabs, their panes and
+  folders come back when you start yagura again, after an update or a power cut too.
 - **Search** in the scrollback with regular expressions, and in the open tabs.
 - **Japanese, Chinese and Korean text**, with an input method (IME).
 - **Careful with what it displays.** Escape sequences cannot read your clipboard,
@@ -121,7 +123,8 @@ one.
 
 - **Use**: it looks for a new version when it starts and once a day, and downloads it.
   Then the same place says so. The new version is installed when you restart yagura
-  from there, or else the next time you quit it, and never while you work.
+  from there, or else the next time you quit it, and never while you work. Your tabs and
+  folders [are there again](#the-next-time) after that.
 - **Don't use**: it never looks.
 
 A click on the words, or <kbd>Ctrl+B</kbd> `u`, opens what there is to say about it.
@@ -183,7 +186,7 @@ in [its list](#choose-a-shell-on-windows)). Open more tabs with <kbd>⌘T</kbd> 
 macOS or <kbd>Ctrl+Shift+T</kbd> elsewhere; they start in the directory of the
 current one. [The keys](#keys) are below.
 
-Closing the last tab quits yagura. Tabs are not restored the next time.
+Closing the last tab quits yagura.
 
 yagura's own text is in Japanese if your system is, and in English otherwise. The
 [`language`](docs/configuration.md#ui) setting changes that.
@@ -191,6 +194,36 @@ yagura's own text is in Japanese if your system is, and in English otherwise. Th
 To change fonts, colors and so on, write a file as described in
 [Configuration](docs/configuration.md). Changes apply as soon as you save, and
 mistakes are shown at the bottom of the window.
+
+### The next time
+
+yagura opens what was open when it ended: the tabs in their order, with the names you
+gave them, how they were split, and in every pane a new shell in the folder where the
+last one was. **Nothing else is started.** What was on the screen and the programs that
+ran do not come back.
+
+- It is written down a few seconds after you change something. So it is also there after
+  a crash or a power cut, and when yagura restarts to update itself.
+- To start with one new tab for once, close the last tab yourself, or start yagura with
+  `yagura --new` (on macOS `open -n -a yagura --args --new`). To always do that, set
+  [`restore`](docs/configuration.md#startup) to `false`.
+- If a folder is gone, its pane starts in your home folder, and a line at the bottom says
+  so.
+- While yagura is open, another one starts with one new tab. When both have crashed or
+  lost their power, start yagura twice to have both back. If you quit them, the one you
+  quit last comes back.
+
+What is written down is only this: the names you gave to tabs, their folders and
+projects, how they are split, and on Windows which shell they run. Not what is on the
+screen, no titles set by programs, no commands or their arguments, no environment
+variables and not where an `ssh` went. It stays on your computer, in a folder that only
+you can read, next to the [colors of the projects](#what-it-does):
+
+| | |
+|---|---|
+| macOS | `~/Library/Application Support/yagura/restore` |
+| Windows | `%LOCALAPPDATA%\yagura\restore` (it goes away when you uninstall yagura) |
+| Linux | `~/.local/state/yagura/restore` (or in `$XDG_STATE_HOME`) |
 
 ### Choose a shell on Windows
 
@@ -364,7 +397,8 @@ rsync -a ~/Photos backup:/photos && status done "Copied" || status error "rsync 
 
 ## Known limits
 
-- One window. Tabs are not restored after a restart.
+- One window. [What comes back the next time](#the-next-time) are tabs, panes and
+  folders, not the size of the window or the programs that ran.
 - Underlined and struck-through text is drawn without the line.
 - Accents and marks that are separate characters (combining characters) are not
   drawn, and emoji made of several characters appear as separate ones.

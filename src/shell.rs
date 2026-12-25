@@ -55,6 +55,23 @@ impl Profile {
         }
     }
 
+    /// How to find this one again in the list of a later yagura. None if there is only one
+    /// kind of shell.
+    pub fn mark(&self) -> Option<Mark> {
+        match &self.kind {
+            #[cfg(unix)]
+            Kind::Login => None,
+            #[cfg(any(windows, test))]
+            Kind::Wsl { distro } => {
+                Some(Mark { name: self.name.clone(), program: None, distro: distro.clone() })
+            }
+            #[cfg(any(windows, test))]
+            Kind::Native { program, .. } => {
+                Some(Mark { name: self.name.clone(), program: Some(program.clone()), distro: None })
+            }
+        }
+    }
+
     /// The program of a native shell.
     fn program(&self) -> Option<&str> {
         match &self.kind {
@@ -64,6 +81,17 @@ impl Profile {
             _ => None,
         }
     }
+}
+
+/// What a [`Profile`] is written down as. It only says which one of the list it was, so
+/// nothing is started that is not in there. Its arguments are left out: they may be
+/// nobody else's business.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub name: String,
+    /// None for WSL.
+    pub program: Option<String>,
+    pub distro: Option<String>,
 }
 
 pub type Profiles = Arc<[Arc<Profile>]>;
@@ -109,6 +137,28 @@ fn find(list: &[Arc<Profile>], profile: &Arc<Profile>) -> Arc<Profile> {
         .or_else(|| edited.next().filter(|_| edited.next().is_none()))
         .unwrap_or(profile)
         .clone()
+}
+
+/// The shell that was written down as `mark`, if it is still in the list.
+pub fn marked(mark: &Mark) -> Option<Arc<Profile>> {
+    find_marked(&profiles(), mark)
+}
+
+fn find_marked(list: &[Arc<Profile>], mark: &Mark) -> Option<Arc<Profile>> {
+    let same = |profile: &&Arc<Profile>| {
+        profile.mark().is_some_and(|other| {
+            let distro = |mark: &Mark| mark.distro.as_ref().map(|distro| distro.to_lowercase());
+            other.program == mark.program && distro(&other) == distro(mark)
+        })
+    };
+    if let Some(profile) = list.iter().filter(same).find(|profile| profile.name == mark.name) {
+        return Some(profile.clone());
+    }
+    // It has got another name. Of two that only differ in their arguments, there is no
+    // telling which one it was.
+    let mut all = list.iter().filter(same);
+    let first = all.next()?;
+    all.all(|other| other.kind == first.kind).then(|| first.clone())
 }
 
 #[cfg(not(windows))]
@@ -418,6 +468,41 @@ mod wsl {
 mod tests {
     use super::*;
     use crate::config::ProfileCfg;
+
+    #[test]
+    fn a_shell_is_found_again_in_the_list_of_a_later_yagura() {
+        let native = |name: &str, program: &str, args: &[&str]| {
+            let args = args.iter().map(|arg| arg.to_string()).collect();
+            Arc::new(Profile { name: name.into(), kind: Kind::Native { program: program.into(), args } })
+        };
+        let wsl = |name: &str, distro: Option<&str>| {
+            Arc::new(Profile { name: name.into(), kind: Kind::Wsl { distro: distro.map(Into::into) } })
+        };
+        let list = [
+            wsl("Ubuntu", Some("Ubuntu")),
+            native("PS7", "pwsh.exe", &["-NoLogo"]),
+            native("PS7 plain", "pwsh.exe", &["-NoProfile"]),
+            native("cmd", "cmd.exe", &[]),
+            wsl("WSL", None),
+        ];
+        for profile in &list {
+            assert_eq!(find_marked(&list, &profile.mark().unwrap()).as_ref(), Some(profile));
+        }
+        let found = |profile: Arc<Profile>| find_marked(&list, &profile.mark().unwrap());
+        // Other arguments, another name, or the distro spelled in another way.
+        assert_eq!(found(native("PS7", "pwsh.exe", &["-x"])).as_ref(), Some(&list[1]));
+        assert_eq!(found(native("Prompt", "cmd.exe", &[])).as_ref(), Some(&list[3]));
+        assert_eq!(found(wsl("Work", Some("ubuntu"))).as_ref(), Some(&list[0]));
+        // Which of the two that was, nobody knows. And nothing is started that is not in
+        // the list.
+        assert_eq!(found(native("PS", "pwsh.exe", &[])), None);
+        assert_eq!(found(native("PS7", r"C:\evil.exe", &[])), None);
+        assert_eq!(found(wsl("Debian", Some("Debian"))), None);
+        assert_eq!(found(native("Ubuntu", "ubuntu.exe", &[])), None);
+        // On unix there is only one, and nothing to write down.
+        #[cfg(unix)]
+        assert_eq!(Profile { name: "shell".into(), kind: Kind::Login }.mark(), None);
+    }
 
     fn cfg(profiles: Vec<ProfileCfg>) -> ShellCfg {
         ShellCfg { profiles }

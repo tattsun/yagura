@@ -144,6 +144,15 @@ macOS; [the README](README.md#keys) has the others.
   a repository has the same color after a restart. Open tabs in two repositories in
   turns: the numbers go from the top to the bottom, and Ctrl+B and `n` does too. `cd`
   to the other one takes the tab there, and `cd` there and back at once does not.
+- **The next time**: open tabs in two repositories, split one, make a pane larger, give a
+  tab a name, and run `vim` in one of them.
+  - Quit, and start yagura again: all is where it was, the same pane has the focus, and
+    `vim` is a shell. No tab has a mark, and there is no notification.
+  - The same after killing yagura (`kill -9`, or the Task Manager) a few seconds later.
+  - Delete one of the folders in between: its pane is at home, and there is a line at the
+    bottom.
+  - `exit` in the last tab: there is one new tab the next time.
+  - On Windows with a tab of each shell, also with the folder in WSL deleted.
 - **Many tabs**: with 30 of them, the wheel scrolls the sidebar, the selected tab
   comes into view when you change to it, and dragging still works.
 - **Colors**: with `background = "#fdf6e3"` and `foreground = "#586e75"` under
@@ -180,8 +189,9 @@ macOS; [the README](README.md#keys) has the others.
   release that is signed can be replaced. Install the last release that has a higher
   one, look at the line at the bottom, and answer with the mouse and with Ctrl+B `u`.
   Type in the terminal while the frame is open: nothing you type may be missing there.
-  Then restart from there, and once more by quitting. On macOS, also try it from the
-  folder it was downloaded to, and as a user who is not an administrator.
+  Then restart from there, and once more by quitting. The tabs come back both times. On
+  macOS, also try it from the folder it was downloaded to, and as a user who is not an
+  administrator.
 - **Losing the graphics card** (driver update, reset): start yagura with
   `YAGURA_DEBUG_LOSE_GPU=6`. It loses the GPU every 6 seconds, and has to draw
   again within a second or so. From WSL:
