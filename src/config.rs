@@ -4,7 +4,9 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use crate::agent::State;
 use crate::color::Palette;
 use crate::lang::Lang;
 use crate::prefix;
@@ -20,6 +22,7 @@ pub struct Config {
     pub ui: UiCfg,
     pub keys: KeysCfg,
     pub agents: AgentsCfg,
+    pub notifications: NotificationsCfg,
     pub updates: UpdatesCfg,
     pub shell: ShellCfg,
     pub wsl: WslCfg,
@@ -152,6 +155,45 @@ impl Default for AgentsCfg {
     }
 }
 
+impl AgentsCfg {
+    pub fn quiet(&self) -> Duration {
+        Duration::from_millis(self.quiet_ms)
+    }
+}
+
+/// What the user gets a notification of. The marks, the card and the number on the
+/// Dock do not depend on it.
+#[derive(Debug, Clone)]
+pub struct NotificationsCfg {
+    /// An agent asks something.
+    pub waiting: bool,
+    /// It has finished, or ended.
+    pub done: bool,
+    /// It says that it has failed.
+    pub failed: bool,
+    /// Whether they come with a sound. The system plays it, as it does for others, so
+    /// it knows when to be silent.
+    pub sound: bool,
+}
+
+impl Default for NotificationsCfg {
+    fn default() -> Self {
+        Self { waiting: true, done: true, failed: true, sound: false }
+    }
+}
+
+impl NotificationsCfg {
+    /// Whether the user wants to be told of an agent in that state.
+    pub fn wants(&self, state: State) -> bool {
+        match state {
+            State::NeedsInput => self.waiting,
+            State::Done => self.done,
+            State::Failed => self.failed,
+            State::Idle | State::Resting | State::Working => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Font {
     pub family: String,
@@ -253,7 +295,9 @@ macro_rules! from_table {
     };
 }
 
-from_table!(Config { font, terminal, clipboard, colors, ui, keys, agents, updates, shell, wsl });
+from_table!(Config {
+    font, terminal, clipboard, colors, ui, keys, agents, notifications, updates, shell, wsl,
+});
 // Drawing text of size 0 is a panic, and one of `1` is what an editor that saves
 // by itself has written on the way to `18`.
 from_table!(Font { family, size in (4.0..=200.0) });
@@ -267,6 +311,7 @@ from_table!(UiCfg {
 });
 from_table!(KeysCfg { prefix });
 from_table!(AgentsCfg { names, quiet_ms });
+from_table!(NotificationsCfg { waiting, done, failed, sound });
 from_table!(UpdatesCfg { mode });
 from_table!(ShellCfg { profiles });
 from_table!(ProfileCfg { name, program, args, distro, sync_cwd } requires program);
@@ -490,6 +535,7 @@ mod tests {
             ("ui", UiCfg::KEYS),
             ("keys", KeysCfg::KEYS),
             ("agents", AgentsCfg::KEYS),
+            ("notifications", NotificationsCfg::KEYS),
             ("updates", UpdatesCfg::KEYS),
             ("shell.profiles", ProfileCfg::KEYS),
             ("wsl", WslCfg::KEYS),
@@ -571,6 +617,22 @@ mod tests {
             told(&Config::check(unreadable.as_bytes())),
             ["yagura.toml:2: `ctrl-a` is not a key; write it like `C-b`, or `none`"]
         );
+    }
+
+    #[test]
+    fn each_kind_of_notification_can_be_turned_off() {
+        use State::*;
+        let wants = |text: &str| {
+            let cfg = Config::parse(&format!("[notifications]\n{text}")).unwrap().notifications;
+            let states = [Idle, Resting, Working, Done, Failed, NeedsInput];
+            let wanted: Vec<State> = states.into_iter().filter(|&state| cfg.wants(state)).collect();
+            (wanted, cfg.sound)
+        };
+        assert_eq!(wants(""), (vec![Done, Failed, NeedsInput], false));
+        assert_eq!(wants("done = false"), (vec![Failed, NeedsInput], false));
+        assert_eq!(wants("failed = false\nsound = true"), (vec![Done, NeedsInput], true));
+        assert_eq!(wants("waiting = false"), (vec![Done, Failed], false));
+        assert_eq!(wants("waiting = false\ndone = false\nfailed = false"), (vec![], false));
     }
 
     /// Whoever writes something there does not want to be asked. If it is not clear what

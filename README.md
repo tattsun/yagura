@@ -34,7 +34,9 @@ you, and which one is done.
   bottom has the name.
 
   When an agent you are not looking at asks something, finishes or fails, you get a
-  notification (macOS and Windows).
+  notification. [Which ones, and whether with a sound](docs/configuration.md#notifications),
+  is up to you. On Linux, `notify-send` shows them, which comes with most desktops and with
+  the `.deb` (`libnotify-bin`).
 
   Claude Code (from 2.1.295, but [not on Windows](#known-limits)) and Codex (from 0.164)
   tell yagura what they are doing, and so can [any other
@@ -370,9 +372,9 @@ rsync -a ~/Photos backup:/photos && status done "Copied" || status error "rsync 
   drawn, and emoji made of several characters appear as separate ones.
 - The cursor is always a block that does not blink, whatever a program asks for.
 - A double click does not select a word.
-- Linux: no notifications. Copy and paste go through X11, so a Wayland session
-  needs XWayland for them. With X11, the prefix of [the keys of
-  tmux](#keys-of-tmux) and copy mode can turn off Japanese input.
+- Linux: copy and paste go through X11, so a Wayland session needs XWayland for
+  them. With X11, the prefix of [the keys of tmux](#keys-of-tmux) and copy mode can turn
+  off Japanese input.
 - Windows:
   - The taskbar does not show how many agents wait for you or are done; the Dock on
     macOS does.
@@ -390,8 +392,8 @@ rsync -a ~/Photos backup:/photos && status done "Copied" || status error "rsync 
 ## When something goes wrong
 
 The log has the graphics card in use, on Linux the font too, the settings file that was
-read and mistakes in it, drawing errors, shells that did not start, updates that failed
-or that yagura cannot install, and crashes:
+read and mistakes in it, drawing errors, shells that did not start, that notifications
+cannot be shown, updates that failed or that yagura cannot install, and crashes:
 
 | | |
 |---|---|

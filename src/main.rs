@@ -19,6 +19,8 @@ mod drag;
 mod error;
 mod frames;
 mod gfx;
+#[cfg(not(any(windows, target_os = "macos")))]
+mod helper;
 mod keys;
 mod lang;
 mod links;
@@ -509,8 +511,9 @@ impl Pane {
 
     /// Find out what the agent is up to now. Returns whether the user should get
     /// a notification of it.
-    fn follow_agent(&mut self, agents: &[String], quiet: Duration, seen: bool) -> bool {
-        let agent = procinfo::agent_of(self.session.foreground_pid(), agents);
+    fn follow_agent(&mut self, config: &Config, seen: bool) -> bool {
+        let quiet = config.agents.quiet();
+        let agent = procinfo::agent_of(self.session.foreground_pid(), &config.agents.names);
         let runs = agent.is_some();
         let now = Instant::now();
         self.listen(agent, seen, now);
@@ -535,7 +538,7 @@ impl Pane {
         self.told_at = self.told_at.filter(|_| !seen);
         let enough = self.told_at.is_some_and(|at| now.duration_since(at) < TOLD_AGAIN);
         let facts = Facts { runs, sent, asks, seen, says, enough, ..output };
-        let news = self.agent.update(&facts);
+        let news = self.agent.update(&facts, |state| config.notifications.wants(state));
         if news {
             self.told_at = Some(now);
         }
@@ -1175,7 +1178,6 @@ impl WinState {
             return false;
         }
         self.last_eval = Instant::now();
-        let quiet = self.quiet();
         for i in 0..self.tabs.len() {
             let tab = &mut self.tabs[i];
             let on_screen = i == self.active && self.focused;
@@ -1186,25 +1188,20 @@ impl WinState {
                 if let Some(at) = pane.session.shell_seen() {
                     pane.shell_seen(at);
                 }
-                if pane.follow_agent(&self.config.agents.names, quiet, seen) {
+                if pane.follow_agent(&self.config, seen) {
                     let title = tab.name.clone().unwrap_or_else(|| pane.display_title());
                     let text = match pane.state() {
                         State::NeedsInput => self.lang.waiting(&title),
                         State::Failed => self.lang.failed(&title),
                         _ => self.lang.done(&title),
                     };
-                    toast::send("yagura", &text);
+                    toast::send("yagura", &text, self.config.notifications.sound);
                 }
             }
         }
         self.follow_projects();
         self.update_dock_badge();
         true
-    }
-
-    /// How long an agent has to write nothing until it counts as having stopped.
-    fn quiet(&self) -> Duration {
-        Duration::from_millis(self.config.agents.quiet_ms)
     }
 
     /// The window title follows the program in the foreground, which can change
@@ -3014,7 +3011,7 @@ impl ApplicationHandler<UserEvent> for App {
         };
         match event {
             TermEvent::Wakeup => {
-                let quiet = ws.quiet();
+                let quiet = ws.config.agents.quiet();
                 if let Some(pane) = ws.tabs[index].pane_mut(pane_id) {
                     pane.output.wrote(Instant::now(), quiet);
                 }
@@ -3822,12 +3819,13 @@ impl ApplicationHandler<UserEvent> for App {
         // is running, and titles lag the output that comes with a new program;
         // otherwise sleep until the next event.
         let tick = ws.needs_ticks().then(|| now + Duration::from_millis(500));
-        // A rebuild already due waits on the redraw requested above, not on a
+        // What is already due waits on the redraw requested above, not on a
         // timer that would fire again right away.
+        let cursor_wake = cursor_due.filter(|due| *due > now);
         let rebuild_wake = rebuild_due.filter(|due| *due > now);
         let turn_wake = turn_due.filter(|due| *due > now);
         let key_due = [ws.prefix.deadline(now), ws.numbers_until, corner.filter(|at| *at > now)];
-        let due = [tick, cursor_due, rebuild_wake, turn_wake, ws.minute_due()];
+        let due = [tick, cursor_wake, rebuild_wake, turn_wake, ws.minute_due()];
         let due = due.into_iter().chain(key_due);
         match due.flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),

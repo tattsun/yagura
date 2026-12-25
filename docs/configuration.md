@@ -131,6 +131,27 @@ has finished ([more about it](../README.md#what-it-does)).
 | `names` | array of strings | `["claude", "codex", "gemini", "aider", "goose", "amp", "cursor-agent"]` | The programs that count as an agent. Your list replaces this one. |
 | `quiet_ms` | integer | `1500` | After this many milliseconds without output, an agent has stopped working: it waits for you if there is a question on its screen, and has finished if not. Agents that [say what they are doing](../README.md#programs-that-say-what-they-are-doing) are taken at their word instead. |
 
+## `[notifications]`
+
+When an agent you are not looking at asks something, finishes or fails, yagura shows a
+notification of your system. These settings change nothing else: the marks on the tabs, the
+card in the sidebar and the number on the Dock stay.
+
+| Setting | Type | Default | Meaning |
+|---|---|---|---|
+| `waiting` | boolean | `true` | A notification when an agent asks something, and cannot go on without your answer. |
+| `done` | boolean | `true` | One when it has finished or exited. |
+| `failed` | boolean | `true` | One when it says that it has failed. |
+| `sound` | boolean | `false` | Whether they come with a sound. Your system plays it and not yagura, so there is none while you have told the system not to disturb you, or to keep yagura silent. On Linux, it depends on the desktop whether there is one at all. |
+
+For example, to hear it when an agent needs you, and not to be told when one is done:
+
+```toml
+[notifications]
+done = false
+sound = true
+```
+
 ## `[updates]` (macOS and Windows only)
 
 What yagura does about [new versions](../README.md#updates) of itself.
