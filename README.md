@@ -40,7 +40,8 @@ you, and which one is done.
 - **Search** in the scrollback with regular expressions, and in the open tabs.
 - **Japanese, Chinese and Korean text**, with an input method (IME).
 - **Careful with what it displays.** Escape sequences cannot read your clipboard,
-  and pasted text and tab titles lose the control characters that could do harm.
+  pasted text and tab titles lose the control characters that could do harm, and a link
+  behind other text shows where it goes before you open it.
 
 ## Install
 
@@ -230,6 +231,15 @@ Good to know:
   name of the project, and the whole project moves. Click a tab with the middle
   button to close it, and drag the edge of the sidebar or the line between two panes.
   In a program that uses the mouse itself, hold <kbd>Shift</kbd> to select text.
+- **Links**: hold <kbd>⌘</kbd> on macOS or <kbd>Ctrl</kbd> elsewhere, and click an
+  address to open it in your browser. While you hold the key, the link under the mouse is
+  underlined, and if a program has put it behind other text, you see where it goes. This
+  also works in what you scroll back to, in copy mode and in programs that use the mouse.
+  - Only `http`, `https` and `mailto` are opened.
+  - An address ends at the first character that is not ASCII, because Japanese goes on
+    right after it, without a space. One that a program breaks into lines itself is only
+    whole if the program says that it is one link (OSC 8 with an `id`).
+  - On Linux, `xdg-open` opens it, which comes with most desktops (`xdg-utils`).
 - **Panes with the mouse**: drag a tab onto a pane to put it next to that pane, on the
   side that the mouse is nearest to. Drag a pane by its name, which is in its frame,
   to put it next to another one, or onto the tabs to make it a tab of its own. You see
@@ -325,7 +335,7 @@ another pane and come back.
 - Accents and marks that are separate characters (combining characters) are not
   drawn, and emoji made of several characters appear as separate ones.
 - The cursor is always a block that does not blink, whatever a program asks for.
-- Links cannot be clicked, and a double click does not select a word.
+- A double click does not select a word.
 - Linux: no notifications. Copy and paste go through X11, so a Wayland session
   needs XWayland for them. With X11, the prefix of [the keys of
   tmux](#keys-of-tmux) and copy mode can turn off Japanese input.

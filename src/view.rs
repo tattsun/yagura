@@ -19,6 +19,7 @@ use crate::drag::Carried;
 use crate::frames::{self, Framed, Frames};
 use crate::keys::{Guide, Key, KeyList};
 use crate::lang::{Closing, Hints};
+use crate::links::Destination;
 use crate::news;
 use crate::pane::Rect;
 use crate::shortcuts::Os;
@@ -106,6 +107,8 @@ pub struct Words {
     key_list: Option<KeyList>,
     question: Option<Question>,
     update: Option<news::Frame>,
+    /// Where the link goes that the mouse is on.
+    link: Option<Destination>,
     carried: Option<Carried>,
     preedit: Option<String>,
 }
@@ -551,6 +554,7 @@ impl WinState {
             update: self.corner.as_ref().and_then(|corner| {
                 corner.frame(self.lang, self.prefix.chord.map(|chord| chord.label()))
             }),
+            link: self.links.destination((self.gfx.cell_w, self.gfx.cell_h)),
             carried: self.carried(),
             preedit: self.preedit.clone().filter(|_| !elsewhere),
         }
@@ -567,6 +571,8 @@ impl WinState {
 
     /// Draws a frame. Returns whether it is on the screen.
     pub fn redraw(&mut self) -> bool {
+        // A program may have written something else where the mouse is.
+        self.look_for_link();
         let areas = self.areas();
         let frames = Frames::of(areas.main, &self.gfx.metrics());
         let words = self.words();
@@ -584,7 +590,8 @@ impl WinState {
             let found = pane.copy.as_ref().and_then(|copy| copy.found.clone());
             let found = focused_match.clone().filter(|_| focused).or(found);
             let text = frames.text(part);
-            let view = build_pane_view(pane, text, focused, &self.palette, tint, found);
+            let mut view = build_pane_view(pane, text, focused, &self.palette, tint, found);
+            view.underlines = self.links.underlines(id, &view.cells);
             if let Some(((col, row), _)) = view.cursor {
                 cursor_at = Some(Rect {
                     x: text.x + col as f32 * self.gfx.cell_w,
@@ -655,6 +662,10 @@ impl Words {
             let w = c.width(text, Font::NORMAL).max(at.w);
             c.fill(Rect { w, ..at }, theme.line);
             c.text(text, Font::NORMAL, theme.text, at.x, at.y + at.h / 2.0, w + 1.0);
+        }
+        if let Some(link) = &self.link {
+            c.next_layer();
+            link.draw(areas.main, theme, &mut c);
         }
         if let Some(update) = &self.update {
             c.next_layer();
