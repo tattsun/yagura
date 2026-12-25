@@ -60,8 +60,7 @@ version 1809 or later.
   offers to install for all users.
 - The installer is not signed. If SmartScreen stops it, choose **More info**, then
   **Run anyway**. [Check the download](#check-a-download) first if you like.
-- To update, run the installer of the new version. Uninstalling keeps your
-  settings.
+- Uninstalling keeps your settings.
 
 ### Linux
 
@@ -75,6 +74,42 @@ You will probably want to set a font: yagura looks for one that is named
 [font]
 family = "DejaVu Sans Mono"
 ```
+
+### Updates
+
+On macOS and Windows, yagura can update itself. It asks you first, with a few words at
+the right end of the line at the bottom, and does nothing before you answer.
+
+- **Use**: it looks for a new version when it starts and once a day, and downloads it.
+  Then the same place says so. The new version is installed when you restart yagura
+  from there, or else the next time you quit it, and never while you work.
+- **Don't use**: it never looks.
+
+A click on the words, or <kbd>Ctrl+B</kbd> `u`, opens what there is to say about it.
+Nothing else you type goes there: <kbd>Enter</kbd> and all other keys are for the
+terminal, as always. You can change your answer there at any time. The
+[`mode`](docs/configuration.md#updates-macos-and-windows-only) setting decides in its
+place if you set it, and with `"notify"`, yagura only tells you about new versions.
+
+What you should know:
+
+- **What is sent**: a request to github.com for a small file that every release has,
+  and one for the download. They do not say who you are, which version you have or
+  what you do. GitHub sees your internet address, as with any download, and from the
+  name of the file whether it is for macOS or Windows.
+- **What is checked**: whether the new version is signed with a key of this project,
+  and on macOS also whether it is signed and notarized like the one you have. If
+  anything is not right, the version you have stays, and yagura tells you.
+- yagura only tells you about a new version where it cannot install one: on macOS, if
+  you cannot write to the folder it is in, or have not moved it out of the one you
+  downloaded it to; on Windows, if it is installed for all users.
+- With several yaguras open, the last one you quit installs it.
+- A [test build](#test-builds) is never offered, but one that you installed yourself
+  gets the next release.
+- A yagura that you build yourself does not update itself.
+
+Version 0.2.0 and older ones cannot do this. To update by hand, install the new version
+like the first one.
 
 ### Test builds
 
@@ -200,6 +235,7 @@ these. If you wait a moment, the most important ones are shown below the panes, 
 | Ctrl+O | Rotate the panes |
 | `[` | [Copy mode](#copy-mode): select and copy text with the keyboard |
 | `]` | Paste |
+| `u` | [Updates](#updates) (macOS and Windows): what there is, and whether yagura may install them |
 | `?` | List all keys: these, those above and those of copy mode |
 | Ctrl+B | Send Ctrl+B to the program |
 
@@ -274,7 +310,7 @@ another pane and come back.
 ## When something goes wrong
 
 The log has the graphics card in use, the settings file that was read and mistakes
-in it, drawing errors, shells that did not start, and crashes:
+in it, drawing errors, shells that did not start, updates that failed, and crashes:
 
 | | |
 |---|---|

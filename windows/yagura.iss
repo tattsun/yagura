@@ -77,6 +77,14 @@ Name: "{autodesktop}\yagura"; Filename: "{app}\yagura.exe"; WorkingDir: "%USERPR
 [Run]
 Filename: "{app}\yagura.exe"; WorkingDir: "{%USERPROFILE}"; Description: "{cm:LaunchProgram,yagura}"; Flags: nowait postinstall skipifsilent
 
+[UninstallDelete]
+; The new version that a yagura has downloaded, and what it remembers about updates
+; (src/update/store.rs). Everything else that it has written down stays, for somebody who
+; installs it again. An installation for all users only gets told about new versions. It
+; has nothing there but a few lines for each user, and an administrator should not delete
+; anything in a folder that others can change.
+Type: filesandordirs; Name: "{localappdata}\yagura\updates"; Check: not IsAdminInstallMode
+
 [Code]
 { Two parameters for a yagura that updates itself: it starts the installer of the new
   version, ends, and leaves the rest to it. Without them, nothing here does anything.
@@ -88,8 +96,7 @@ Filename: "{app}\yagura.exe"; WorkingDir: "{%USERPROFILE}"; Description: "{cm:La
                restart gets a yagura back in any case.
 
   The versions that people have installed call the installers of all later ones like
-  this. So once a version that updates itself is out, what these two mean cannot
-  change any more. }
+  this. So what these two mean cannot change any more. }
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var

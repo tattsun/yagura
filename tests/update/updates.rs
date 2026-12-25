@@ -22,13 +22,13 @@ use server::{Answer, Site};
 
 const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 24 * 60 * 60;
-const LIST_PATH: &str = "/releases/latest/download/yagura-update.txt";
-const FILE_PATH: &str = "/releases/download/v0.4.0/yagura.bin";
+pub const LIST_PATH: &str = "/releases/latest/download/yagura-update.txt";
+pub const FILE_PATH: &str = "/releases/download/v0.4.0/yagura.bin";
 
 /// Where the tests run. It has an "installed yagura" in it, a file.
-struct Place {
+pub struct Place {
     folder: PathBuf,
-    site: Site,
+    pub site: Site,
     log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -95,7 +95,7 @@ impl Install for Fake {
 }
 
 impl Place {
-    fn new() -> Self {
+    pub fn new() -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let name = format!("{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let folder = std::env::temp_dir().join(format!("yagura-updates-{name}"));
@@ -105,24 +105,36 @@ impl Place {
     }
 
     /// With 0.4.0 to be had.
-    fn with_release() -> Self {
+    pub fn with_release() -> Self {
         let place = Self::new();
         place.put_release("0.4.0", b"the new one");
         place
     }
 
-    fn put_release(&self, version: &str, contents: &[u8]) {
+    pub fn put_release(&self, version: &str, contents: &[u8]) {
         self.site.put(LIST_PATH, Answer::File(list_of(version, contents).into()));
         let path = format!("/releases/download/v{version}/yagura.bin");
         self.site.put(&path, Answer::File(contents.into()));
     }
 
+    /// One whose file does not come to an end before `size`.
+    pub fn put_endless(&self, version: &str, size: usize) {
+        self.put_release(version, &vec![b'x'; size]);
+        let path = format!("/releases/download/v{version}/yagura.bin");
+        self.site.put(&path, Answer::Slow);
+    }
+
     /// A yagura, the version 0.3.0 if not said otherwise.
-    fn yagura(&self) -> Updater {
+    pub fn yagura(&self) -> Updater {
         self.yagura_of("0.3.0", true)
     }
 
-    fn yagura_of(&self, version: &str, works: bool) -> Updater {
+    /// One that cannot be replaced where it is.
+    pub fn yagura_that_stays(&self) -> Updater {
+        Updater { installed: None, ..self.yagura() }
+    }
+
+    pub fn yagura_of(&self, version: &str, works: bool) -> Updater {
         let program = self.folder.join("installed");
         Updater {
             store: Store::open(self.folder.join("state/updates")).unwrap(),
@@ -139,19 +151,25 @@ impl Place {
     }
 
     /// What is on the disk for updates, without the state and the locks.
-    fn left(&self) -> Vec<String> {
+    pub fn left(&self) -> Vec<String> {
         let names = fs::read_dir(self.folder.join("state/updates")).unwrap();
         let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
         let known = ["state", "state.lock", "working", "running"];
         names.filter(|name| !known.contains(&name.as_str())).collect()
     }
 
-    fn log(&self) -> Vec<String> {
+    pub fn log(&self) -> Vec<String> {
         std::mem::take(&mut self.log.lock().unwrap())
     }
 }
 
-fn v(version: &str) -> Version {
+impl Updater {
+    fn look(&self, mode: Mode, now: u64) -> Result<Found, Failure> {
+        self.look_while(mode, now, || true)
+    }
+}
+
+pub fn v(version: &str) -> Version {
     Version::new(version).unwrap()
 }
 
@@ -184,7 +202,7 @@ fn nothing_is_sent_without_a_yes() {
 /// The other half of it: see also `only_a_release_with_keys_updates_itself`.
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
-fn without_keys_there_is_nothing_that_could_send_anything() {
+fn without_a_release_there_is_nothing_that_could_send_anything() {
     assert!(Updater::new().is_none());
 }
 
@@ -296,7 +314,7 @@ fn only_a_list_that_one_of_the_keys_has_signed_counts() {
             |text, signature| signed_by(&[KEY], text, signature),
             refused,
         ),
-        // The keys of this yagura, none at the moment. A test key is never one of them.
+        // The keys of this yagura. A test key is never one of them.
         (
             include_str!("signed-by-1.txt"),
             |text, signature| signed_by(&keys_in(KEYS), text, signature),
@@ -497,6 +515,13 @@ fn a_yagura_that_cannot_be_replaced_only_says_that_there_is_a_new_version() {
 }
 
 #[test]
+fn the_uninstaller_knows_the_folder() {
+    let installer = include_str!("../../windows/yagura.iss");
+    let folder = format!(r#"Name: "{{localappdata}}\yagura\{}""#, store::FOLDER);
+    assert_eq!(installer.matches(&folder).count(), 1);
+}
+
+#[test]
 fn what_is_remembered_comes_back() {
     let place = Place::new();
     let store = Store::open(place.folder.join("state/updates")).unwrap();
@@ -506,6 +531,8 @@ fn what_is_remembered_comes_back() {
         asked: (2, 20_833),
         looked: NOW,
         reached: NOW - DAY,
+        newest: Some(v("0.4.1")),
+        hidden: Some(v("0.3.9")),
         trying: Some(v("0.4.0")),
         failed: Some((v("1.20.300"), 2)),
     };

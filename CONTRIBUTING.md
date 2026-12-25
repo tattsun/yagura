@@ -77,6 +77,9 @@ what you could not.
 On Windows, CI also installs yagura and updates it, with
 [`windows/test-installer.ps1`](windows/test-installer.ps1).
 
+The tests of updates need `curl` in its usual place, and talk to a server of their own
+on this computer. Only `Test with a published release` in CI goes to GitHub.
+
 The signatures in `tests/update` are made by `make.sh` there, with keys that it
 throws away. No private key is ever committed, not even one for tests.
 
@@ -150,6 +153,12 @@ macOS; [the README](README.md#keys) has the others.
   - Quit it while you look at another tab: a green ✓, which goes away when you look
     at the tab. Quit it while you watch: no ✓.
   - ⌘J goes to the next tab that waits or is done.
+- **Updates**: with a pre-release, as described [below](#releases), since only a
+  release that is signed can be replaced. Install the last release that has a higher
+  one, look at the line at the bottom, and answer with the mouse and with Ctrl+B `u`.
+  Type in the terminal while the frame is open: nothing you type may be missing there.
+  Then restart from there, and once more by quitting. On macOS, also try it from the
+  folder it was downloaded to, and as a user who is not an administrator.
 - **Losing the graphics card** (driver update, reset): start yagura with
   `YAGURA_DEBUG_LOSE_GPU=6`. It loses the GPU every 6 seconds, and has to draw
   again within a second or so. From WSL:
@@ -222,11 +231,11 @@ offered:
 gh release edit v0.2.0 --latest
 ```
 
-**The list for updates**, `yagura-update.txt`, comes with every release as soon as
-[`src/update-keys.pem`](src/update-keys.pem) has public keys. It is signed with the
-secret `UPDATE_KEY` in the environment `signing`. If that is missing or does not belong
-to one of the public keys, nothing is published. Fix the secret and run the failed job
-again. Until the file has keys, releases work without the list.
+**The list for updates**, `yagura-update.txt`, comes with every release that is not a
+pre-release. It is signed with the secret `UPDATE_KEY` in the environment `signing`. If
+that is missing or does not belong to one of the public keys in
+[`src/update-keys.pem`](src/update-keys.pem), nothing is published. Fix the secret and
+run the failed job again.
 
 **A push to `main` publishes nothing.** It only shows that yagura builds for macOS
 and Windows. To try that on a branch, start the workflow by hand:
@@ -235,18 +244,16 @@ kept as an artifact of that run.
 
 ### What installed versions count on
 
-yagura does not update itself yet. Once a version that does is out, the versions
-that people have installed decide by the rules that they came with whether they can
-take a new one. If they cannot, everybody has to install it by hand. So from then on,
-these stay as they are:
+The versions that people have installed decide by the rules that they came with whether
+they can take a new one. If they cannot, everybody has to install it by hand. So these
+stay as they are:
 
 - **The list of the files of a release**, `yagura-update.txt`: its name and place,
   its format, and the names of the files in it.
   [`src/update.rs`](src/update.rs) describes it. A line that is not known is skipped,
   so there may be new ones.
 - **The keys that sign it.** The app has the public halves of two, and either will
-  do. Replace one at a time, in a release that the other one signs. As long as the
-  app has none, it cannot update itself and says nothing about it.
+  do. Replace one at a time, in a release that the other one signs.
 - **What the app for macOS has to be**: `yagura.app` with the same identifier, signed
   by the same team and notarized, with the version in it that the list says. If a
   version needs a newer macOS, `LSMinimumSystemVersion` in

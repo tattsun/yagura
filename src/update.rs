@@ -1,13 +1,15 @@
 //! Updates: how yagura gets its own new versions. This file is about what a release
 //! says about its files, and whether to believe it. The others are
 //!
+//! - `worker`: a thread for all of this, and what the window tells the user,
 //! - `updater`: the way from looking for a new version to installing it,
 //! - `fetch`: downloads,
 //! - `store`: what is kept on the disk, and several yaguras at the same time,
 //! - `install`: replaces the yagura that is installed; `app` and `token` help it on
-//!   macOS and Windows.
+//!   macOS and Windows; `page` opens the page of a release.
 //!
-//! Nothing calls them yet, and there is no key (see [`KEYS`]).
+//! In a yagura that was not built for a release, none of it does anything (see
+//! [`possible`]).
 //!
 //! The list of a release decides whether a file that was downloaded may replace the
 //! program. Whoever gets past it runs code on the computer of everyone who uses yagura.
@@ -35,24 +37,29 @@
 //! What an attacker can still do is to hide that there is a new version. And nothing
 //! here helps against someone who can use the key.
 //!
-//! **This cannot be changed any more once a version that updates itself is out.**
-//! The versions that people have installed read the lists of all later releases, by
-//! the rules that they came with. What is left for later is that lines which are
-//! not known are skipped, and that there may be several signatures, of which one
-//! has to be right. That is for changing keys: see [`KEYS`].
+//! **This cannot be changed any more.** The versions that people have installed read
+//! the lists of all later releases, by the rules that they came with. What is left for
+//! later is that lines which are not known are skipped, and that there may be several
+//! signatures, of which one has to be right. That is for changing keys: see [`KEYS`].
 
 #[cfg(target_os = "macos")]
 mod app;
 mod fetch;
 mod install;
+mod page;
 mod store;
 #[cfg(windows)]
 mod token;
 mod updater;
+mod worker;
 
 use crate::signature::{PublicKey, Signature, base64};
 
-pub use updater::Failure;
+pub use page::open as open_page;
+pub use updater::{Failure, Mode};
+pub use worker::{ByHand, News, Setting, Updates};
+#[cfg(test)]
+pub use worker::tests::idle;
 
 /// The keys whose signatures count, as PEM: the one that signs the releases, and
 /// a spare one that is kept somewhere else. If the first one is lost or gets into
@@ -64,10 +71,8 @@ pub use updater::Failure;
 /// - if anybody else may have seen a private key, its public half has to go from here
 ///   in the next release. Until then, installed versions still believe it.
 ///
-/// As long as there are none, yagura has no updates at all (see [`possible`]).
-///
-/// release.yml reads the same file. If there are keys in it, a release without a list
-/// that one of them has signed is not published.
+/// release.yml reads the same file: a release without a list that one of them has signed
+/// is not published. Without any key, there would be no updates at all, and no lists.
 const KEYS: &str = include_str!("update-keys.pem");
 
 /// Set by release.yml when it builds a version for a tag. What somebody has built on
@@ -76,7 +81,7 @@ const RELEASED: bool = matches!(option_env!("YAGURA_RELEASE"), Some(mark) if !ma
 
 /// Whether this yagura could update itself. If not, it must not ask whether it
 /// should, nor look for a new version.
-pub fn possible() -> bool {
+fn possible() -> bool {
     could_be(RELEASED, KEYS)
 }
 
@@ -94,7 +99,7 @@ fn keys_in(file: &str) -> Vec<&str> {
 const FILE: &str = if cfg!(windows) { "yagura-windows-setup.exe" } else { "yagura-macos.zip" };
 
 /// A list is a lot smaller than that. For whoever downloads it, too.
-pub const MAX_LIST: usize = 4096;
+const MAX_LIST: usize = 4096;
 
 /// No release comes near it.
 const MAX_FILE: u64 = 100 << 20;
@@ -112,7 +117,7 @@ pub struct Version {
 
 impl Version {
     /// `0.4.0`, or `0.4.0-rc1`.
-    fn new(text: &str) -> Option<Self> {
+    pub fn new(text: &str) -> Option<Self> {
         let (numbers, release) = match text.split_once('-') {
             Some((numbers, _)) => (numbers, false),
             None => (text, true),
@@ -165,7 +170,6 @@ pub enum Refusal {
     Contents,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn signed_by(keys: &[&str], text: &[u8], signature: &Signature) -> bool {
     let mut keys = keys.iter().filter_map(|key| PublicKey::from_pem(key));
     keys.any(|key| key.has_signed(text, signature))
@@ -364,16 +368,16 @@ mod tests {
         assert_eq!(read(b"\xff\nsignature AAAA\n"), Err(Refusal::NoList));
     }
 
-    /// None, or two that work, so that one of them can be replaced.
+    /// Both work, so that one of them can be replaced.
     #[test]
     fn there_is_a_spare_key() {
         let keys = keys_in(KEYS);
-        assert!(matches!(keys.len(), 0 | 2));
+        assert_eq!(keys.len(), 2);
         let key = |pem: &&str| PublicKey::from_pem(pem).expect("a key that works");
         let (real, test): (Vec<_>, Vec<_>) =
             (keys.iter().map(key).collect(), TEST_KEYS.iter().map(key).collect());
         assert!(real.iter().all(|key| !test.contains(key)));
-        assert!(real.len() < 2 || real[0] != real[1]);
+        assert!(real[0] != real[1]);
         // Nothing else is in the file that the release could take for a key, or not.
         let comments = keys.iter().fold(KEYS.to_string(), |rest, key| rest.replacen(key, "#", 1));
         assert!(comments.lines().all(|line| line.starts_with('#')), "{comments}");
@@ -382,10 +386,9 @@ mod tests {
 
     #[test]
     fn only_a_release_with_keys_updates_itself() {
-        let (keys, system) = (TEST_KEYS.concat(), cfg!(any(windows, target_os = "macos")));
-        assert_eq!(could_be(true, &keys), system);
-        assert!(!could_be(false, &keys));
-        assert!(!could_be(true, "# None yet.\n"));
+        assert_eq!(could_be(true, KEYS), cfg!(any(windows, target_os = "macos")));
+        assert!(!could_be(false, KEYS));
+        assert!(!could_be(true, "# None.\n"));
         // What runs here is not a release.
         assert!(!possible());
     }

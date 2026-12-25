@@ -19,6 +19,7 @@ use crate::drag::Carried;
 use crate::frames::{self, Framed, Frames};
 use crate::keys::{Guide, Key, KeyList};
 use crate::lang::{Closing, Hints};
+use crate::news;
 use crate::pane::Rect;
 use crate::shortcuts::Os;
 use crate::sidebar::{Button, Group, Scroll, Sidebar, TabRow, Waiting};
@@ -104,6 +105,7 @@ pub struct Words {
     list: Option<List>,
     key_list: Option<KeyList>,
     question: Option<Question>,
+    update: Option<news::Frame>,
     carried: Option<Carried>,
     preedit: Option<String>,
 }
@@ -369,6 +371,7 @@ impl WinState {
             path: pane.seen.cwd.as_ref().map_or(String::new(), |cwd| short_path(cwd, home.as_deref())),
             agents: self.lang.agents(count(State::Working), count(State::Done)),
             waiting: note,
+            update: self.corner.as_ref().and_then(|corner| corner.pill(self.lang)),
             input: match (&self.renaming, &self.search) {
                 (Some(Renaming { text, .. }), _) => {
                     let empty = text.is_empty() && self.preedit.is_none();
@@ -405,6 +408,8 @@ impl WinState {
             self.lang.list_hints(self.picture.rows.last_top > 0)
         } else if self.numbers_until.is_some() {
             self.lang.number_hints()
+        } else if let Some(corner) = self.corner.as_ref().filter(|corner| corner.waits_for_key()) {
+            corner.hints(self.lang)
         } else if self.switcher.is_some() {
             self.lang.switcher_hints()
         } else if let Some(search) = &self.search {
@@ -497,7 +502,7 @@ impl WinState {
         let prefix = self.prefix.chord.map(|chord| chord.label()).unwrap_or_default();
         Some(KeyList {
             title: self.lang.keys().into(),
-            groups: self.lang.all_keys(&prefix, Os::HERE),
+            groups: self.lang.all_keys(&prefix, Os::HERE, self.corner.is_some()),
             top,
         })
     }
@@ -534,10 +539,17 @@ impl WinState {
                         CloseTarget::Tab(_) => Closing::Tab(&confirm.title),
                         CloseTarget::Pane(_) => Closing::Pane(&confirm.title),
                         CloseTarget::Window => Closing::Window,
+                        CloseTarget::Restart => Closing::Restart,
                     },
                 ),
                 cancel: self.lang.cancel_button(),
-                close: self.lang.close_button(),
+                close: match confirm.target {
+                    CloseTarget::Restart => self.lang.restart_button(),
+                    _ => self.lang.close_button(),
+                },
+            }),
+            update: self.corner.as_ref().and_then(|corner| {
+                corner.frame(self.lang, self.prefix.chord.map(|chord| chord.label()))
             }),
             carried: self.carried(),
             preedit: self.preedit.clone().filter(|_| !elsewhere),
@@ -643,6 +655,11 @@ impl Words {
             let w = c.width(text, Font::NORMAL).max(at.w);
             c.fill(Rect { w, ..at }, theme.line);
             c.text(text, Font::NORMAL, theme.text, at.x, at.y + at.h / 2.0, w + 1.0);
+        }
+        if let Some(update) = &self.update {
+            c.next_layer();
+            let above = Rect { h: areas.main.y + areas.main.h, ..areas.window };
+            update.draw(above, theme, &mut c);
         }
         if let Some(guide) = &self.guide {
             c.next_layer();

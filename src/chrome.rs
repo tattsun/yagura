@@ -5,8 +5,9 @@
 use crate::agent::State;
 use crate::canvas::{Canvas, Cut, Font, Hit};
 use crate::color::Rgb;
-use crate::keys::{caps_width, draw_caps};
+use crate::keys::{caps_width, draw_caps, draw_caps_on_key};
 use crate::lang::Hints;
+use crate::news::Pill;
 use crate::pane::Rect;
 use crate::sidebar::{Button, Group, TabRow, draw_state, fade};
 use crate::theme::{Theme, Tint};
@@ -42,6 +43,8 @@ pub struct StatusLine {
     pub path: String,
     pub agents: String,
     pub waiting: Option<WaitingNote>,
+    /// About updates, at the right end.
+    pub update: Option<Pill>,
     /// In place of all that.
     pub input: Option<Input>,
     /// What yagura waits for.
@@ -82,6 +85,9 @@ impl StatusLine {
             left = first(mode, tint.ink, tint.color, left, c);
         }
         left = first(&self.project, tint.pale, tint.pale_ink, left, c);
+        if let Some(pill) = &self.update {
+            right -= pill.draw(bar, (right - left) * 0.5, padding, tint, c);
+        }
         if let Some(note) = &self.waiting {
             let room = right - left - 2.0 * padding;
             let mark_w = c.px(16.0);
@@ -460,35 +466,96 @@ impl Question {
             c.text(line, Font::NORMAL, theme.text, rect.x + padding, middle, inner + 1.0);
         }
         // From the right: the one that closes, and next to it the way back.
+        let answers = [(self.close, true), (self.cancel, false)].map(|((key, label), closes)| {
+            Answer { key, label, main: closes, hit: Hit::Confirm(closes) }
+        });
         let top = rect.y + rect.h - c.px(16.0 + 30.0);
-        let mut right = rect.x + rect.w - padding;
-        let most = (inner - c.px(10.0)) / 2.0;
-        for ((key, label), closes) in [(self.close, true), (self.cancel, false)] {
-            let (label_w, key_w) = (c.width(label, Font::BOLD), caps_width(key, c));
-            let (side, gap) = (c.px(12.0), c.px(8.0));
-            // In a small window the keys go first.
-            let keyed = 2.0 * side + key_w + gap + label_w <= most;
-            let text_w = if keyed { key_w + gap + label_w } else { label_w };
-            let button_w = (text_w + 2.0 * side).min(most).round();
-            let button = Rect { x: right - button_w, y: top, w: button_w, h: c.px(30.0) };
-            let middle = button.y + button.h / 2.0;
-            let ink = if closes {
-                c.round(button, theme.key, c.px(6.0));
-                theme.key_ink
-            } else {
-                c.frame(button, theme.line, c.m.thin(), c.px(6.0));
-                theme.text
-            };
-            let mut x = button.x + ((button_w - text_w) / 2.0).max(c.px(6.0));
-            let end = button.x + button_w - c.px(6.0);
-            if keyed {
-                draw_caps(key, x, middle, end, theme, c);
-                x += key_w + gap;
-            }
-            c.text(label, Font::BOLD, ink, x, middle, (end - x).min(label_w + 1.0));
-            c.click(button, Hit::Confirm(closes));
-            right = button.x - c.px(10.0);
+        draw_answers(&answers, rect.x + rect.w - padding, top, inner, theme, c);
+    }
+}
+
+/// A button to answer a question with.
+pub struct Answer {
+    /// Which key does the same. Empty if none does.
+    pub key: &'static str,
+    pub label: &'static str,
+    /// It stands out.
+    pub main: bool,
+    pub hit: Hit,
+}
+
+/// Up to two of them next to each other in `room`, from `right` on.
+pub fn draw_answers(
+    answers: &[Answer],
+    mut right: f32,
+    top: f32,
+    room: f32,
+    theme: &Theme,
+    c: &mut Canvas,
+) {
+    let (side, gap, between) = (c.px(12.0), c.px(8.0), c.px(10.0));
+    let labels: Vec<f32> = answers.iter().map(|answer| c.width(answer.label, Font::BOLD)).collect();
+    let keys: Vec<f32> = answers
+        .iter()
+        .map(|answer| if answer.key.is_empty() { 0.0 } else { caps_width(answer.key, c) + gap })
+        .collect();
+    let all = |widths: &[f32]| widths.iter().map(|w| w + 2.0 * side + between).sum::<f32>() - between;
+    // In a small window the keys go first, and then the ends of the labels.
+    let keyed = all(&labels) + keys.iter().sum::<f32>() <= room;
+    let most = if all(&labels) <= room { room } else { (room - between) / answers.len() as f32 };
+    for (i, &Answer { key, label, main, hit }) in answers.iter().enumerate() {
+        let (label_w, key_w) = (labels[i], if keyed { keys[i] } else { 0.0 });
+        let text_w = key_w + label_w;
+        let button_w = (text_w + 2.0 * side).min(most).round();
+        let button = Rect { x: right - button_w, y: top, w: button_w, h: c.px(30.0) };
+        let middle = button.y + button.h / 2.0;
+        let ink = if main {
+            c.round(button, theme.key, c.px(6.0));
+            theme.key_ink
+        } else {
+            c.frame(button, theme.line, c.m.thin(), c.px(6.0));
+            theme.text
+        };
+        let mut x = button.x + ((button_w - text_w) / 2.0).max(c.px(6.0));
+        let end = button.x + button_w - c.px(6.0);
+        if key_w > 0.0 {
+            let draw = if main { draw_caps_on_key } else { draw_caps };
+            draw(key, x, middle, end, theme, c);
+            x += key_w;
         }
+        c.text(label, Font::BOLD, ink, x, middle, (end - x).min(label_w + 1.0));
+        c.click(button, hit);
+        right = button.x - between;
+    }
+}
+
+impl Pill {
+    /// At the right end of the line, no wider than `most` unless that is too little for
+    /// the mark. Returns how wide it is.
+    fn draw(&self, bar: Rect, most: f32, padding: f32, tint: &Tint, c: &mut Canvas) -> f32 {
+        let (mark_w, gap) = (c.px(17.0), c.px(8.0));
+        let widths = self.texts.each_ref().map(|text| c.width(text, Font::BOLD));
+        let fits = widths.iter().position(|w| 2.0 * padding + mark_w + gap + w <= most);
+        let text_w = fits.map_or(0.0, |i| gap + widths[i]);
+        let w = (2.0 * padding + mark_w + text_w).min(bar.w).round();
+        let place = Rect { x: bar.x + bar.w - w, w, ..bar };
+        c.fill(place, tint.pale);
+        // Next to the name of the project, or an agent that waits.
+        c.fill(Rect { w: c.m.thin(), ..place }, tint.color);
+        c.click(place, Hit::AboutUpdate);
+        let middle = bar.y + bar.h / 2.0;
+        let x = (place.x + padding).round();
+        let round = Rect { x, y: (middle - mark_w / 2.0).round(), w: mark_w, h: mark_w };
+        c.round(round, tint.pale_ink, mark_w / 2.0);
+        let sign_w = c.width(self.mark, Font::SMALL_BOLD);
+        let sign_x = x + (mark_w - sign_w) / 2.0;
+        let room = sign_w.max(c.m.cell.0) + 1.0;
+        c.text(self.mark, Font::SMALL_BOLD, tint.pale, sign_x, middle, room);
+        if let Some(i) = fits {
+            let x = x + mark_w + gap;
+            c.text(&self.texts[i], Font::BOLD, tint.pale_ink, x, middle, widths[i] + 1.0);
+        }
+        w
     }
 }
 
@@ -530,7 +597,7 @@ impl Notice {
 /// Breaks a text into lines: at spaces, and between characters of scripts that
 /// have none, but not where something is quoted before its first character or
 /// after its last one.
-fn wrap(text: &str, font: Font, width: f32, c: &mut Canvas) -> Vec<String> {
+pub fn wrap(text: &str, font: Font, width: f32, c: &mut Canvas) -> Vec<String> {
     let opens = |c: char| "「『（【".contains(c);
     let closes = |c: char| "。、，．？！」』）】…".contains(c);
     // From here on, most characters are Chinese, Japanese or Korean.
@@ -583,11 +650,20 @@ pub mod tests {
         [(1100.0, 750.0), (2560.0, 1400.0), (640.0, 400.0), (300.0, 200.0), (150.0, 90.0), (60.0, 40.0)];
 
     pub fn draw(w: f32, h: f32, scale: f32, what: impl Fn(Rect, &Theme, &mut Canvas)) -> Picture {
-        let theme = Theme::new(&Palette::default());
+        draw_in(&Theme::new(&Palette::default()), w, h, scale, what)
+    }
+
+    fn draw_in(
+        theme: &Theme,
+        w: f32,
+        h: f32,
+        scale: f32,
+        what: impl Fn(Rect, &Theme, &mut Canvas),
+    ) -> Picture {
         let m = metrics(scale);
         let mut measure = Monospace(m.font_px);
         let mut c = Canvas::new(m, &mut measure);
-        what(Rect { x: 0.0, y: 0.0, w: w * scale, h: h * scale }, &theme, &mut c);
+        what(Rect { x: 0.0, y: 0.0, w: w * scale, h: h * scale }, theme, &mut c);
         c.picture
     }
 
@@ -614,6 +690,7 @@ pub mod tests {
             path: "~/src/harbor".into(),
             agents: "2 working, 1 done".into(),
             waiting: None,
+            update: None,
             input: None,
             mode: None,
             hints: Hints::new(),
@@ -799,6 +876,43 @@ pub mod tests {
                 if w >= 150.0 {
                     check(&picture, w, scale);
                 }
+            }
+        }
+    }
+
+    /// Also on the button that stands out, which has the color of a key.
+    #[test]
+    fn a_key_on_a_button_looks_like_one() {
+        let light = Palette { bg: [0xfd, 0xf6, 0xe3], fg: [0x58, 0x6e, 0x75], ..Palette::default() };
+        let luminance = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let contrast = |a: [f32; 3], b: [f32; 3]| {
+            let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        for palette in [Palette::default(), light] {
+            let theme = Theme::new(&palette);
+            let answers = [("1", true), ("2", false)]
+                .map(|(key, main)| Answer { key, label: "Do it", main, hit: Hit::Confirm(main) });
+            let picture = draw_in(&theme, 400.0, 100.0, 1.0, |area, theme, c| {
+                c.fill(area, theme.panel);
+                draw_answers(&answers, area.w, 0.0, area.w, theme, c);
+            });
+            for Answer { key, main, .. } in answers {
+                let layer = &picture.layers[0];
+                let name = layer.labels.iter().find(|label| label.text == key).unwrap();
+                let behind: Vec<[f32; 3]> = layer
+                    .shapes
+                    .iter()
+                    .filter(|[x, y, w, h, ..]| {
+                        let inside = |at: f32, from: f32, len: f32| at > from && at < from + len;
+                        inside(name.x, *x, *w) && inside(name.middle, *y, *h)
+                    })
+                    .map(|shape| [shape[4], shape[5], shape[6]])
+                    .collect();
+                let [.., button, cap] = behind[..] else { panic!("no key is drawn") };
+                let ink = name.color.map(crate::theme::to_linear);
+                assert!(contrast(cap, button) >= 3.0, "{key}, {main}: {cap:?} on {button:?}");
+                assert!(contrast(ink, cap) >= 4.5, "{key}, {main}: {ink:?} on {cap:?}");
             }
         }
     }

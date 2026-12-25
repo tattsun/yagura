@@ -63,6 +63,8 @@ pub enum Action {
     CopyMode,
     Paste,
     ListKeys,
+    /// What there is to say about updates, and what can be done about it.
+    Updates,
 }
 
 impl Action {
@@ -99,6 +101,7 @@ impl Action {
             '[' => Self::CopyMode,
             ']' => Self::Paste,
             '?' => Self::ListKeys,
+            'u' => Self::Updates,
             _ => return None,
         })
     }
