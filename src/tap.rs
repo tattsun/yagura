@@ -1,6 +1,7 @@
 //! Listens in on what a program writes, on its way from the PTY to
 //! alacritty_terminal, which keeps to itself what it does not know: the status of the
-//! program (see [`crate::status`]). Nothing of it is changed or held back.
+//! program (see [`crate::status`]), and how to go on with it the next time (see
+//! [`crate::recall`]). Nothing of it is changed or held back.
 
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,7 @@ use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
 use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite, Pty};
 use polling::{Event as Interest, PollMode, Poller};
 
+use crate::recall::Recalls;
 use crate::status::{ANSWER, Records, Scanner, Signal};
 
 /// The PTY of a terminal, with somebody who listens to what is read from it.
@@ -20,13 +22,19 @@ pub struct Tap<L> {
     pty: Pty,
     scanner: Scanner,
     records: Arc<Mutex<Records>>,
+    recalls: Arc<Mutex<Recalls>>,
     /// Sends the answers, as it does for the terminal.
     listener: L,
 }
 
 impl<L: EventListener> Tap<L> {
-    pub fn new(pty: Pty, records: Arc<Mutex<Records>>, listener: L) -> Self {
-        Self { pty, scanner: Scanner::default(), records, listener }
+    pub fn new(
+        pty: Pty,
+        records: Arc<Mutex<Records>>,
+        recalls: Arc<Mutex<Recalls>>,
+        listener: L,
+    ) -> Self {
+        Self { pty, scanner: Scanner::default(), records, recalls, listener }
     }
 }
 
@@ -41,6 +49,7 @@ impl<L: EventListener> Read for Tap<L> {
                 // it that there will be none to this.
                 Signal::Query => self.listener.send_event(Event::PtyWrite(ANSWER.into())),
                 Signal::Report(report) => records.report(report, Instant::now()),
+                Signal::Recall(body) => self.recalls.lock().unwrap().report(&body),
                 Signal::Prompt => records.ended(Instant::now()),
                 Signal::Reset => records.reset(),
             }
@@ -112,6 +121,9 @@ mod tests {
     use alacritty_terminal::tty;
 
     use super::*;
+    use crate::procinfo::{self, Pid};
+    use crate::recall;
+    use crate::resume::Agent;
     use crate::status::Says;
     use crate::status::tests::encode;
     use crate::term::GridSize;
@@ -127,7 +139,9 @@ mod tests {
 
     /// [`child`] in a terminal.
     struct Running {
+        pid: Pid,
         records: Arc<Mutex<Records>>,
+        recalls: Arc<Mutex<Recalls>>,
         term: Arc<FairMutex<Term<Ear>>>,
         events: Receiver<Event>,
         notifier: Notifier,
@@ -138,18 +152,28 @@ mod tests {
             let program = std::env::current_exe().unwrap().to_str().unwrap().to_string();
             let args = ["tap::tests::child", "--exact", "--ignored", "--nocapture"];
             let shell = tty::Shell::new(program, args.map(String::from).to_vec());
-            let options = tty::Options { shell: Some(shell), ..tty::Options::default() };
+            let mut options = tty::Options { shell: Some(shell), ..tty::Options::default() };
+            let token = recall::tests::token();
+            options.env.insert(recall::VARIABLE.into(), token.as_str().into());
             let size = WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
             let (sender, events) = channel();
             let ear = Ear(sender);
             let grid = GridSize { cols: 80, rows: 24 };
             let term = Arc::new(FairMutex::new(Term::new(Config::default(), &grid, ear.clone())));
             let records = Arc::new(Mutex::new(Records::default()));
-            let pty = Tap::new(tty::new(&options, size, 0).unwrap(), records.clone(), ear.clone());
+            let recalls = Arc::new(Mutex::new(Recalls::new(Some(token))));
+            let pty = tty::new(&options, size, 0).unwrap();
+            #[cfg(unix)]
+            let pid = pty.child().id();
+            #[cfg(windows)]
+            let pid = pty.child_watcher().pid().unwrap().get();
+            #[cfg(windows)]
+            crate::winproc::register_shell(pid);
+            let pty = Tap::new(pty, records.clone(), recalls.clone(), ear.clone());
             let event_loop = EventLoop::new(term.clone(), ear, pty, false, false).unwrap();
             let notifier = Notifier(event_loop.channel());
             event_loop.spawn();
-            Self { records, term, events, notifier }
+            Self { pid: Pid::Local(pid), records, recalls, term, events, notifier }
         }
 
         /// The message with which it says that, once it does.
@@ -181,6 +205,20 @@ mod tests {
     fn reports_come_through_the_terminal() {
         let running = Running::start();
         assert_eq!(running.says(Says::Blocked), "Really?");
+        // It has said how to go on with it before that.
+        let start = Instant::now();
+        let conversation = |of: Pid| {
+            let kin = |pid| procinfo::kin(pid, of);
+            running.recalls.lock().unwrap().of(Some(Agent::Codex), start, kin)
+        };
+        while conversation(running.pid).is_none() {
+            // On Windows, it takes a moment until the processes are known.
+            assert!(start.elapsed() < Duration::from_secs(20), "it has not said it");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // It runs below the tests, and not below itself.
+        let tests = conversation(Pid::Local(std::process::id()));
+        assert_eq!((tests.is_some(), conversation(Pid::Local(u32::MAX))), (true, None));
         running.notifier.notify(&b"y"[..]);
         let answers = running.says(Says::Done);
         if cfg!(unix) {
@@ -205,6 +243,8 @@ mod tests {
             }
         });
         let mut say = |text: &str| output.write_all(text.as_bytes()).unwrap();
+        let id = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+        say(&recall::tests::from_here(&["codex", "resume", id]));
         say(&format!("one\x1b]7501;state=blocked:msg={}\x1b\\two\r\n", encode(b"Really?")));
         keys.recv().unwrap();
         say("\x1b]7501;?\x07\x1b[c");

@@ -166,8 +166,9 @@ macOS; [the README](README.md#keys) has the others.
   - `exit` in the last tab: there is one new tab the next time.
   - On Windows with a tab of each shell, also with the folder in WSL deleted.
   - With Claude Code in one pane, and Codex in two of another folder: the frames offer to
-    go on. <kbd>Ctrl+B</kbd> `r` brings back the conversation of the first, and shows the
-    list of the others. In a pane where you have typed something, the key does nothing.
+    go on. <kbd>Ctrl+B</kbd> `r` brings back the conversation of the first, and in each of
+    the others its own, because Codex says which one it is in. On Windows it does not, and
+    the key shows the list. In a pane where you have typed something, the key does nothing.
 - **Many tabs**: with 30 of them, the wheel scrolls the sidebar, the selected tab
   comes into view when you change to it, and dragging still works.
 - **Colors**: with `background = "#fdf6e3"` and `foreground = "#586e75"` under

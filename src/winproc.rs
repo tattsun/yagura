@@ -159,6 +159,8 @@ mod imp {
         shells: HashMap<u32, Shell>,
         /// Foreground pid -> what it is.
         procs: HashMap<u32, ProcRecord>,
+        /// Every pid -> that of its parent.
+        parents: HashMap<u32, u32>,
     }
 
     static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -201,6 +203,11 @@ mod imp {
         state().lock().unwrap().procs.get(&pid).cloned()
     }
 
+    /// None if there is no such process, or not yet.
+    pub fn parent_of(pid: u32) -> Option<u32> {
+        state().lock().unwrap().parents.get(&pid).copied()
+    }
+
     fn poller() {
         loop {
             let shells: Vec<u32> = state().lock().unwrap().shells.keys().copied().collect();
@@ -228,6 +235,7 @@ mod imp {
                     }
                 }
                 st.procs = procs;
+                st.parents = snapshot.into_iter().collect();
             }
             std::thread::sleep(Duration::from_millis(300));
         }
@@ -381,7 +389,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{foreground_pid, proc_of, register_shell, shell_seen, unregister_shell};
+pub use imp::{foreground_pid, parent_of, proc_of, register_shell, shell_seen, unregister_shell};
 
 #[cfg(test)]
 mod tests {

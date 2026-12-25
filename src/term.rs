@@ -16,6 +16,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
 use crate::procinfo::Pid;
+use crate::recall::{self, Recalls};
 use crate::shell::Profile;
 use crate::status::Records;
 use crate::tap::Tap;
@@ -60,6 +61,8 @@ pub struct TermSession {
     pub listener: EventProxy,
     /// What the programs in it say about themselves.
     pub records: Arc<Mutex<Records>>,
+    /// How to go on with the programs in it the next time.
+    pub recalls: Arc<Mutex<Recalls>>,
     notifier: Notifier,
     /// PID of the spawned child (on macOS this is the `login` wrapper).
     #[cfg(unix)]
@@ -153,6 +156,7 @@ impl TermSession {
         working_directory: Option<PathBuf>,
         scrollback: usize,
         profile: &Profile,
+        recalls: bool,
     ) -> crate::error::Result<Self> {
         let listener = EventProxy { proxy, tab };
         let term = Term::new(term_config(scrollback), &GridSize { cols, rows }, listener.clone());
@@ -165,6 +169,10 @@ impl TermSession {
             cell_height: cell_h,
         };
         let mut options = tty::Options::default();
+        let recall = recalls.then(recall::Token::for_pane).flatten();
+        if let Some(token) = &recall {
+            options.env.insert(recall::VARIABLE.into(), token.as_str().into());
+        }
         // If that directory is gone by now, the shell starts where yagura is.
         #[cfg(target_os = "macos")]
         let started_in = (working_directory.clone().filter(|dir| dir.is_dir()))
@@ -189,6 +197,12 @@ impl TermSession {
         #[cfg(windows)]
         match &profile.kind {
             crate::shell::Kind::Wsl { distro } => {
+                if recall.is_some() {
+                    // A list of what gets from Windows into the distribution.
+                    let list = std::env::var("WSLENV").unwrap_or_default();
+                    let list = format!("{list}:{}/u", recall::VARIABLE);
+                    options.env.insert("WSLENV".into(), list.trim_start_matches(':').into());
+                }
                 // The shell lives inside WSL: wsl.exe under ConPTY. The bootstrap
                 // writes its PID to the sidecar handshake file, goes to that
                 // directory, then execs the user's login shell.
@@ -241,7 +255,8 @@ impl TermSession {
         };
 
         let records = Arc::new(Mutex::new(Records::default()));
-        let pty = Tap::new(pty, records.clone(), listener.clone());
+        let recalls = Arc::new(Mutex::new(Recalls::new(recall)));
+        let pty = Tap::new(pty, records.clone(), recalls.clone(), listener.clone());
         let event_loop = PtyEventLoop::new(term.clone(), listener.clone(), pty, false, false)?;
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
@@ -250,6 +265,7 @@ impl TermSession {
             term,
             listener,
             records,
+            recalls,
             notifier,
             #[cfg(unix)]
             shell_pid,

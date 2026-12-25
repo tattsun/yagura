@@ -105,6 +105,69 @@ pub fn foreground_pid(master: &std::fs::File) -> Option<u32> {
     (pgid > 0).then_some(pgid as u32)
 }
 
+/// What a process has to do with another one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kin {
+    /// It has ended.
+    Gone,
+    /// It was started by the other one, or by one that was, and so on: so many steps below.
+    /// 0: it is the same.
+    Below(u32),
+    Elsewhere,
+    /// It is one in a distribution of WSL, which only tells about the one in the foreground.
+    #[cfg(windows)]
+    Unknown,
+}
+
+/// What the process with that pid has to do with `other`.
+pub fn kin(pid: u32, other: Pid) -> Kin {
+    let other = match other {
+        Pid::Local(other) => other,
+        #[cfg(windows)]
+        Pid::Wsl(_) => return Kin::Unknown,
+    };
+    let mut at = pid;
+    for steps in 0..32 {
+        let parent = parent_of(at);
+        if parent.is_none() && steps == 0 {
+            return Kin::Gone;
+        }
+        if at == other {
+            return Kin::Below(steps);
+        }
+        let Some(parent) = parent else { break };
+        at = parent;
+    }
+    Kin::Elsewhere
+}
+
+/// None if there is no such process.
+#[cfg(target_os = "macos")]
+fn parent_of(pid: u32) -> Option<u32> {
+    // struct proc_bsdshortinfo: the pid, the one of the parent, and more.
+    const PROC_PIDT_SHORTBSDINFO: std::os::raw::c_int = 13;
+    let mut info = [0u32; 16];
+    let size = size_of_val(&info) as i32;
+    let start = info.as_mut_ptr().cast();
+    let got = unsafe { sys::proc_pidinfo(pid as i32, PROC_PIDT_SHORTBSDINFO, 0, start, size) };
+    (got == size && info[0] == pid).then_some(info[1])
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Its name can have anything in it. Then there is how it is, and the parent.
+    let mut rest = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    // One that has ended is a zombie until the parent takes notice.
+    rest.next().filter(|how| *how != "Z")?;
+    rest.next()?.parse().ok()
+}
+
+#[cfg(windows)]
+fn parent_of(pid: u32) -> Option<u32> {
+    crate::winproc::parent_of(pid)
+}
+
 /// Current working directory of the given process.
 #[cfg(target_os = "macos")]
 pub fn cwd_of(pid: Pid) -> Option<PathBuf> {
@@ -265,7 +328,7 @@ pub fn argv_of(pid: Pid) -> Option<Vec<String>> {
 /// Program name behind a path or an argv entry. On Windows the separator is
 /// a backslash and the extension is noise, both in a tab title and when
 /// matching agents (npm installs its CLIs as `claude.cmd` shims).
-fn basename(s: &str) -> &str {
+pub fn basename(s: &str) -> &str {
     let name = s.rsplit('/').next().unwrap_or(s);
     #[cfg(windows)]
     let name = strip_exe_suffix(name.rsplit('\\').next().unwrap_or(name));

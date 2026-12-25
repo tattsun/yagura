@@ -23,6 +23,8 @@ pub const ANSWER: &str =
     "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
 
 const PREFIX: &[u8] = b"7501;";
+/// How to go on with a program, see [`crate::recall`].
+const RECALL: &[u8] = b"7577;";
 /// With shell integration (OSC 133), the shell is about to write its prompt.
 const PROMPT: &[u8] = b"133;A";
 
@@ -47,6 +49,8 @@ pub enum Signal {
     /// It asks whether it is understood.
     Query,
     Report(Report),
+    /// It says how to go on with it the next time. What comes behind the number.
+    Recall(Vec<u8>),
     /// A shell is at its prompt again, so what ran before is over.
     Prompt,
     /// Everything about the terminal starts over (RIS).
@@ -61,7 +65,7 @@ pub enum Signal {
 /// compiler makes it compare many of them at once.
 fn next_escape(bytes: &[u8]) -> Option<usize> {
     const BLOCK: usize = 64;
-    // OSC 7501 or 133, or RIS. Titles and links have other numbers.
+    // OSC 7501, 7577 or 133, or RIS. Titles and links have other numbers.
     let begins = |a: u8, b: u8, c: u8| {
         (a == 0x1b) & ((b == b'c') | ((b == b']') & ((c == b'7') | (c == b'1'))))
     };
@@ -149,7 +153,7 @@ impl Scanner {
     /// Most sequences are for something else. Those that never end are given up.
     fn may_matter(&self) -> At {
         let start = |of: &[u8]| self.body.iter().zip(of).all(|(a, b)| a == b);
-        let ours = (start(PREFIX) || start(PROMPT)) && self.body.len() < MAX_SEQUENCE;
+        let ours = [PREFIX, RECALL, PROMPT].into_iter().any(start) && self.body.len() < MAX_SEQUENCE;
         if ours { At::Command } else { At::Text }
     }
 }
@@ -157,6 +161,9 @@ impl Scanner {
 fn signal(body: &[u8]) -> Option<Signal> {
     if let Some(rest) = body.strip_prefix(PROMPT) {
         return (rest.is_empty() || rest[0] == b';').then_some(Signal::Prompt);
+    }
+    if let Some(body) = body.strip_prefix(RECALL) {
+        return Some(Signal::Recall(body.to_vec()));
     }
     let body = body.strip_prefix(PREFIX)?;
     if body.trim_ascii() == b"?" {
@@ -273,7 +280,7 @@ fn is_id(id: &str) -> bool {
 
 /// A text in base64, whose length before and after decoding has a limit. None if
 /// there is anything wrong with it.
-fn text(encoded: &str, (max_encoded, max): (usize, usize)) -> Option<String> {
+pub fn text(encoded: &str, (max_encoded, max): (usize, usize)) -> Option<String> {
     if encoded.len() > max_encoded {
         return None;
     }
@@ -463,6 +470,9 @@ pub mod tests {
             (b"one\x1b[31mtwo\x1b]7501;state=working:msg=UnVu\x07three\x1b]7501;state=idle\x1b\\", &["Working Run", "Idle "]),
             (b"\x1b]7501;?\x07", &["Query"]),
             (b"\x1b]7501; ? \x1b\\", &["Query"]),
+            // Whether that is right is not decided here.
+            (b"a\x1b]7577;pid=1:x\x1b\\b\x1b]7577;?\x07", &["Recall([112, 105, 100, 61, 49, 58, 120])", "Recall([63])"]),
+            (b"\x1b]7577;pid=1\x18\x1b]757;?\x07\x1b]75777;?\x07", &[]),
             // Our own answer, back from a shell that repeats it, is no question.
             (ANSWER.as_bytes(), &[]),
             // It ends in the middle, and something else begins.
