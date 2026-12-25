@@ -135,7 +135,12 @@ has finished ([more about it](../README.md#what-it-does)).
 
 When an agent you are not looking at asks something, finishes or fails, yagura shows a
 notification of your system. These settings change nothing else: the marks on the tabs, the
-card in the sidebar and the number on the Dock stay.
+card in the sidebar and the number on the Dock stay. A click on the notification brings
+yagura to the front, with the tab that it is about.
+
+macOS asks you for the first one whether yagura may show them. If you say no, or yagura
+ends before you have answered, there are none, whatever you set here. You can change that
+in System Settings under Notifications, and it applies to the next one.
 
 | Setting | Type | Default | Meaning |
 |---|---|---|---|

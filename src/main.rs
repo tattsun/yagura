@@ -19,8 +19,6 @@ mod drag;
 mod error;
 mod frames;
 mod gfx;
-#[cfg(not(any(windows, target_os = "macos")))]
-mod helper;
 mod keys;
 mod lang;
 mod links;
@@ -47,6 +45,8 @@ mod toml;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod update;
 mod view;
+#[cfg(not(any(windows, target_os = "macos")))]
+mod wayland;
 // Compiled into unix test builds too, so the sidecar protocol and command
 // line parsing tests run in CI.
 #[cfg(any(windows, test))]
@@ -109,6 +109,7 @@ use status::{Says, Word};
 use term::{CursorDamper, EventProxy, MouseRequest, TabId, TermSession};
 use theme::{Theme, Tint};
 use title::OscTitle;
+use toast::{Click, Toast, Toasts};
 use update::{News, Setting, Updates};
 
 /// Show `count` on the Dock icon (empty when zero). Main thread only.
@@ -159,6 +160,8 @@ pub enum UserEvent {
     ConfigChanged(Box<Loaded>),
     /// What there is to say about updates has changed.
     News(Option<News>),
+    /// The user has clicked on a notification.
+    Clicked(Click),
 }
 
 #[derive(Clone, Copy)]
@@ -206,17 +209,7 @@ fn busy_process(pane: &Pane) -> Option<String> {
 }
 
 fn ask_to_close(ws: &mut WinState, target: CloseTarget, running: Vec<String>, title: String) {
-    ws.renaming = None;
-    ws.key_list = None;
-    ws.stop_waiting();
-    ws.search = None;
-    ws.switcher = None;
-    ws.dragging = false;
-    ws.abandon_drag();
-    ws.resizing_sidebar = false;
-    ws.resizing_split = None;
-    ws.preedit = None;
-    ws.set_cursor(CursorIcon::Default);
+    ws.put_aside();
     ws.pending_close = Some(CloseConfirmation { target, running, title });
     ws.window.request_redraw();
 }
@@ -415,6 +408,8 @@ struct Pane {
     word: Option<Word>,
     /// When the user last got a notification, and has not looked since.
     told_at: Option<Instant>,
+    /// There may still be a notification about it.
+    toast: bool,
     /// The agent that was here the last time, and when that was.
     ran: Option<(String, Instant)>,
     /// Since when there has been nothing but a shell at its prompt.
@@ -457,6 +452,7 @@ impl Pane {
             sent_at: None,
             word: None,
             told_at: None,
+            toast: false,
             ran: None,
             bare_since: None,
             seen,
@@ -965,6 +961,9 @@ struct WinState {
     /// What the mouse is on, if that shows.
     hovered: Option<Hit>,
     links: Links,
+    toasts: Toasts,
+    /// When to look whether yagura is in front, after a click on a notification.
+    front_at: Option<Instant>,
     last_ime_pos: Option<Rect>,
     frames: u32,
     frame_accum_ms: f32,
@@ -1195,7 +1194,12 @@ impl WinState {
                         State::Failed => self.lang.failed(&title),
                         _ => self.lang.done(&title),
                     };
-                    toast::send("yagura", &text, self.config.notifications.sound);
+                    let sound = self.config.notifications.sound;
+                    self.toasts.show(Toast { pane: pane.id, text, sound });
+                    pane.toast = true;
+                }
+                if seen && std::mem::take(&mut pane.toast) {
+                    self.toasts.clear(pane.id);
                 }
             }
         }
@@ -1784,6 +1788,49 @@ impl WinState {
             self.select_tab(index);
             self.focus_pane(id);
         }
+    }
+
+    /// Whatever the user is in the middle of ends without an effect.
+    fn put_aside(&mut self) {
+        self.pending_close = None;
+        self.renaming = None;
+        self.key_list = None;
+        self.stop_waiting();
+        self.search = None;
+        self.switcher = None;
+        self.dragging = false;
+        self.abandon_drag();
+        self.resizing_sidebar = false;
+        self.resizing_split = None;
+        self.preedit = None;
+        self.set_cursor(CursorIcon::Default);
+    }
+
+    /// The user has clicked on a notification: come to the front, and go to the pane that
+    /// it was about, if there still is one.
+    ///
+    /// What they were in the middle of when they left does not count any more. Above all a
+    /// question whether to close something: Enter would answer that one, and not the agent
+    /// they have come for.
+    fn clicked(&mut self, click: Click) {
+        let tab = click.pane.and_then(|id| Some((self.pane_tab_index(id)?, id)));
+        if let Some((tab, pane)) = tab {
+            self.put_aside();
+            self.select_tab(tab);
+            self.focus_pane(pane);
+            self.sync_ime();
+        }
+        // macOS itself brings the app to the front, too. With two yaguras, that can be the
+        // other one, and only after this one.
+        self.front_at = cfg!(target_os = "macos").then(|| Instant::now() + toast::IN_FRONT);
+        // A window that is minimized does not take the focus.
+        self.window.set_minimized(false);
+        self.window.focus_window();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        if let Some(token) = &click.token {
+            wayland::activate(&self.window, token);
+        }
+        self.window.request_redraw();
     }
 
     /// Puts the tabs at the top if they are in the sidebar, and the other way round.
@@ -2908,6 +2955,7 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(target_os = "macos")]
         translate_menu(lang);
         let prefix = Prefix::new(config.keys.prefix);
+        let proxy = self.proxy.clone();
         let mut ws = WinState {
             window: Screenful { window, stale: Cell::new(true) },
             gfx,
@@ -2955,6 +3003,10 @@ impl ApplicationHandler<UserEvent> for App {
             drag: None,
             hovered: None,
             links: Links::default(),
+            toasts: Toasts::new(Box::new(move |click| {
+                let _ = proxy.send_event(UserEvent::Clicked(click));
+            })),
+            front_at: None,
             last_ime_pos: None,
             frames: 0,
             frame_accum_ms: 0.0,
@@ -2980,6 +3032,7 @@ impl ApplicationHandler<UserEvent> for App {
     /// The last that yagura gets to do, also when macOS ends it.
     fn exiting(&mut self, _: &ActiveEventLoop) {
         let Some(ws) = &self.win else { return };
+        ws.toasts.end();
         if let Some(corner) = &ws.corner {
             // It can take a moment, and there is nothing left to see.
             ws.window.set_visible(false);
@@ -2993,6 +3046,13 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Term(tab_id, event) => (tab_id, event),
             UserEvent::ConfigChanged(loaded) => {
                 ws.config_changed(*loaded);
+                return;
+            }
+            UserEvent::Clicked(click) => {
+                // The last tab may just have closed.
+                if !ws.tabs.is_empty() {
+                    ws.clicked(click);
+                }
                 return;
             }
             UserEvent::News(news) => {
@@ -3789,6 +3849,9 @@ impl ApplicationHandler<UserEvent> for App {
         if ws.numbers_until.is_some_and(|until| until <= now) {
             ws.stop_waiting();
         }
+        if ws.front_at.take_if(|at| *at <= now).is_some() && !ws.focused {
+            ws.window.focus_window();
+        }
         let corner = ws.corner.as_ref().and_then(Corner::deadline);
         if corner.is_some_and(|until| until <= now) {
             ws.stop_waiting();
@@ -3825,7 +3888,7 @@ impl ApplicationHandler<UserEvent> for App {
         let rebuild_wake = rebuild_due.filter(|due| *due > now);
         let turn_wake = turn_due.filter(|due| *due > now);
         let key_due = [ws.prefix.deadline(now), ws.numbers_until, corner.filter(|at| *at > now)];
-        let due = [tick, cursor_wake, rebuild_wake, turn_wake, ws.minute_due()];
+        let due = [tick, cursor_wake, rebuild_wake, turn_wake, ws.minute_due(), ws.front_at];
         let due = due.into_iter().chain(key_due);
         match due.flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),

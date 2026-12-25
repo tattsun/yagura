@@ -39,7 +39,19 @@ version = "30"
 default-features = false
 features = ["vulkan", "gles"]
 
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+# To come to the front with Wayland when the user clicks on a notification. Not one crate
+# more: winit has them.
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
 [target.'cfg(windows)'.dependencies]
+# Notifications, for which there is no function in windows-sys. Not one crate more: wgpu
+# has it.
+windows = { version = "0.62", default-features = false, features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
+] }
 # Native Windows shells: process tree, PEB reads and the WSL-installed probe;
 # where programs and DLLs are loaded from; and updates: their signatures, a folder
 # that only the user can write to, and who yagura runs as.
@@ -61,6 +73,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# For what macOS calls back about notifications. Not one crate more: wgpu has it.
+block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
@@ -72,6 +86,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
+    "NSArray",
+    "NSBundle",
     "NSLocale",
     "NSString",
 ] }

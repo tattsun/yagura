@@ -185,7 +185,30 @@ fn opener() -> Option<std::process::Command> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn opener() -> Option<std::process::Command> {
-    crate::helper::command("xdg-open")
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut open = std::process::Command::new(xdg_open(&path, |file| file.is_file())?);
+    // It looks for browsers in PATH, and a relative entry there (`.`, say) must not lead
+    // to where yagura was started. What it starts goes on without yagura, also when that
+    // ends with Ctrl+C.
+    open.current_dir("/").process_group(0);
+    open.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Some(open)
+}
+
+/// Where it usually is, or else in a directory of PATH, as on NixOS, but never relative to
+/// the current one. That can be a repository somebody has just cloned.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn xdg_open(
+    path: &std::ffi::OsStr,
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
+    let mut files =
+        std::iter::once("/usr/bin".into()).chain(dirs).map(|dir| dir.join("xdg-open"));
+    files.find(|file| is_file(file))
 }
 
 #[cfg(test)]
@@ -354,6 +377,21 @@ mod tests {
         assert_eq!(open.get_program(), "/usr/bin/open");
         assert_eq!(open.get_args().len(), 0, "the address is the only one");
         assert!(std::path::Path::new("/usr/bin/open").is_file());
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn xdg_open_is_never_the_one_in_the_current_directory() {
+        use std::path::Path;
+        let found = |path: &str, there: &[&str]| {
+            xdg_open(path.as_ref(), |file| there.iter().any(|there| file == Path::new(there)))
+        };
+        let (usual, own) = ("/usr/bin/xdg-open", "/home/me/bin/xdg-open");
+        assert_eq!(found("/home/me/bin", &[usual, own]).as_deref(), Some(Path::new(usual)));
+        assert_eq!(found("bin:.::/opt:/home/me/bin", &[own]).as_deref(), Some(Path::new(own)));
+        let relative = ["xdg-open", "./xdg-open", "bin/xdg-open", "../bin/xdg-open"];
+        assert_eq!(found("bin:.::../bin", &relative), None);
+        assert_eq!(found("", &relative), None);
     }
 
     /// With the real browser of this computer, which opens a page. It has to ask for
