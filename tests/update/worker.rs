@@ -126,18 +126,24 @@ fn yagura_asks_on_three_days() {
     let place = Place::new();
     let yagura = place.yagura();
     let day = now() / DAY;
-    let asks = |asked: (u32, u64)| {
+    let starts = |asked: (u32, u64)| {
         yagura.store().change(|state| state.asked = asked).unwrap();
-        let yagura = Yagura::new(&place, Setting::Open, LATER);
-        let asks = !yagura.silent();
-        (asks, yagura.state().asked)
+        Yagura::new(&place, Setting::Open, LATER)
     };
-    assert_eq!(asks((0, 0)), (true, (1, day)));
-    assert_eq!(asks((1, day)), (true, (1, day)), "again on the same day");
-    assert_eq!(asks((1, day - 1)), (true, (2, day)));
-    assert_eq!(asks((2, day - 7)), (true, (3, day)));
-    assert_eq!(asks((3, day)), (true, (3, day)));
-    assert_eq!(asks((3, day - 1)), (false, (3, day - 1)));
+    // On a busy computer, it can take a while until it asks.
+    let asks = |asked: (u32, u64)| {
+        let yagura = starts(asked);
+        assert_eq!(yagura.next(), Some(News::Question));
+        yagura.state().asked
+    };
+    assert_eq!(asks((0, 0)), (1, day));
+    assert_eq!(asks((1, day)), (1, day), "again on the same day");
+    assert_eq!(asks((1, day - 1)), (2, day));
+    assert_eq!(asks((2, day - 7)), (3, day));
+    assert_eq!(asks((3, day)), (3, day));
+    let yagura = starts((3, day - 1));
+    assert!(yagura.silent());
+    assert_eq!(yagura.state().asked, (3, day - 1));
 }
 
 #[test]
