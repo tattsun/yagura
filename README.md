@@ -99,8 +99,8 @@ tar -xzf yagura-linux-x86_64.tar.gz -C ~/.local --strip-components=1
 Uninstalling keeps your settings.
 
 You will probably want to set a font: yagura looks for one that is named
-`monospace`, and if there is none, the characters do not line up. In
-`~/.config/yagura/yagura.toml`:
+`monospace`, and if there is none, the characters do not line up. The `.deb` brings
+the one below. In `~/.config/yagura/yagura.toml`:
 
 ```toml
 [font]
