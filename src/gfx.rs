@@ -178,6 +178,14 @@ pub struct CellDraw {
     pub italic: bool,
 }
 
+/// A line under cells next to each other.
+pub struct Underline {
+    pub col: usize,
+    pub row: usize,
+    pub count: usize,
+    pub color: Rgb,
+}
+
 /// One pane's renderable content, positioned in window pixels.
 pub struct PaneView {
     /// Top-left pixel of this pane's content area.
@@ -185,6 +193,8 @@ pub struct PaneView {
     /// Pixel size of the pane (text is clipped to it).
     pub size: (f32, f32),
     pub cells: Vec<CellDraw>,
+    /// Under the link that the mouse is on. What a program wants to be underlined is not.
+    pub underlines: Vec<Underline>,
     /// Cursor position in pane cells (col, row), and its color; None when hidden
     /// or the pane is not focused.
     pub cursor: Option<((usize, usize), Rgb)>,
@@ -876,11 +886,12 @@ impl Gfx {
         };
         let mut shapes: Vec<Shape> = Vec::new();
         let mut layers = Vec::new();
+        let baseline = self.texts.baseline(Font::NORMAL);
         for (i, layer) in picture.layers.iter().enumerate() {
             let start = shapes.len() as u32;
             shapes.extend_from_slice(&layer.shapes);
             if i == 0 {
-                panes.iter().for_each(|pane| self.fill_cells(pane, &mut shapes));
+                panes.iter().for_each(|pane| self.fill_cells(pane, baseline, &mut shapes));
             }
             layers.push(start..shapes.len() as u32);
         }
@@ -937,19 +948,23 @@ impl Gfx {
         Ok(self.paint(frame))
     }
 
-    /// The backgrounds of the characters, and the cursor.
-    fn fill_cells(&self, pane: &PaneView, shapes: &mut Vec<Shape>) {
+    /// The backgrounds of the characters, the cursor, and the lines under a link.
+    /// `baseline` is how far the letters stand below the top of a row.
+    fn fill_cells(&self, pane: &PaneView, baseline: f32, shapes: &mut Vec<Shape>) {
         let (px, py) = pane.origin;
-        let mut fill = |col: usize, row: usize, count: usize, color: Rgb| {
+        let mut part = |col: usize, row: usize, count: usize, color: Rgb, top: f32, h: f32| {
             let [r, g, b] = color.map(to_linear);
             shapes.push([
                 px + col as f32 * self.cell_w,
-                py + row as f32 * self.cell_h,
+                py + row as f32 * self.cell_h + top,
                 count as f32 * self.cell_w,
-                self.cell_h,
+                h,
                 r, g, b, 1.0,
                 0.0, 0.0, 0.0, 0.0,
             ]);
+        };
+        let mut fill = |col: usize, row: usize, count: usize, color: Rgb| {
+            part(col, row, count, color, 0.0, self.cell_h);
         };
         // One shape for all that are next to each other and have the same.
         let mut run: Option<(usize, usize, usize, Rgb)> = None;
@@ -973,6 +988,12 @@ impl Gfx {
         }
         if let Some(((col, row), color)) = pane.cursor {
             fill(col, row, 1, color);
+        }
+        let line = self.metrics().thin();
+        let gap = (self.texts.lines.font_px * 0.12).round().max(1.0);
+        let top = (baseline.round() + gap).min(self.cell_h - line);
+        for under in &pane.underlines {
+            part(under.col, under.row, under.count, under.color, top, line);
         }
     }
 
