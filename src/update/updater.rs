@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use super::fetch::Server;
 use super::install::{self, Install, Outcome};
 use super::store::{Running, Store};
-use super::{MAX_LIST, Refusal, Release, Version, read_as};
+use super::{
+    FILE, KEYS, MAX_LIST, Refusal, Release, Version, keys_in, possible, read_as, signed_by,
+};
 use crate::signature::Signature;
 
 /// The name of the list of a release.
@@ -89,6 +91,7 @@ pub enum Settled {
 /// more: on Windows it is open, and as long as it is, nobody else can write to it,
 /// rename or delete it. On macOS, what is used is not the file but the contents, which
 /// are in memory.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub struct Checked {
     pub path: PathBuf,
     pub contents: Vec<u8>,
@@ -134,10 +137,7 @@ pub struct Updater {
 impl Updater {
     /// None if this yagura has no updates at all. Then there is nothing that could send
     /// anything.
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn new() -> Option<Self> {
-        use super::{FILE, KEYS, keys_in, possible, signed_by};
-
         if !possible() {
             return None;
         }
@@ -157,8 +157,14 @@ impl Updater {
     }
 
     /// Looks for a new version and downloads it, if `mode` says so. Takes as long as the
-    /// network does.
-    pub fn look(&self, mode: Mode, now: u64) -> Result<Found, Failure> {
+    /// network does, and gives up when it is not `wanted` any more.
+    pub fn look_while(
+        &self,
+        mode: Mode,
+        now: u64,
+        wanted: impl Fn() -> bool,
+    ) -> Result<Found, Failure> {
+        let go_on = || if wanted() { Ok(()) } else { Err(std::io::ErrorKind::Interrupted.into()) };
         if mode == Mode::Off {
             return Ok(Found::Nothing);
         }
@@ -175,14 +181,17 @@ impl Updater {
         let url = self.server.list();
         let result = self.server.fetch(&url, MAX_LIST as u64, 60, |part| {
             list.extend(part);
-            Ok(())
+            go_on()
         });
         result.map_err(|failure| match failure {
             Failure::Damaged => Failure::Refused(Refusal::NoList),
             other => other,
         })?;
         let release = self.read(&list).map_err(Failure::Refused)?;
-        self.store.change(|state| state.reached = now)?;
+        self.store.change(|state| {
+            state.reached = now;
+            state.newest = release.as_ref().map(|release| release.version);
+        })?;
 
         // What is ready but not the latest version any more is not installed: either there
         // is a better one, or it has been taken back.
@@ -192,12 +201,7 @@ impl Updater {
         }
         let Some(release) = release else { return Ok(Found::Nothing) };
         let version = release.version;
-        let Some(installed) = self.installed.as_ref().filter(|_| mode == Mode::Auto) else {
-            return Ok(Found::New(version));
-        };
-        if self.has_given_up(version) {
-            return Ok(Found::New(version));
-        }
+        let Some(installed) = self.installs(version, mode) else { return Ok(Found::New(version)) };
         if ready.is_some_and(|ready| ready == release) {
             return Ok(Found::Ready(version));
         }
@@ -206,7 +210,10 @@ impl Updater {
         let path = folder.path().join(self.file);
         let mut file = File::create_new(&path)?;
         let url = self.server.file(version, self.file);
-        self.server.fetch(&url, release.size, 15 * 60, |part| file.write_all(part))?;
+        self.server.fetch(&url, release.size, 15 * 60, |part| {
+            go_on()?;
+            file.write_all(part)
+        })?;
         drop(file);
         fs::write(folder.path().join(LIST), &list)?;
         let file = Checked::open(path, &release)?;
@@ -218,6 +225,36 @@ impl Updater {
 
     fn read(&self, list: &[u8]) -> Result<Option<Release>, Refusal> {
         read_as(list, self.file, self.running, self.genuine)
+    }
+
+    /// What installs this version. None: the user has to do it.
+    fn installs(&self, version: Version, mode: Mode) -> Option<&dyn Install> {
+        let does = mode == Mode::Auto && !self.has_given_up(version);
+        self.installed.as_deref().filter(|_| does)
+    }
+
+    /// Whether yagura can be replaced where it is.
+    pub fn is_replaceable(&self) -> bool {
+        self.installed.is_some()
+    }
+
+    /// What has come out the last time, without asking anybody again.
+    pub fn known(&self, mode: Mode) -> Found {
+        let newest = self.store.state().newest.filter(|version| *version > self.running);
+        match newest.filter(|_| mode != Mode::Off) {
+            None => Found::Nothing,
+            Some(version) if self.installs(version, mode).is_none() => Found::New(version),
+            Some(_) => {
+                self.ready().map_or(Found::Nothing, |(release, _)| Found::Ready(release.version))
+            }
+        }
+    }
+
+    /// For a user who does not want it any more.
+    pub fn forget(&self) {
+        if self.store.ready().exists() && let Ok(Some(_lock)) = self.store.work() {
+            self.store.remove_ready();
+        }
     }
 
     fn has_given_up(&self, version: Version) -> bool {
@@ -239,12 +276,16 @@ impl Updater {
     pub fn finish(&self, running: Running, mode: Mode, restart: bool) -> Result<bool, Failure> {
         let result = self.install(running, mode, restart);
         if restart && result != Ok(Some(Outcome::HandedOver)) {
-            match &self.installed {
-                Some(installed) => installed.start(),
-                None => install::start_this(),
-            }
+            self.start();
         }
         result.map(|outcome| outcome.is_some())
+    }
+
+    pub fn start(&self) {
+        match &self.installed {
+            Some(installed) => installed.start(),
+            None => install::start_this(),
+        }
     }
 
     fn install(
@@ -257,7 +298,10 @@ impl Updater {
             return Ok(None);
         };
         let Some(alone) = running.alone() else { return Ok(None) };
-        let Some(_lock) = self.store.work()? else { return Ok(None) };
+        if !self.store.ready().exists() {
+            return Ok(None);
+        }
+        let Some(_lock) = self.work_soon()? else { return Ok(None) };
         if self.store.state().trying.is_some() {
             // Another one that ended just now was the last one too, and has done it.
             return Ok(None);
@@ -275,6 +319,18 @@ impl Updater {
             std::mem::forget(alone);
         }
         Ok(Some(outcome))
+    }
+
+    /// No other yagura runs, but another thread of this one may be looking for a new
+    /// version just now. It has been told to stop.
+    fn work_soon(&self) -> std::io::Result<Option<super::store::Lock>> {
+        for _ in 0..30 {
+            if let Some(lock) = self.store.work()? {
+                return Ok(Some(lock));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Ok(None)
     }
 
     /// For a yagura that has just started: how it went if the last one was being
@@ -310,4 +366,4 @@ fn is_in_use(file: &Path) -> bool {
 
 #[cfg(test)]
 #[path = "../../tests/update/updates.rs"]
-mod tests;
+pub mod tests;

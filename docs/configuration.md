@@ -29,11 +29,12 @@ it has the path of the file each time yagura reads it.
   away when you save the file without the mistake, or when you click `×`.
   - Broken syntax, a value of the wrong type or a number out of range means that
     *none* of the file is used: yagura keeps the settings it has, or starts with
-    the defaults.
+    the defaults. As long as it is like that, yagura does not look for
+    updates.
   - A setting that does not exist, because of a typing error for example, is
     ignored, and the others apply. So is a color that cannot be read, or a value of
     `tab_list`, `language` or `prefix` that is not as in the tables below: the
-    default applies instead.
+    default applies instead. Only `mode` under `[updates]` counts as `"off"` then.
 - The file has to be UTF-8 text.
 - Dates and times are the only part of TOML that is not supported. No setting
   uses them.
@@ -128,6 +129,14 @@ yagura shows on each tab whether an AI agent in it is working or waiting for you
 |---|---|---|---|
 | `names` | array of strings | `["claude", "codex", "gemini", "aider", "goose", "amp", "cursor-agent"]` | The programs that count as an agent. Your list replaces this one. |
 | `quiet_ms` | integer | `1500` | After this many milliseconds without output, an agent counts as waiting. |
+
+## `[updates]` (macOS and Windows only)
+
+What yagura does about [new versions](../README.md#updates) of itself.
+
+| Setting | Type | Default | Meaning |
+|---|---|---|---|
+| `mode` | string | what you answered | `"auto"`: yagura looks for new versions, downloads them, and installs them when you restart or quit it. `"notify"`: it looks for them and only tells you. `"off"`: it never looks, and does not ask. Without this setting, yagura asks you, and does nothing until you have answered. With it, your answer does not count. |
 
 ## `[[shell.profiles]]` (Windows only)
 

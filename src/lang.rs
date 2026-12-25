@@ -12,10 +12,12 @@ use crate::agent::State;
 use crate::config::Message;
 use crate::drag::Refusal;
 use crate::keys::Key;
+use crate::news::{Deed, Topic};
 use crate::pane::Toward;
 use crate::shortcuts::Os;
 use crate::title;
 use crate::toml::{Problem, Type, Wanted, What};
+use crate::update::{ByHand, Failure, Mode, News, Setting};
 
 /// The most characters shown of a name or a value from the settings file.
 const MAX_QUOTED: usize = 40;
@@ -34,6 +36,8 @@ pub enum Closing<'a> {
     Tab(&'a str),
     Pane(&'a str),
     Window,
+    /// The window too, but yagura comes back.
+    Restart,
 }
 
 impl Lang {
@@ -115,7 +119,214 @@ impl Lang {
                 format!("{running} Close the window?"),
                 format!("{running}ウィンドウを閉じますか?"),
             ),
+            Closing::Restart => self.pick(
+                format!("{running} Restart yagura?"),
+                format!("{running}yaguraを再起動しますか?"),
+            ),
         }
+    }
+
+    pub fn restart_button(self) -> (&'static str, &'static str) {
+        ("Enter", self.pick("Restart", "再起動"))
+    }
+
+    /// About updates, in the line at the bottom: in a few words, and in as few as
+    /// possible. `others`: more than this yagura is open.
+    pub fn update_words(self, news: News, others: bool) -> [String; 2] {
+        let [long, short] = match news {
+            News::Question => {
+                self.pick(["Use automatic updates?", "Updates?"], ["自動更新を使いますか?", "自動更新?"])
+            }
+            News::Ready(_) if others => {
+                self.pick(["Quit to update", "Update"], ["終了で更新", "更新"])
+            }
+            News::Ready(_) => self.pick(["Restart to update", "Update"], ["再起動で更新", "更新"]),
+            News::New(version, _) => {
+                let new = self.pick(format!("New version {version}"), format!("新しい版 {version}"));
+                return [new, version.to_string()];
+            }
+            News::NotInstalled(_) => {
+                self.pick(["Update failed", "Update"], ["更新できませんでした", "更新"])
+            }
+            News::Refused(_) => {
+                self.pick(["Update stopped", "Update"], ["更新を中止しました", "更新"])
+            }
+            News::Silence => {
+                self.pick(["Cannot look for updates", "Updates"], ["更新を確かめられません", "更新"])
+            }
+        };
+        [long.into(), short.into()]
+    }
+
+    /// What the frame above them says: a title, and the rest. `prefix` is the key before
+    /// `u`, if there is one.
+    pub fn about_update(self, topic: Topic, prefix: Option<&str>) -> (String, String) {
+        let here = env!("CARGO_PKG_VERSION");
+        let what = self.pick(
+            "yagura asks GitHub for a new version when it starts and once a day. It checks the \
+             signature, and only replaces itself when you restart or quit it.",
+            "起動したときと1日1回、GitHubに新しい版があるかを見ます。新しい版は署名を確かめてから用意し、\
+             入れ替えるのは、あなたが再起動か終了をしたときだけです。",
+        );
+        let if_used = self.pick(format!("If you use them, {what}"), format!("使うと、{what}"));
+        let nothing_changed = self.pick(
+            "Nothing was replaced, and this version works as before.",
+            "何も入れ替えていません。いまの版はそのまま使えます。",
+        );
+        match topic {
+            Topic::News(News::Question) => {
+                let later = match prefix {
+                    Some(prefix) => self.pick(
+                        format!("You can change it later in the settings or with {prefix} u."),
+                        format!("あとで設定か{prefix} uで変えられます。"),
+                    ),
+                    None => self.pick(
+                        "You can change it later in the settings.".into(),
+                        "あとで設定から変えられます。".into(),
+                    ),
+                };
+                (
+                    self.pick("Use automatic updates?", "自動更新を使いますか?").into(),
+                    self.pick(
+                        format!("{if_used} Nothing is sent before you answer. {later}"),
+                        format!("{if_used}答えるまで通信しません。{later}"),
+                    ),
+                )
+            }
+            Topic::Choice { setting: Setting::Unreadable, .. } => (
+                self.pick("No updates for now", "いまは更新を確かめません").into(),
+                self.pick(
+                    "yagura cannot read its settings file, and it may say that you want none.",
+                    "設定ファイルを読めません。更新を使わないと書いてあるかもしれないため、通信しません。",
+                )
+                .into(),
+            ),
+            Topic::Choice { mode, setting } => {
+                let title = match mode {
+                    Mode::Auto => self.pick("Automatic updates are on", "自動更新を使っています"),
+                    Mode::Notify => {
+                        self.pick("yagura tells you about updates", "新しい版があれば知らせます")
+                    }
+                    Mode::Off => self.pick("Automatic updates are off", "自動更新は使っていません"),
+                };
+                let this = self.pick(
+                    format!("This is version {here}. "),
+                    format!("いまの版は{here}です。"),
+                );
+                let rest = match setting {
+                    Setting::Open if mode == Mode::Off => &if_used,
+                    Setting::Open => what,
+                    _ => self.pick(
+                        "The settings file says so: [updates] mode in yagura.toml.",
+                        "設定ファイル(yagura.tomlの[updates]のmode)でそう決めています。",
+                    ),
+                };
+                (title.into(), this + rest)
+            }
+            Topic::News(News::Ready(version)) => (
+                self.pick(format!("{version} is ready"), format!("{version}の用意ができました")),
+                self.pick(
+                    format!(
+                        "This is version {here}. A restart closes your tabs. Without one, \
+                         {version} is installed the next time you quit yagura."
+                    ),
+                    format!(
+                        "いまの版は{here}です。再起動すると、開いているタブは閉じます。再起動しなくても、\
+                         次に終了したときに入れ替わります。"
+                    ),
+                ),
+            ),
+            Topic::Others(version) => (
+                self.pick("Other yaguras are open", "ほかのyaguraが開いています").into(),
+                self.pick(
+                    format!("{version} is ready. It is installed when you have quit all of them."),
+                    format!("{version}の用意はできています。すべてのyaguraを終了すると入れ替わります。"),
+                ),
+            ),
+            Topic::News(News::New(version, by_hand)) => {
+                let why = match by_hand {
+                    ByHand::Wanted => String::new(),
+                    ByHand::Place => self.pick(
+                        "yagura cannot replace itself where it is installed. ".into(),
+                        "いまの置き場所では、yagura自身が入れ替えることはできません。".into(),
+                    ),
+                    ByHand::Failing => self.pick(
+                        "It could not be installed twice, so yagura does not try it again. ".into(),
+                        "入れ替えに2回失敗したので、もう自動では入れません。".into(),
+                    ),
+                };
+                let get = self.pick(
+                    format!("This is version {here}. You can download the new one and install it."),
+                    format!("いまの版は{here}です。新しい版はページからダウンロードできます。"),
+                );
+                (
+                    self.pick(
+                        format!("There is a new version, {version}"),
+                        format!("新しい版{version}があります"),
+                    ),
+                    why + &get,
+                )
+            }
+            Topic::News(News::NotInstalled(version)) => (
+                self.pick(
+                    format!("{version} was not installed"),
+                    format!("{version}に更新できませんでした"),
+                ),
+                self.pick(
+                    format!("It could not take the place of this version, which works as before."),
+                    format!("入れ替えの途中で失敗しました。いまの版はそのまま使えます。"),
+                ),
+            ),
+            Topic::News(News::Refused(failure)) => {
+                let why = match failure {
+                    Failure::App => self.pick(
+                        "The app in the download is not signed as yagura is.",
+                        "ダウンロードしたアプリの署名が、yaguraのものと合いません。",
+                    ),
+                    Failure::Refused(_) => self.pick(
+                        "The signature of the new version is not right.",
+                        "新しい版の署名が合いません。",
+                    ),
+                    _ => self.pick(
+                        "What was downloaded is not the file of the new version.",
+                        "ダウンロードした物が、新しい版のファイルと違います。",
+                    ),
+                };
+                (
+                    self.pick("Update stopped", "更新を中止しました").into(),
+                    self.pick(format!("{why} {nothing_changed}"), format!("{why}{nothing_changed}")),
+                )
+            }
+            Topic::News(News::Silence) => (
+                self.pick("Cannot look for updates", "更新を確かめられません").into(),
+                self.pick(
+                    "For 14 days, yagura could not find out whether there is a new version. Please \
+                     look at the page yourself.",
+                    "14日以上、新しい版があるかを確かめられていません。ページを見て確かめてください。",
+                )
+                .into(),
+            ),
+        }
+    }
+
+    /// On the buttons in it.
+    pub fn update_deed(self, deed: Deed) -> &'static str {
+        match deed {
+            Deed::Use => self.pick("Use", "使う"),
+            Deed::DoNotUse => self.pick("Don't use", "使わない"),
+            Deed::Restart => self.pick("Restart and update", "再起動して更新"),
+            Deed::ShowChanges(_) => self.pick("What's new", "変更点を見る"),
+            Deed::Get(_) | Deed::GetLatest => self.pick("Open the page", "ページを開く"),
+            Deed::Hide(_) => self.pick("Skip this version", "この版は知らせない"),
+            Deed::TryAgain => self.pick("Try again", "もう一度試す"),
+            Deed::Choose => self.pick("Automatic updates", "自動更新の設定"),
+            Deed::Close => self.pick("Close", "閉じる"),
+        }
+    }
+
+    /// Between the keys that open the frame and those that answer.
+    pub fn then_key(self) -> &'static str {
+        self.pick("then", "のあとに")
     }
 
     /// In front of the new name of a tab while it is typed.
@@ -381,15 +592,19 @@ impl Lang {
     }
 
     /// All keys after the prefix and what they do, in groups. Two keys have a
-    /// space between them.
-    fn prefix_keys(self) -> Vec<(&'static str, Hints)> {
+    /// space between them. `updates`: this yagura can update itself.
+    fn prefix_keys(self, updates: bool) -> Vec<(&'static str, Hints)> {
         let arrow = self.pick("Arrow", "矢印");
+        let mut general = vec![
+            ("?", self.pick("This list", "この一覧")),
+            ("[", self.pick("Copy mode", "コピーモード")),
+            ("]", self.pick("Paste", "貼り付け")),
+        ];
+        if updates {
+            general.push(("u", self.pick("Updates", "自動更新")));
+        }
         vec![
-            (self.pick("general", "全般"), vec![
-                ("?", self.pick("This list", "この一覧")),
-                ("[", self.pick("Copy mode", "コピーモード")),
-                ("]", self.pick("Paste", "貼り付け")),
-            ]),
+            (self.pick("general", "全般"), general),
             (self.pick("tabs", "タブ"), vec![
                 ("c", self.pick("New tab", "新しいタブ")),
                 ("n p", self.pick("Next, previous tab", "次のタブ、前のタブ")),
@@ -442,11 +657,11 @@ impl Lang {
 
     /// The list of all these keys: first those that need no prefix. `prefix` twice
     /// sends it to the program.
-    pub fn all_keys(self, prefix: &str, os: Os) -> Vec<(String, Vec<Key>)> {
+    pub fn all_keys(self, prefix: &str, os: Os, updates: bool) -> Vec<(String, Vec<Key>)> {
         let any_time = self.shortcuts(os).into_iter();
         let any_time = any_time.map(|(keys, does)| Key { keys, does: does.into() }).collect();
         let mut groups = vec![(self.pick("At any time", "いつでも").to_string(), any_time)];
-        groups.extend(self.prefix_keys().into_iter().map(|(name, keys)| {
+        groups.extend(self.prefix_keys(updates).into_iter().map(|(name, keys)| {
             let after = self.pick(format!("After {prefix}: "), format!("{prefix} のあと: "));
             (after + name, Key::all(keys))
         }));
@@ -765,7 +980,7 @@ mod tests {
     fn the_list_of_keys_is_complete() {
         use crate::copy_mode::Command;
         use crate::prefix::Press;
-        let all = Lang::En.all_keys("Ctrl+B", Os::HERE);
+        let all = Lang::En.all_keys("Ctrl+B", Os::HERE, true);
         // The first ones are checked in `shortcuts`.
         let (in_copy_mode, after_prefix) = all[1..].split_last().unwrap();
         let after_prefix = after_prefix.iter().flat_map(|(_, keys)| keys);

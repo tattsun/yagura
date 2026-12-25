@@ -9,6 +9,7 @@ use crate::color::Palette;
 use crate::lang::Lang;
 use crate::prefix;
 use crate::toml::{self, FromToml, Item, Problem, Unknown, What};
+use crate::update::Mode;
 
 #[derive(Debug, Clone, Default)]
 pub struct Config {
@@ -19,6 +20,7 @@ pub struct Config {
     pub ui: UiCfg,
     pub keys: KeysCfg,
     pub agents: AgentsCfg,
+    pub updates: UpdatesCfg,
     pub shell: ShellCfg,
     pub wsl: WslCfg,
 }
@@ -99,6 +101,35 @@ impl Default for UiCfg {
 pub struct KeysCfg {
     /// The key before the keys of tmux.
     pub prefix: prefix::Setting,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdatesCfg {
+    /// Unset = yagura asks the user, and does nothing before they say yes.
+    pub mode: Option<Mode>,
+}
+
+impl UpdatesCfg {
+    const MODES: [&str; 3] = ["auto", "notify", "off"];
+}
+
+impl FromToml for Option<Mode> {
+    fn from_toml(item: Item, unknown: &mut Vec<Unknown>) -> toml::Result<Self> {
+        let at = item.at;
+        let value = String::from_toml(item, unknown)?;
+        Ok(Some(match value.as_str() {
+            "auto" => Mode::Auto,
+            "notify" => Mode::Notify,
+            "off" => Mode::Off,
+            _ => {
+                let what = What::Value { value, known: &UpdatesCfg::MODES };
+                unknown.push(Unknown { at, what });
+                // Unlike with the other settings, it is not as if nothing were there: with
+                // an `"of"`, yagura must not go and look for updates.
+                Mode::Off
+            }
+        }))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -222,7 +253,7 @@ macro_rules! from_table {
     };
 }
 
-from_table!(Config { font, terminal, clipboard, colors, ui, keys, agents, shell, wsl });
+from_table!(Config { font, terminal, clipboard, colors, ui, keys, agents, updates, shell, wsl });
 // Drawing text of size 0 is a panic, and one of `1` is what an editor that saves
 // by itself has written on the way to `18`.
 from_table!(Font { family, size in (4.0..=200.0) });
@@ -236,6 +267,7 @@ from_table!(UiCfg {
 });
 from_table!(KeysCfg { prefix });
 from_table!(AgentsCfg { names, quiet_ms });
+from_table!(UpdatesCfg { mode });
 from_table!(ShellCfg { profiles });
 from_table!(ProfileCfg { name, program, args, distro, sync_cwd } requires program);
 from_table!(WslCfg { distro });
@@ -458,6 +490,7 @@ mod tests {
             ("ui", UiCfg::KEYS),
             ("keys", KeysCfg::KEYS),
             ("agents", AgentsCfg::KEYS),
+            ("updates", UpdatesCfg::KEYS),
             ("shell.profiles", ProfileCfg::KEYS),
             ("wsl", WslCfg::KEYS),
         ];
@@ -538,6 +571,26 @@ mod tests {
             told(&Config::check(unreadable.as_bytes())),
             ["yagura.toml:2: `ctrl-a` is not a key; write it like `C-b`, or `none`"]
         );
+    }
+
+    /// Whoever writes something there does not want to be asked. If it is not clear what
+    /// they want, yagura must not send anything.
+    #[test]
+    fn updates_are_off_after_a_mistake() {
+        let mode = |text: &str| {
+            let loaded = Config::check(text.as_bytes());
+            let problems = told(&loaded);
+            (loaded.config.unwrap().updates.mode, problems)
+        };
+        assert_eq!(mode(""), (None, vec![]));
+        assert_eq!(mode("[updates]\nmode = \"auto\""), (Some(Mode::Auto), vec![]));
+        assert_eq!(mode("[updates]\nmode = \"notify\""), (Some(Mode::Notify), vec![]));
+        assert_eq!(mode("[updates]\nmode = \"off\""), (Some(Mode::Off), vec![]));
+        for wrong in ["of", "Auto", "", "on"] {
+            let (mode, problems) = mode(&format!("[updates]\nmode = \"{wrong}\""));
+            assert_eq!((mode, problems.len()), (Some(Mode::Off), 1), "{wrong}");
+        }
+        assert!(Config::check(b"[updates]\nmode = false").config.is_none());
     }
 
     #[test]

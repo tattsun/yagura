@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use super::Server;
 
+#[derive(Clone)]
 pub enum Answer {
     File(Vec<u8>),
     /// Says that it is this much longer than it is.
@@ -15,6 +16,8 @@ pub enum Answer {
     /// Does not say how long it is.
     Unknown(Vec<u8>),
     Endless,
+    /// The same, but only a bit at a time.
+    Slow,
     Redirect(String),
 }
 
@@ -84,17 +87,24 @@ fn serve(
         connection.write_all(head.as_bytes())?;
         connection.write_all(body)
     };
-    let _ = match answers.lock().unwrap().get(&path) {
-        Some(Answer::File(body)) => send(format!("200 OK\r\nContent-Length: {}", body.len()), body),
-        Some(Answer::Cut(body, missing)) => {
-            send(format!("200 OK\r\nContent-Length: {}", body.len() + missing), body)
-        }
-        Some(Answer::Unknown(body)) => send("200 OK".into(), body),
+    // Others can ask in the meantime.
+    let answer = answers.lock().unwrap().get(&path).cloned();
+    let length = |len: usize| format!("200 OK\r\nContent-Length: {len}");
+    let _ = match answer {
+        Some(Answer::File(body)) => send(length(body.len()), &body),
+        Some(Answer::Cut(body, missing)) => send(length(body.len() + missing), &body),
+        Some(Answer::Unknown(body)) => send("200 OK".into(), &body),
         Some(Answer::Redirect(to)) => send(format!("302 Found\r\nLocation: {to}"), b""),
         Some(Answer::Endless) => send("200 OK".into(), b"").and_then(|()| {
             // Until the other side has had enough.
             loop {
                 connection.write_all(&[b'x'; 1 << 16])?;
+            }
+        }),
+        Some(Answer::Slow) => send("200 OK".into(), b"").and_then(|()| {
+            loop {
+                connection.write_all(&[b'x'; 1 << 12])?;
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }),
         None => send("404 Not Found\r\nContent-Length: 0".into(), b""),

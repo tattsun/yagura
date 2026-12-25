@@ -19,6 +19,7 @@ mod frames;
 mod gfx;
 mod keys;
 mod lang;
+mod news;
 mod order;
 mod pane;
 mod prefix;
@@ -27,9 +28,6 @@ mod project_colors;
 mod shell;
 mod shortcuts;
 mod sidebar;
-// Nothing uses this one and `update` yet.
-#[cfg(any(windows, target_os = "macos", test))]
-#[allow(dead_code)]
 mod signature;
 mod term;
 mod text;
@@ -37,8 +35,8 @@ mod theme;
 mod title;
 mod toast;
 mod toml;
-#[cfg(any(windows, target_os = "macos", test))]
-#[allow(dead_code)]
+// Yagura does not update itself on Linux.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod update;
 mod view;
 // Compiled into unix test builds too, so the sidecar protocol and command
@@ -91,6 +89,7 @@ use copy_mode::{Command, CopyMode};
 use drag::{Drag, Held};
 use gfx::{CellDraw, Gfx, PaneView};
 use lang::Lang;
+use news::{Corner, Deed};
 use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
 use prefix::{Action, Prefix, Press};
 use project_colors::ProjectColors;
@@ -99,6 +98,7 @@ use shortcuts::{Os, Shortcut};
 use term::{CursorDamper, EventProxy, MouseRequest, TabId, TermSession};
 use theme::{Theme, Tint};
 use title::OscTitle;
+use update::{News, Setting, Updates};
 
 /// Show `count` on the Dock icon (empty when zero). Main thread only.
 fn set_dock_badge(count: usize) {
@@ -146,6 +146,8 @@ pub enum UserEvent {
     Term(TabId, TermEvent),
     /// The settings file has changed, and this is what is in it now.
     ConfigChanged(Box<Loaded>),
+    /// What there is to say about updates has changed.
+    News(Option<News>),
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +155,8 @@ enum CloseTarget {
     Tab(TabId),
     Pane(u64),
     Window,
+    /// The window, and then yagura starts again with the new version.
+    Restart,
 }
 
 struct CloseConfirmation {
@@ -219,6 +223,17 @@ fn close_tab_guarded(ws: &mut WinState, index: usize) -> bool {
     let title = ws.name_in_list(tab);
     let tab_id = tab.id;
     ask_to_close(ws, CloseTarget::Tab(tab_id), busy, title);
+    false
+}
+
+/// The same for all of them.
+fn close_window_guarded(ws: &mut WinState, target: CloseTarget) -> bool {
+    let panes = ws.tabs.iter().flat_map(|tab| tab.panes.iter());
+    let busy: Vec<String> = panes.filter_map(busy_process).collect();
+    if busy.is_empty() {
+        return ws.finish_close(target);
+    }
+    ask_to_close(ws, target, busy, String::new());
     false
 }
 
@@ -773,6 +788,10 @@ struct WinState {
     numbers_until: Option<Instant>,
     /// The list of keys is open, and scrolled down by that many rows.
     key_list: Option<usize>,
+    /// About updates. None if this yagura does not update itself.
+    corner: Option<Corner>,
+    /// Yagura ends to start again.
+    restarts: bool,
     /// Whether the input method may take keys, as last told to the window.
     ime_allowed: bool,
     config_watcher: Option<ConfigWatcher>,
@@ -891,6 +910,10 @@ impl WinState {
     /// The pane under a window pixel position, in the active tab, and where its
     /// text is. The position may be on the frame.
     fn pane_at(&self, x: f64, y: f64) -> Option<(u64, Rect)> {
+        // What is over it is not the program's either.
+        if self.picture.hit(x, y).is_some_and(Hit::is_in_front) {
+            return None;
+        }
         let (parts, _) = self.active_layout();
         let (id, part) = parts.into_iter().find(|(_, part)| part.contains(x, y))?;
         Some((id, self.frames().text(part)))
@@ -1498,7 +1521,8 @@ impl WinState {
     /// Stop waiting for a key after the prefix, or for the number of a pane.
     fn stop_waiting(&mut self) {
         let numbers = self.numbers_until.take().is_some();
-        if self.prefix.cancel() || numbers {
+        let corner = self.corner.as_mut().is_some_and(Corner::stop_waiting);
+        if self.prefix.cancel() || numbers || corner {
             self.window.request_redraw();
         }
         self.sync_ime();
@@ -1513,6 +1537,7 @@ impl WinState {
         let typing = self.search.is_some() || self.renaming.is_some() || self.switcher.is_some();
         let allowed = !self.prefix.waiting()
             && self.numbers_until.is_none()
+            && !self.corner_waits()
             && self.key_list.is_none()
             && (typing || !self.copying());
         if allowed != self.ime_allowed {
@@ -1527,9 +1552,32 @@ impl WinState {
             || self.renaming.is_some()
             || self.key_list.is_some()
             || self.numbers_until.is_some()
+            || self.corner_waits()
             || self.switcher.is_some()
             || self.search.is_some()
             || self.preedit.is_some()
+    }
+
+    /// Whether the keys are for the frame about updates.
+    fn corner_waits(&self) -> bool {
+        self.corner.as_ref().is_some_and(Corner::waits_for_key)
+    }
+
+    /// Does what the user has chosen in that frame. Returns whether yagura should end.
+    fn do_deed(&mut self, deed: Deed) -> bool {
+        self.window.request_redraw();
+        let Some(Corner { updates, .. }) = &self.corner else { return false };
+        match deed {
+            Deed::Use => updates.answer(true),
+            Deed::DoNotUse => updates.answer(false),
+            Deed::ShowChanges(version) | Deed::Get(version) => update::open_page(Some(version)),
+            Deed::GetLatest => update::open_page(None),
+            Deed::Hide(version) => updates.hide(version),
+            Deed::TryAgain => updates.look_now(),
+            Deed::Choose | Deed::Close => {}
+            Deed::Restart => return close_window_guarded(self, CloseTarget::Restart),
+        }
+        false
     }
 
     fn go_to_pane_number(&mut self, number: char) {
@@ -1626,7 +1674,8 @@ impl WinState {
             CloseTarget::Pane(pane_id) => self
                 .pane_tab_index(pane_id)
                 .is_some_and(|index| self.close_pane(index, pane_id)),
-            CloseTarget::Window => {
+            CloseTarget::Window | CloseTarget::Restart => {
+                self.restarts = matches!(target, CloseTarget::Restart);
                 for tab in &self.tabs {
                     for pane in &tab.panes {
                         pane.session.shutdown();
@@ -1839,6 +1888,9 @@ impl WinState {
         self.picture.forget_tabs();
         self.unaim();
         self.notice = loaded.problems;
+        if let Some(corner) = &self.corner {
+            corner.updates.set(update_setting(loaded.config.as_ref()));
+        }
         match loaded.config {
             Some(config) => self.apply_config(config),
             // What is in use stays, but the notice takes some room.
@@ -1940,6 +1992,15 @@ fn log_config(path: &std::path::Path, loaded: &Loaded) {
     diag::log(format!("settings: {}{found}", path.display()));
     for problem in &loaded.problems {
         diag::log(Lang::En.message(problem));
+    }
+}
+
+/// What the settings file says about updates. None: it cannot be read, or there is a
+/// mistake in it.
+fn update_setting(config: Option<&Config>) -> Setting {
+    match config {
+        None => Setting::Unreadable,
+        Some(config) => config.updates.mode.map_or(Setting::Open, Setting::Mode),
     }
 }
 
@@ -2534,6 +2595,11 @@ fn do_action(ws: &mut WinState, action: Action, proxy: &EventLoopProxy<UserEvent
         Action::CopyMode => ws.enter_copy_mode(),
         Action::Paste => paste(ws),
         Action::ListKeys => ws.key_list = Some(0),
+        Action::Updates => {
+            if let Some(corner) = &mut ws.corner {
+                corner.open_for_keys(Instant::now());
+            }
+        }
     }
     ws.sync_ime();
     ws.window.request_redraw();
@@ -2605,9 +2671,9 @@ fn prefix_press(
     true
 }
 
-/// A key press while the panes show their numbers, the list of keys is open or
-/// a tab is renamed. Returns whether it is dealt with.
-fn popup_press(ws: &mut WinState, event: &KeyEvent) -> bool {
+/// A key press while the panes show their numbers, the list of keys is open, a tab is
+/// renamed or the user answers about updates. Returns whether it is dealt with.
+fn popup_press(ws: &mut WinState, event: &KeyEvent, event_loop: &ActiveEventLoop) -> bool {
     let press = Press::new(event, ws.modifiers);
     let command = ws.modifiers.control_key() || ws.modifiers.super_key();
     if let Some(renaming) = ws.renaming.as_mut() {
@@ -2643,6 +2709,13 @@ fn popup_press(ws: &mut WinState, event: &KeyEvent) -> bool {
             if let Some(number) = press.typed().filter(|_| !command) {
                 ws.go_to_pane_number(number);
             }
+        }
+    } else if let Some(corner) = ws.corner.as_mut().filter(|corner| corner.waits_for_key()) {
+        ws.window.request_redraw();
+        if let Some(deed) = corner.press(&press)
+            && ws.do_deed(deed)
+        {
+            event_loop.exit();
         }
     } else {
         return false;
@@ -2693,6 +2766,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let mut notice = Vec::new();
         let mut config = None;
+        let mut updates = Setting::Open;
         let config_watcher = Config::path().and_then(|path| {
             // Before reading the file, so that no change falls in between.
             let mut watch = Watch::new(path.clone());
@@ -2703,6 +2777,7 @@ impl ApplicationHandler<UserEvent> for App {
                 unreadable(&path, &err)
             });
             notice = loaded.problems;
+            updates = update_setting(loaded.config.as_ref());
             config = loaded.config;
             watch_config(watch, path, told, self.proxy.clone())
         });
@@ -2773,6 +2848,8 @@ impl ApplicationHandler<UserEvent> for App {
             renaming: None,
             numbers_until: None,
             key_list: None,
+            corner: None,
+            restarts: false,
             ime_allowed: true,
             config_watcher,
             notice,
@@ -2814,8 +2891,22 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.exit();
             return;
         }
+        let proxy = self.proxy.clone();
+        let updates =
+            Updates::start(updates, move |news| proxy.send_event(UserEvent::News(news)).is_ok());
+        ws.corner = updates.map(Corner::new);
         ws.window.request_redraw();
         self.win = Some(ws);
+    }
+
+    /// The last that yagura gets to do, also when macOS ends it.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        let Some(ws) = &self.win else { return };
+        if let Some(corner) = &ws.corner {
+            // It can take a moment, and there is nothing left to see.
+            ws.window.set_visible(false);
+            corner.updates.finish(ws.restarts);
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -2824,6 +2915,14 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Term(tab_id, event) => (tab_id, event),
             UserEvent::ConfigChanged(loaded) => {
                 ws.config_changed(*loaded);
+                return;
+            }
+            UserEvent::News(news) => {
+                if let Some(corner) = &mut ws.corner {
+                    corner.tell(news);
+                    ws.sync_ime();
+                    ws.window.request_redraw();
+                }
                 return;
             }
         };
@@ -2918,11 +3017,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if ws.pending_close.is_some() {
                     return;
                 }
-                let panes = ws.tabs.iter().flat_map(|tab| tab.panes.iter());
-                let busy: Vec<String> = panes.filter_map(busy_process).collect();
-                if !busy.is_empty() {
-                    ask_to_close(ws, CloseTarget::Window, busy, String::new());
-                } else if ws.finish_close(CloseTarget::Window) {
+                if close_window_guarded(ws, CloseTarget::Window) {
                     event_loop.exit();
                 }
             }
@@ -2976,7 +3071,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if prefix_press(ws, &press, &self.proxy, event_loop) {
                     return;
                 }
-                if popup_press(ws, &event) {
+                if popup_press(ws, &event, event_loop) {
                     if !ws.keys_are_taken() {
                         ws.prefix.hold(&press);
                     }
@@ -3384,6 +3479,24 @@ impl ApplicationHandler<UserEvent> for App {
                                 ws.resize_sessions();
                                 ws.window.request_redraw();
                             }
+                            Hit::AboutUpdate | Hit::CloseUpdate | Hit::Update(_) => {
+                                let Some(corner) = &mut ws.corner else { return };
+                                let deed = match hit {
+                                    Hit::Update(button) => corner.deed(button),
+                                    Hit::AboutUpdate => {
+                                        corner.toggle();
+                                        None
+                                    }
+                                    _ => {
+                                        corner.dismiss();
+                                        None
+                                    }
+                                };
+                                ws.window.request_redraw();
+                                if deed.is_some_and(|deed| ws.do_deed(deed)) {
+                                    event_loop.exit();
+                                }
+                            }
                             Hit::Nothing | Hit::Popup | Hit::Choice(_) | Hit::Confirm(_) => {}
                         }
                     } else if let Some(div) = ws.divider_at(x, y) {
@@ -3582,6 +3695,10 @@ impl ApplicationHandler<UserEvent> for App {
         if ws.numbers_until.is_some_and(|until| until <= now) {
             ws.stop_waiting();
         }
+        let corner = ws.corner.as_ref().and_then(Corner::deadline);
+        if corner.is_some_and(|until| until <= now) {
+            ws.stop_waiting();
+        }
         // Also when the user has waited for so long that the keys are shown.
         if ws.prefix.expire(now) || ws.prefix.hesitates(now) {
             ws.redraw_if_changed();
@@ -3612,7 +3729,7 @@ impl ApplicationHandler<UserEvent> for App {
         // timer that would fire again right away.
         let rebuild_wake = rebuild_due.filter(|due| *due > now);
         let turn_wake = turn_due.filter(|due| *due > now);
-        let key_due = [ws.prefix.deadline(now), ws.numbers_until];
+        let key_due = [ws.prefix.deadline(now), ws.numbers_until, corner.filter(|at| *at > now)];
         let due = [tick, cursor_due, rebuild_wake, turn_wake, ws.minute_due()];
         let due = due.into_iter().chain(key_due);
         match due.flatten().min() {

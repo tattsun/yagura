@@ -181,7 +181,7 @@ mod tests {
 
     /// The keys of a row in the list, and what they do.
     fn listed(lang: Lang, os: Os) -> Vec<Vec<(String, Vec<Option<Shortcut>>)>> {
-        let (_, keys) = lang.all_keys("Ctrl+B", os).swap_remove(0);
+        let (_, keys) = lang.all_keys("Ctrl+B", os, true).swap_remove(0);
         let row = |keys: &str| keys.split(' ').map(|key| (key.into(), all_of(key, os))).collect();
         keys.iter().map(|key| row(&key.keys)).collect()
     }

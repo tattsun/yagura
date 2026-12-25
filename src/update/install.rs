@@ -23,6 +23,7 @@ use super::{Failure, Version};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
     /// The new version is in place.
+    #[cfg_attr(windows, allow(dead_code))]
     Done,
     /// The installer waits until this yagura has ended. If asked for a restart, it starts
     /// yagura after that, also if it does not work.
@@ -60,6 +61,12 @@ pub use windows::find;
 
 #[cfg(target_os = "macos")]
 pub use macos::find;
+
+/// Yagura has no installer for Linux.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn find(_: &Store) -> Option<Box<dyn Install>> {
+    None
+}
 
 #[cfg(target_os = "macos")]
 pub mod macos {

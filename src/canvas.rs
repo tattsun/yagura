@@ -206,6 +206,18 @@ pub enum Hit {
     Choice(usize),
     /// Answer the question whether to close something.
     Confirm(bool),
+    /// The words about updates, which open a frame.
+    AboutUpdate,
+    /// A button in it.
+    Update(usize),
+    CloseUpdate,
+}
+
+impl Hit {
+    /// Whether this is part of something that is open over the panes.
+    pub fn is_in_front(self) -> bool {
+        matches!(self, Self::Popup | Self::Update(_) | Self::CloseUpdate)
+    }
 }
 
 /// Tells how wide a text is.

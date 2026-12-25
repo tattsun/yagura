@@ -29,8 +29,25 @@ as the contents of your clipboard:
 - the names of directories, files and processes, and the directory in which yagura
   is started or a tab runs
 
-It is also one when a download or the way we build it lets someone else change what
-you run.
+It is also one when a download, an update or the way we build them lets someone else
+change what you run, or when yagura sends anything before you
+[said that it may](README.md#updates).
+
+## What updates rest on
+
+yagura only installs a file that is on a list with its size and its SHA-256, and the
+list has to be signed with one of the two keys whose public halves are in the yagura
+you have. One is only used to sign releases, which the maintainer has to approve each
+time, and the other one is kept away from GitHub for when the first is lost. The
+version has to be higher than yours, and no test build. On macOS, the app also has to
+be signed by the same developer and notarized by Apple.
+[`src/update.rs`](src/update.rs) and the files next to it have the details.
+
+Somebody between you and GitHub cannot give you a wrong version, but can keep a new one
+from you. If yagura has not been able to look for 14 days, it tells you.
+
+None of this helps against somebody who has taken over the GitHub account that approves
+the releases.
 
 ## What does not count
 

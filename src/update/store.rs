@@ -36,6 +36,10 @@ pub struct State {
     pub looked: u64,
     /// When it got an answer the last time. Before the first one: since when it tries.
     pub reached: u64,
+    /// The latest version the last time, if it was a new one.
+    pub newest: Option<Version>,
+    /// The one that the user does not want to hear of again.
+    pub hidden: Option<Version>,
     /// The version that it is being replaced with.
     pub trying: Option<Version>,
     /// A version that could not be installed, and how often.
@@ -56,6 +60,8 @@ impl State {
                 "asked" => state.asked = (number(first).try_into().unwrap_or(0), number(second)),
                 "looked" => state.looked = number(first),
                 "reached" => state.reached = number(first),
+                "newest" => state.newest = Version::new(first),
+                "hidden" => state.hidden = Version::new(first),
                 "trying" => state.trying = Version::new(first),
                 "failed" => {
                     let times = number(second).try_into().unwrap_or(0);
@@ -75,8 +81,9 @@ impl State {
         lines.push(format!("asked {} {}", self.asked.0, self.asked.1));
         lines.push(format!("looked {}", self.looked));
         lines.push(format!("reached {}", self.reached));
-        if let Some(version) = self.trying {
-            lines.push(format!("trying {version}"));
+        let versions = [("newest", self.newest), ("hidden", self.hidden), ("trying", self.trying)];
+        for (word, version) in versions {
+            lines.extend(version.map(|version| format!("{word} {version}")));
         }
         if let Some((version, times)) = self.failed {
             lines.push(format!("failed {version} {times}"));

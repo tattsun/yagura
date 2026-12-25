@@ -210,7 +210,7 @@ impl KeyList {
     }
 
     pub fn draw(&self, window: Rect, tint: &Tint, theme: &Theme, c: &mut Canvas) {
-        const ROW: f32 = 25.0;
+        const ROW: f32 = 24.0;
         const HEAD: f32 = 42.0;
         let margin = c.px(20.0).min(window.w * 0.03).round();
         let padding = c.px(18.0).min(window.w * 0.04).round();
@@ -311,7 +311,7 @@ mod tests {
     fn all_keys_can_be_reached_in_every_window() {
         for lang in [Lang::En, Lang::Ja] {
             for os in [Os::Mac, Os::Windows, Os::Linux] {
-                let groups: Vec<_> = lang.all_keys("Ctrl+B", os);
+                let groups: Vec<_> = lang.all_keys("Ctrl+B", os, true);
                 let all: Vec<Key> = groups.iter().flat_map(|(_, keys)| keys.clone()).collect();
                 for (w, h) in SIZES {
                     let mut seen = vec![false; all.len()];

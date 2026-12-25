@@ -72,7 +72,6 @@ impl PublicKey {
 
     /// Whether `signature` is one of this key for `message`. If the system
     /// cannot tell, it is not.
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn has_signed(&self, message: &[u8], signature: &Signature) -> bool {
         imp::is_signed(self, message, signature)
     }
@@ -119,9 +118,19 @@ pub fn base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// For the tests on Linux: updates are not for Linux.
-#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+/// Updates are not for Linux, so nothing is ever signed there. Their tests run there too.
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
+    pub fn is_signed(_: &super::PublicKey, _: &[u8], _: &super::Signature) -> bool {
+        false
+    }
+
+    #[cfg(not(test))]
+    pub fn sha256(_: &[u8]) -> Option<[u8; 32]> {
+        None
+    }
+
+    #[cfg(test)]
     pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
         use std::io::Write;
         use std::process::{Command, Stdio};

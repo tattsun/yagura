@@ -22,13 +22,13 @@ use server::{Answer, Site};
 
 const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 24 * 60 * 60;
-const LIST_PATH: &str = "/releases/latest/download/yagura-update.txt";
-const FILE_PATH: &str = "/releases/download/v0.4.0/yagura.bin";
+pub const LIST_PATH: &str = "/releases/latest/download/yagura-update.txt";
+pub const FILE_PATH: &str = "/releases/download/v0.4.0/yagura.bin";
 
 /// Where the tests run. It has an "installed yagura" in it, a file.
-struct Place {
+pub struct Place {
     folder: PathBuf,
-    site: Site,
+    pub site: Site,
     log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -95,7 +95,7 @@ impl Install for Fake {
 }
 
 impl Place {
-    fn new() -> Self {
+    pub fn new() -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let name = format!("{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let folder = std::env::temp_dir().join(format!("yagura-updates-{name}"));
@@ -105,24 +105,36 @@ impl Place {
     }
 
     /// With 0.4.0 to be had.
-    fn with_release() -> Self {
+    pub fn with_release() -> Self {
         let place = Self::new();
         place.put_release("0.4.0", b"the new one");
         place
     }
 
-    fn put_release(&self, version: &str, contents: &[u8]) {
+    pub fn put_release(&self, version: &str, contents: &[u8]) {
         self.site.put(LIST_PATH, Answer::File(list_of(version, contents).into()));
         let path = format!("/releases/download/v{version}/yagura.bin");
         self.site.put(&path, Answer::File(contents.into()));
     }
 
+    /// One whose file does not come to an end before `size`.
+    pub fn put_endless(&self, version: &str, size: usize) {
+        self.put_release(version, &vec![b'x'; size]);
+        let path = format!("/releases/download/v{version}/yagura.bin");
+        self.site.put(&path, Answer::Slow);
+    }
+
     /// A yagura, the version 0.3.0 if not said otherwise.
-    fn yagura(&self) -> Updater {
+    pub fn yagura(&self) -> Updater {
         self.yagura_of("0.3.0", true)
     }
 
-    fn yagura_of(&self, version: &str, works: bool) -> Updater {
+    /// One that cannot be replaced where it is.
+    pub fn yagura_that_stays(&self) -> Updater {
+        Updater { installed: None, ..self.yagura() }
+    }
+
+    pub fn yagura_of(&self, version: &str, works: bool) -> Updater {
         let program = self.folder.join("installed");
         Updater {
             store: Store::open(self.folder.join("state/updates")).unwrap(),
@@ -139,19 +151,25 @@ impl Place {
     }
 
     /// What is on the disk for updates, without the state and the locks.
-    fn left(&self) -> Vec<String> {
+    pub fn left(&self) -> Vec<String> {
         let names = fs::read_dir(self.folder.join("state/updates")).unwrap();
         let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
         let known = ["state", "state.lock", "working", "running"];
         names.filter(|name| !known.contains(&name.as_str())).collect()
     }
 
-    fn log(&self) -> Vec<String> {
+    pub fn log(&self) -> Vec<String> {
         std::mem::take(&mut self.log.lock().unwrap())
     }
 }
 
-fn v(version: &str) -> Version {
+impl Updater {
+    fn look(&self, mode: Mode, now: u64) -> Result<Found, Failure> {
+        self.look_while(mode, now, || true)
+    }
+}
+
+pub fn v(version: &str) -> Version {
     Version::new(version).unwrap()
 }
 
@@ -506,6 +524,8 @@ fn what_is_remembered_comes_back() {
         asked: (2, 20_833),
         looked: NOW,
         reached: NOW - DAY,
+        newest: Some(v("0.4.1")),
+        hidden: Some(v("0.3.9")),
         trying: Some(v("0.4.0")),
         failed: Some((v("1.20.300"), 2)),
     };

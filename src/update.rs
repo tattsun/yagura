@@ -1,13 +1,14 @@
 //! Updates: how yagura gets its own new versions. This file is about what a release
 //! says about its files, and whether to believe it. The others are
 //!
+//! - `worker`: a thread for all of this, and what the window tells the user,
 //! - `updater`: the way from looking for a new version to installing it,
 //! - `fetch`: downloads,
 //! - `store`: what is kept on the disk, and several yaguras at the same time,
 //! - `install`: replaces the yagura that is installed; `app` and `token` help it on
-//!   macOS and Windows.
+//!   macOS and Windows; `page` opens the page of a release.
 //!
-//! Nothing calls them yet, and there is no key (see [`KEYS`]).
+//! As long as there is no key (see [`KEYS`]), none of it does anything.
 //!
 //! The list of a release decides whether a file that was downloaded may replace the
 //! program. Whoever gets past it runs code on the computer of everyone who uses yagura.
@@ -45,14 +46,20 @@
 mod app;
 mod fetch;
 mod install;
+mod page;
 mod store;
 #[cfg(windows)]
 mod token;
 mod updater;
+mod worker;
 
 use crate::signature::{PublicKey, Signature, base64};
 
-pub use updater::Failure;
+pub use page::open as open_page;
+pub use updater::{Failure, Mode};
+pub use worker::{ByHand, News, Setting, Updates};
+#[cfg(test)]
+pub use worker::tests::idle;
 
 /// The keys whose signatures count, as PEM: the one that signs the releases, and
 /// a spare one that is kept somewhere else. If the first one is lost or gets into
@@ -76,7 +83,7 @@ const RELEASED: bool = matches!(option_env!("YAGURA_RELEASE"), Some(mark) if !ma
 
 /// Whether this yagura could update itself. If not, it must not ask whether it
 /// should, nor look for a new version.
-pub fn possible() -> bool {
+fn possible() -> bool {
     could_be(RELEASED, KEYS)
 }
 
@@ -94,7 +101,7 @@ fn keys_in(file: &str) -> Vec<&str> {
 const FILE: &str = if cfg!(windows) { "yagura-windows-setup.exe" } else { "yagura-macos.zip" };
 
 /// A list is a lot smaller than that. For whoever downloads it, too.
-pub const MAX_LIST: usize = 4096;
+const MAX_LIST: usize = 4096;
 
 /// No release comes near it.
 const MAX_FILE: u64 = 100 << 20;
@@ -112,7 +119,7 @@ pub struct Version {
 
 impl Version {
     /// `0.4.0`, or `0.4.0-rc1`.
-    fn new(text: &str) -> Option<Self> {
+    pub fn new(text: &str) -> Option<Self> {
         let (numbers, release) = match text.split_once('-') {
             Some((numbers, _)) => (numbers, false),
             None => (text, true),
@@ -165,7 +172,6 @@ pub enum Refusal {
     Contents,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn signed_by(keys: &[&str], text: &[u8], signature: &Signature) -> bool {
     let mut keys = keys.iter().filter_map(|key| PublicKey::from_pem(key));
     keys.any(|key| key.has_signed(text, signature))
