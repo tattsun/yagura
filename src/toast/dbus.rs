@@ -198,8 +198,9 @@ pub enum Value {
 }
 
 /// What a message calls.
-pub struct Method {
-    pub service: &'static str,
+pub struct Method<'a> {
+    /// By a name that it has asked for, or by the one that only this program ever has.
+    pub service: &'a str,
     pub path: &'static str,
     pub interface: &'static str,
     pub name: &'static str,

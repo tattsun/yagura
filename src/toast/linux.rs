@@ -30,12 +30,12 @@ const APP: &str = "yagura";
 /// How long the service may take. It may have to be started first.
 const PATIENCE: Duration = Duration::from_secs(20);
 
-const fn of_the_service(name: &'static str, takes: &'static str) -> Method {
+const fn of_the_service(name: &'static str, takes: &'static str) -> Method<'static> {
     let path = "/org/freedesktop/Notifications";
     Method { service: SERVICE, path, interface: SERVICE, name, takes }
 }
 
-const fn of_the_bus(name: &'static str, takes: &'static str) -> Method {
+const fn of_the_bus(name: &'static str, takes: &'static str) -> Method<'static> {
     let bus = "org.freedesktop.DBus";
     Method { service: bus, path: "/org/freedesktop/DBus", interface: bus, name, takes }
 }
@@ -170,9 +170,12 @@ impl Desk {
     }
 
     fn clear(&mut self, pane: u64) {
-        if let (Some((_, number)), Some(bus)) = (self.shown.remove(&pane), &mut self.bus) {
+        if let (Some((service, number)), Some(bus)) = (self.shown.remove(&pane), &mut self.bus) {
+            // Only the service that has given the number. For another one that has started
+            // since, it can be the notification of another program.
+            let close = Method { service: &service, ..CLOSE };
             // It may be gone already, and that is an error. So there is nothing to wait for.
-            let _ = bus.send(&CLOSE, false, Writer::default().u32(number));
+            let _ = bus.send(&close, false, Writer::default().u32(number));
         }
     }
 
@@ -290,6 +293,7 @@ fn escaped(text: &str) -> String {
 mod tests {
     use super::super::HOSTILE;
     use super::*;
+    use std::io::Read;
 
     /// The texts in it, and what is left after them.
     fn read(toast: &Toast, number: u32, can: &[&str]) -> (Vec<String>, u32, Vec<String>) {
@@ -320,6 +324,29 @@ mod tests {
             let (texts, _, actions) = read(&toast, 0, &["body"]);
             assert_eq!((texts[3].as_str(), actions), (*text, vec![]));
         }
+    }
+
+    #[test]
+    fn only_the_service_that_has_shown_it_is_told_to_take_it_back() {
+        let (stream, mut bus) = UnixStream::pair().unwrap();
+        let (back, events) = mpsc::channel();
+        // The service has been started again between the two.
+        let shown = HashMap::from([(5, (":1.2".into(), 9)), (6, (":1.7".into(), 9))]);
+        let (later, token) = Default::default();
+        let stream = Some(Bus { stream, serial: 0 });
+        let mut desk = Desk { events, back, later, bus: stream, buses: 1, shown, token };
+        for pane in [5, 6, 5, 7] {
+            desk.clear(pane);
+        }
+        assert!(desk.shown.is_empty());
+        drop(desk);
+        let close = |service, serial| {
+            let close = Method { service, ..CLOSE };
+            dbus::call(&close, serial, false, Writer::default().u32(9))
+        };
+        let mut sent = Vec::new();
+        bus.read_to_end(&mut sent).unwrap();
+        assert_eq!(sent, [close(":1.2", 1), close(":1.7", 2)].concat());
     }
 
     /// Signals as the service sends them.
