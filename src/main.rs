@@ -30,6 +30,7 @@ mod pane;
 mod prefix;
 mod procinfo;
 mod project_colors;
+mod recall;
 mod restore;
 mod resume;
 mod shell;
@@ -107,7 +108,7 @@ use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
 use prefix::{Action, Prefix, Press};
 use project_colors::ProjectColors;
 use restore::{Ended, Keeper, Last};
-use resume::{Agent, Offer, Place, Trace};
+use resume::{Agent, Id, Offer, Place, Trace};
 use shell::Profile;
 use shortcuts::{Os, Shortcut};
 use status::{Says, Word};
@@ -633,7 +634,11 @@ impl Pane {
             records.looked();
         }
         self.word = records.word();
-        self.trace.saw(agent.as_deref().and_then(Agent::of), now);
+        let known = agent.as_deref().and_then(Agent::of);
+        let foreground = self.session.foreground_pid();
+        let kin = |pid| procinfo::kin(pid, foreground);
+        let id = self.session.recalls.lock().unwrap().of(known, now, kin);
+        self.trace.saw(known, id, now);
         self.ran = agent.map(|name| (name, now));
     }
 
@@ -1316,12 +1321,12 @@ impl WinState {
         let panes = self.tabs.iter().flat_map(|tab| &tab.panes);
         let runs = |pane: &Pane| {
             let place = Place { folder: pane.place.clone()?, fs: pane.profile.fs() };
-            Some((pane.trace.agent()?, place))
+            Some((pane.trace.agent()?, pane.trace.id().cloned(), place))
         };
-        let running: Vec<(Agent, Place)> = panes.filter_map(runs).collect();
+        let running: Vec<(Agent, Option<Id>, Place)> = panes.filter_map(runs).collect();
         let panes = self.tabs.iter_mut().flat_map(|tab| &mut tab.panes);
         for offer in panes.filter_map(|pane| pane.offer.as_mut()) {
-            running.iter().for_each(|(agent, at)| offer.saw(*agent, at));
+            running.iter().for_each(|(agent, id, at)| offer.saw(*agent, id.as_ref(), at));
         }
     }
 
@@ -1503,6 +1508,7 @@ impl WinState {
             cwd,
             self.config.terminal.scrollback,
             profile,
+            self.config.startup.restore && self.config.agents.resume != "off",
         )
     }
 
@@ -1564,15 +1570,17 @@ impl WinState {
     fn open_now(&self) -> restore::Open {
         let resumes = self.config.agents.resume != "off";
         // One that nobody has gone on with yet is there the next time as well.
-        let agent = |pane: &Pane| {
-            pane.trace.agent().or(pane.offer.as_ref().map(|offer| offer.agent))
+        let agent = |pane: &Pane| match (pane.trace.agent(), &pane.offer) {
+            _ if !resumes => (None, None),
+            (None, Some(offer)) => (Some(offer.agent), offer.id.clone()),
+            (agent, _) => (agent, pane.trace.id().cloned()),
         };
         let tabs = self.tabs.iter().map(|tab| {
             let leaves = tab.layout.leaves();
-            let panes = leaves.iter().filter_map(|id| tab.pane(*id)).map(|pane| restore::Pane {
-                folder: pane.place.clone(),
-                shell: pane.profile.mark(),
-                agent: agent(pane).filter(|_| resumes),
+            let panes = leaves.iter().filter_map(|id| tab.pane(*id)).map(|pane| {
+                let (folder, shell) = (pane.place.clone(), pane.profile.mark());
+                let (agent, conversation) = agent(pane);
+                restore::Pane { folder, shell, agent, conversation }
             });
             restore::Tab {
                 name: tab.name.clone(),
@@ -1613,7 +1621,7 @@ impl WinState {
         for tab in &mut open.tabs {
             tab.project.take_if(|_| tab.panes.first().is_some_and(is_gone));
             for pane in tab.panes.iter_mut().filter(|pane| is_gone(pane)) {
-                (pane.folder, pane.agent) = (None, None);
+                (pane.folder, pane.agent, pane.conversation) = (None, None, None);
             }
         }
         let on_host = |pane: &restore::Pane| shell_of(pane).fs() == shell::Fs::Host;
@@ -2365,6 +2373,9 @@ fn main() -> std::process::ExitCode {
     {
         let _ = std::env::set_current_dir(home);
     }
+    // That of the terminal in which yagura was started. It is not for the programs in here.
+    // SAFETY: there is no other thread yet.
+    unsafe { std::env::remove_var(recall::VARIABLE) };
     diag::log_panics();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,

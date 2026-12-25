@@ -57,6 +57,8 @@ use crate::signature::{PublicKey, Signature, base64};
 
 pub use page::open as open_page;
 pub use store::{Lock, open_private};
+#[cfg(windows)]
+pub use token::is_elevated;
 pub use updater::{Failure, Mode};
 pub use worker::{ByHand, News, Setting, Updates};
 #[cfg(test)]
