@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use crate::agent::State;
+use crate::status::Kind;
 use crate::config::Message;
 use crate::drag::Refusal;
 use crate::keys::Key;
@@ -361,6 +362,20 @@ impl Lang {
         self.pick(format!("{title}: done"), format!("{title}: 完了"))
     }
 
+    /// Notification: that agent has failed at what it was asked for.
+    pub fn failed(self, title: &str) -> String {
+        self.pick(format!("{title}: failed"), format!("{title}: 失敗"))
+    }
+
+    /// On the card of a program that says it waits, but not in its own words for what.
+    pub fn blocked(self, kind: Kind) -> &'static str {
+        match kind {
+            Kind::Permission => self.pick("Asks for permission", "許可を求めています"),
+            Kind::Question => self.pick("Asks a question", "質問しています"),
+            Kind::Auth => self.pick("Asks you to log in", "ログインを求めています"),
+        }
+    }
+
     /// How long an agent has waited, on the card at the top of the sidebar.
     pub fn waiting_since(self, time: Duration) -> String {
         let minutes = time.as_secs() / 60;
@@ -414,12 +429,16 @@ impl Lang {
         vec![long, all, count.to_string()]
     }
 
-    /// How many agents work and how many are done, in the same line.
-    pub fn agents(self, working: usize, done: usize) -> String {
+    /// How many agents work, have failed and are done, in the same line.
+    pub fn agents(self, working: usize, failed: usize, done: usize) -> String {
         let count = |n: usize, en: &str, ja: &str| {
             (n > 0).then(|| self.pick(format!("{n} {en}"), format!("{ja} {n}")))
         };
-        let counts = [count(working, "working", "作業中"), count(done, "done", "完了")];
+        let counts = [
+            count(working, "working", "作業中"),
+            count(failed, "failed", "失敗"),
+            count(done, "done", "完了"),
+        ];
         let counts: Vec<String> = counts.into_iter().flatten().collect();
         counts.join(self.pick(", ", "、"))
     }
@@ -896,6 +915,7 @@ pub fn state_words(state: State) -> &'static str {
         State::NeedsInput => "needs waiting 入力待ち",
         State::Working => "working 作業中",
         State::Done => "done 完了",
+        State::Failed => "failed error 失敗",
         State::Idle | State::Resting => "",
     }
 }
@@ -965,10 +985,12 @@ mod tests {
 
     #[test]
     fn the_status_line_counts_agents() {
-        assert_eq!(Lang::En.agents(2, 1), "2 working, 1 done");
-        assert_eq!(Lang::Ja.agents(2, 1), "作業中 2、完了 1");
-        assert_eq!(Lang::En.agents(0, 3), "3 done");
-        assert_eq!(Lang::En.agents(0, 0), "");
+        assert_eq!(Lang::En.agents(2, 0, 1), "2 working, 1 done");
+        assert_eq!(Lang::Ja.agents(2, 0, 1), "作業中 2、完了 1");
+        assert_eq!(Lang::En.agents(2, 1, 1), "2 working, 1 failed, 1 done");
+        assert_eq!(Lang::Ja.agents(0, 1, 0), "失敗 1");
+        assert_eq!(Lang::En.agents(0, 0, 3), "3 done");
+        assert_eq!(Lang::En.agents(0, 0, 0), "");
         let time = Duration::from_secs(130);
         assert_eq!(Lang::En.waiting_notes("Fix it", time, 1), ["Fix it 2m", "1 waiting", "1"]);
         assert_eq!(Lang::En.waiting_notes("Fix it", Duration::ZERO, 3)[0], "Fix it +2");

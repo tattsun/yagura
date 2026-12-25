@@ -287,6 +287,7 @@ impl TopTabs<'_> {
             let color = match tab.state {
                 State::NeedsInput => Some(ink.unwrap_or(theme.waiting)),
                 State::Done => Some(ink.unwrap_or(theme.done)),
+                State::Failed => Some(ink.unwrap_or(theme.failed)),
                 _ => None,
             };
             if let (Some(color), true) = (color, line.w > 0.0) {

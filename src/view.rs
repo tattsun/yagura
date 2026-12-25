@@ -151,7 +151,7 @@ impl Pane {
         match self.state() {
             State::Idle | State::Resting => None,
             State::Working => Some(self.working_since),
-            State::NeedsInput | State::Done => Some(self.since),
+            State::NeedsInput | State::Done | State::Failed => Some(self.since),
         }
     }
 }
@@ -172,7 +172,10 @@ impl Tab {
 
     /// Everything it is or could be called.
     pub fn search_text(&self) -> String {
-        format!("{} {}", self.row_name(), self.display_title())
+        let word = self.speaker().word.as_ref();
+        // One that runs on another computer has no other name than this.
+        let app = word.and_then(|word| word.app.as_deref()).unwrap_or_default();
+        format!("{} {} {app}", self.row_name(), self.display_title())
     }
 
     /// The name without that of the project next to it.
@@ -277,7 +280,7 @@ impl WinState {
             time: since.map_or(String::new(), |since| {
                 self.lang.short_time(since.elapsed(), state == State::Working)
             }),
-            activity: pane.activity.clone(),
+            activity: pane.activity().to_string(),
             selected: index == self.active,
             gone: self.is_gone(index),
         }
@@ -318,7 +321,7 @@ impl WinState {
                     name: self.name_of(tab, pane),
                     since: self.lang.waiting_since(time),
                     short_since: self.lang.short_time(time, false),
-                    question: pane.question.lines.clone(),
+                    question: pane.asks_for(self.lang),
                 }
             })
             .collect();
@@ -371,7 +374,11 @@ impl WinState {
         StatusLine {
             project: pane.seen.project.name(),
             path: pane.seen.cwd.as_ref().map_or(String::new(), |cwd| short_path(cwd, home.as_deref())),
-            agents: self.lang.agents(count(State::Working), count(State::Done)),
+            agents: self.lang.agents(
+                count(State::Working),
+                count(State::Failed),
+                count(State::Done),
+            ),
             waiting: note,
             update: self.corner.as_ref().and_then(|corner| corner.pill(self.lang)),
             input: match (&self.renaming, &self.search) {

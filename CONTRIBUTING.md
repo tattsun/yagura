@@ -166,10 +166,16 @@ macOS; [the README](README.md#keys) has the others.
     is an answer, also after you have looked. A click on the card goes there. With the
     tabs at the top, so does one on the name in the line at the bottom.
   - Let it finish while you look at another tab: a green ✓ and one notification, but
-    no card. The ✓ goes away when you look at the tab. The same if you quit it.
+    no card. The ✓ goes away when you look at the tab.
   - No ✓ if you watch it finish, if you only start it, or if you type half a request
     and go to another tab. Nor if you make the window larger and smaller for a while.
-  - ⌘J goes to the next tab that waits or is done.
+  - ⌘J goes to the next tab that waits, has failed or is done.
+  - All that with an agent that reports what it does (Claude Code or Codex), and with
+    one that does not. If the first fails, there is a red ✗ instead of the ✓.
+- **Reports** ([OSC 7501](README.md#programs-that-say-what-they-are-doing)): the script
+  in the README, with a wrong path as well. Kill a program that has said
+  `state=working`: the ring goes away. `cat` a file full of reports: a card at most, and
+  one notification.
 - **Updates**: with a pre-release, as described [below](#releases), since only a
   release that is signed can be replaced. Install the last release that has a higher
   one, look at the line at the bottom, and answer with the mouse and with Ctrl+B `u`.

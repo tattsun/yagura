@@ -26,18 +26,22 @@ you, and which one is done.
     working for, and the last thing it said it is doing
   - amber ● — it asks something, and cannot go on without your answer
   - green ✓ — it has finished or exited, and you have not looked yet
+  - red ✗ — it says that it has failed, and you have not looked yet
   - a small grey dot — it is at its prompt, and there is nothing new to see
 
   A card above the tabs shows who is waiting, for how long and what for, until there
   is an answer. Click on it to go there. If the tabs are at the top, the line at the
   bottom has the name.
 
-  When an agent you are not looking at asks something or finishes, you get a
+  When an agent you are not looking at asks something, finishes or fails, you get a
   notification (macOS and Windows).
 
-  yagura goes by what an agent writes. One that has stopped writing asks something if
-  yagura can read a question with its answers from the screen, and has finished if
-  not. So a question in a form that yagura does not know shows up as a ✓.
+  Claude Code (from 2.1.295, but [not on Windows](#known-limits)) and Codex (from 0.164)
+  tell yagura what they are doing, and so can [any other
+  program](#programs-that-say-what-they-are-doing). With all the others, yagura goes by
+  what they write. An agent that has stopped writing asks something if yagura can read a
+  question with its answers from the screen, and has finished if not. So a question in a
+  form that yagura does not know shows up as a ✓, and so does a failure.
 - **Panes.** Split a tab side by side or stacked, and split the panes again.
 - **[The keys of tmux](#keys-of-tmux)** for tabs and panes, next to keys of its own.
 - **On Windows, WSL and native shells together.** One tab can run Ubuntu, the
@@ -334,6 +338,30 @@ lines you have scrolled up, and how many there are.
 You can select with the mouse as well, and use the prefix, for example to go to
 another pane and come back.
 
+## Programs that say what they are doing
+
+yagura understands the [Program Status
+Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501, revision
+0.4). Whatever runs in a tab can use it, on another computer over SSH too, and gets the
+same marks, card and notifications as an agent. For example a script:
+
+```sh
+status() { printf '\033]7501;state=%s:msg=%s\007' "$1" "$(printf %s "$2" | base64 | tr -d '\n')"; }
+
+status working "Copying the photos"
+rsync -a ~/Photos backup:/photos && status done "Copied" || status error "rsync failed"
+```
+
+- The states are `working`, `blocked` (it waits for you), `done`, `error`, `idle`, and
+  `clear`, which takes back what was said before.
+- As long as a program reports, yagura does not guess what it is doing.
+- A program can have several parts, each with an `id`. If one is `blocked`, that is what
+  the tab shows. Otherwise it is at work until every part has stopped.
+- When the program ends, it is no longer working or waiting, whether it has said so or
+  not. That it has finished or failed stays until you look.
+- The message is shown on the card if the program waits, and below the tab while it
+  works. yagura shows no progress in percent.
+
 ## Known limits
 
 - One window. Tabs are not restored after a restart.
@@ -354,6 +382,10 @@ another pane and come back.
   - In PowerShell and cmd, yagura has to guess which program is in the
     foreground: it takes the one the shell started last. One that keeps running
     in the background can be mistaken for it.
+  - Claude Code does not [say what it is doing](#programs-that-say-what-they-are-doing)
+    there, so yagura goes by what it writes. It first asks the terminal whether anybody
+    would understand, and ConPTY keeps the answer from it. Programs that do not ask,
+    like Codex and the script above, get through.
 
 ## When something goes wrong
 

@@ -126,6 +126,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if fract(around - in.form.w + 0.125) > 0.25 {
             opacity *= 0.32;
         }
+    } else if kind == 5.0 {
+        // A cross, with the same pen as the check mark.
+        let unit = in.half.x / 6.5;
+        let p = abs(in.at / unit);
+        outside = (from_line(p, vec2(0.0), vec2(3.7)) - 1.0) * unit;
     } else {
         outside = from_box(in.at, in.half, radius);
     }

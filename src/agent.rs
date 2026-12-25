@@ -29,6 +29,9 @@ pub enum State {
     Working,
     /// It has finished, or ended, and the user has not looked since.
     Done,
+    /// It has failed and stopped, and the user has not looked since. Only what says
+    /// so itself (see `status`) is known to have failed.
+    Failed,
     /// It cannot go on without an answer.
     NeedsInput,
 }

@@ -75,9 +75,10 @@ pub struct Theme {
     pub amber: Rgb,
     pub amber_ink: Rgb,
     pub amber_soft_ink: Rgb,
-    /// The marks of waiting and done, on any of the backgrounds.
+    /// The marks of waiting, done and failed, on any of the backgrounds.
     pub waiting: Rgb,
     pub done: Rgb,
+    pub failed: Rgb,
     pub mistake: Rgb,
     /// How opaque a color over the terminals is. Light adds up on a dark
     /// background, and hardly shows on a light one.
@@ -113,6 +114,7 @@ impl Theme {
             amber_soft_ink: [0x5a, 0x3a, 0x08],
             waiting: readable(if dark { AMBER } else { DEEP_AMBER }, &behind, MARK),
             done: readable(palette.ansi[2], &behind, MARK),
+            failed: readable(palette.ansi[1], &behind, MARK),
             mistake: readable(palette.ansi[1], &behind, TEXT),
             veil,
             projects: PROJECTS.map(|(on_dark, on_light)| {
@@ -232,7 +234,7 @@ mod tests {
                 for color in [t.text, t.soft_text, t.mistake] {
                     assert!(contrast(color, on) >= TEXT, "{color:?} on {on:?}");
                 }
-                for mark in [t.waiting, t.done] {
+                for mark in [t.waiting, t.done, t.failed] {
                     assert!(contrast(mark, on) >= MARK, "{mark:?} on {on:?}");
                 }
             }
