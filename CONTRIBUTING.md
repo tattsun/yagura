@@ -76,12 +76,13 @@ something for one of them, please say in the pull request what you tried there, 
 what you could not.
 
 On Windows, CI also installs yagura and updates it, with
-[`windows/test-installer.ps1`](windows/test-installer.ps1). On Linux, it installs the
-packages in containers, starts yagura and removes it, with
-[`linux/test-packages.sh`](linux/test-packages.sh).
+[`windows/test-installer.ps1`](windows/test-installer.ps1).
 
 The tests of updates need `curl` in its usual place, and talk to a server of their own
 on this computer. Only `Test with a published release` in CI goes to GitHub.
+
+On Linux, CI installs the packages in containers, starts yagura and removes it again,
+with [`linux/test-packages.sh`](linux/test-packages.sh).
 
 The signatures in `tests/update` are made by `make.sh` there, with keys that it
 throws away. No private key is ever committed, not even one for tests.
