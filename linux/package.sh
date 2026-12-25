@@ -65,7 +65,8 @@ install -D target/release/yagura "$program"
 strip "$program"
 install -Dm644 linux/yagura.desktop "$prefix/share/applications/yagura.desktop"
 for size in 16 32 48 64 128 256 512; do
-    install -Dm644 "assets/icon-$size.png" "$prefix/share/icons/hicolor/${size}x$size/apps/yagura.png"
+    install -Dm644 "assets/icon-$size.png" \
+        "$prefix/share/icons/hicolor/${size}x$size/apps/yagura.png"
 done
 install -Dm644 -t "$prefix/share/doc/yagura" LICENSE THIRD-PARTY-LICENSES.txt
 

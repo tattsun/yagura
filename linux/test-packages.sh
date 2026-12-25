@@ -81,8 +81,9 @@ starts() { # program, what it draws with
     sleep 3
     kill $yagura || return 1
     wait $yagura || true
-    cat $state/yagura.log
-    [ -s $home/shell ] && grep -q " GPU: .*($2)" $state/yagura.log && ! grep -q panic $state/yagura.log
+    local log=$state/yagura.log
+    cat $log
+    [ -s $home/shell ] && grep -q " GPU: .*($2)" $log && ! grep -q panic $log
 }
 
 # What yagura itself writes down for a user stays, as on other systems.
