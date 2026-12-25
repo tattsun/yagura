@@ -87,7 +87,7 @@ tar -xzf yagura-linux-x86_64.tar.gz -C ~/.local --strip-components=1
 
 - If `~/.local/bin` is new, log out and in again, so that your desktop looks there.
 - It needs what a desktop usually has: the libraries of X11 (with Xcursor and Xi) or
-  Wayland, xkbcommon, and Vulkan or EGL with a driver, and at least one font.
+  Wayland, xkbcommon, and Vulkan or EGL with a driver, and a monospaced font.
 - To uninstall it:
 
   ```sh
@@ -98,14 +98,9 @@ tar -xzf yagura-linux-x86_64.tar.gz -C ~/.local --strip-components=1
 
 Uninstalling keeps your settings.
 
-You will probably want to set a font: yagura looks for one that is named
-`monospace`, and if there is none, the characters do not line up. The `.deb` brings
-the one below. In `~/.config/yagura/yagura.toml`:
-
-```toml
-[font]
-family = "DejaVu Sans Mono"
-```
+yagura takes a monospaced font that is installed. The `.deb` brings DejaVu Sans Mono.
+[The log](#when-something-goes-wrong) says which one it is, and the
+[`family`](docs/configuration.md#font) setting changes it.
 
 ### Updates
 
@@ -345,9 +340,9 @@ another pane and come back.
 
 ## When something goes wrong
 
-The log has the graphics card in use, the settings file that was read and mistakes
-in it, drawing errors, shells that did not start, updates that failed or that yagura
-cannot install, and crashes:
+The log has the graphics card in use, on Linux the font too, the settings file that was
+read and mistakes in it, drawing errors, shells that did not start, updates that failed
+or that yagura cannot install, and crashes:
 
 | | |
 |---|---|

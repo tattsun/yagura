@@ -1,6 +1,10 @@
 //! Puts everything on the screen: rectangles and other plain shapes via a small
 //! wgpu pipeline, text via `text`.
 
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+mod monospace;
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::pin::pin;
@@ -696,13 +700,24 @@ impl Gfx {
     /// Apply a font change: recompute cell metrics and drop shaped caches.
     pub fn set_font(&mut self, family: &str, font_pt: f32, scale: f32) {
         let texts = &mut self.texts;
-        texts.family = family.to_string();
+        #[cfg(any(windows, target_os = "macos"))]
+        let family = family.to_string();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let family = {
+            let other = monospace::instead_of(family, &mut texts.system);
+            let family = other.unwrap_or_else(|| family.to_string());
+            if family != texts.family {
+                diag::log(format!("font: {}", monospace::describe(&family, &mut texts.system)));
+            }
+            family
+        };
+        texts.family = family;
         let font_px = (font_pt * scale).round();
         texts.lines.font_px = font_px;
         texts.lines.forget();
         self.scale = scale;
         self.cell_h = (font_px * 1.35).round();
-        self.cell_w = measure_cell_w(&mut texts.system, family, font_px, self.cell_h);
+        self.cell_w = measure_cell_w(&mut texts.system, &texts.family, font_px, self.cell_h);
         self.cell_buffers.clear();
     }
 

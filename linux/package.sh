@@ -44,7 +44,8 @@ depends="
 recommends="
     libvulkan.so.1          libvulkan1"
 # What they need in turn does not follow from that: drivers, which also draw where there
-# is no graphics card. And yagura does not start if the system has no font at all.
+# is no graphics card. And yagura does not start if the system has no font at all. In
+# this package, there is a monospaced one.
 depends_too="libgl1-mesa-dri, fonts-dejavu-core"
 recommends_too="mesa-vulkan-drivers | vulkan-icd"
 
