@@ -72,7 +72,9 @@ if grep -aoE "($HOME|$PWD|$cargo_home|$sysroot)/[[:alnum:]_./-]*" "$program" >&2
     exit 1
 fi
 
-grep -aoE 'lib[A-Za-z0-9_+-]+\.so\.[0-9]+' "$program" | sort -u > "$tmp/found"
+# On arm64, the name of Xinerama's library is left over from x11-dl. Nothing opens it.
+grep -aoE 'lib[A-Za-z0-9_+-]+\.so\.[0-9]+' "$program" | grep -vx 'libXinerama.so.1' |
+    sort -u > "$tmp/found"
 readelf -d "$program" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort > "$tmp/linked"
 echo "$depends$recommends" | awk 'NF { print $1 }' | sort > "$tmp/listed"
 if ! comm -23 "$tmp/found" "$tmp/linked" | diff "$tmp/listed" - >&2; then
