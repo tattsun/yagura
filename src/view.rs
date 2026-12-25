@@ -29,10 +29,18 @@ use crate::title;
 /// in it has more than 80 columns and 30 rows.
 pub const WINDOW: (f64, f64) = (1240.0, 760.0);
 
-/// How wide the sidebar is when nobody has said, in characters, and the least and
-/// the most it can be.
-const SIDEBAR: f32 = 36.0;
+/// How wide the sidebar is when nobody has said, in characters, in a small window and
+/// in a large one, and the least and the most it can be.
+const SIDEBAR: (f32, f32) = (27.0, 36.0);
 const SIDEBAR_RANGE: (f32, f32) = (10.0, 60.0);
+
+/// The first of these.
+fn usual_sidebar_w(window: f32, m: &Metrics) -> f32 {
+    let (small, large) = SIDEBAR;
+    let characters = small + (large - small) * m.air.x;
+    // In a narrow window the terminal needs the room more.
+    (m.cell.0 * characters).min(window * 0.33).max(m.cell.0 * large / 2.0)
+}
 
 /// How the window is divided.
 pub struct Areas {
@@ -64,11 +72,11 @@ impl Areas {
         let notice_h = Notice::height(notice, m);
         let notice = (notice > 0 && main.h >= notice_h + m.cell.1 * 7.0).then(|| {
             main.h -= notice_h;
-            Rect { y: main.y + main.h, h: notice_h, ..main }
+            Rect { x: left.round(), y: main.y + main.h, w: size.0 - left.round(), h: notice_h }
         });
         Self {
             window,
-            sidebar: sidebar.map(|w| Rect { w, h: status.y, ..window }),
+            sidebar: sidebar.map(|w| Rect { w: w.round(), h: status.y, ..window }),
             top: sidebar.is_none().then_some(Rect { h: top, ..window }),
             notice,
             status,
@@ -203,18 +211,16 @@ fn short_path(path: &Path, home: Option<&Path>) -> String {
 }
 
 impl WinState {
+    /// Not a whole number of pixels: see [`Metrics::exact_x`].
     pub fn sidebar_w(&self) -> f32 {
         let cell = self.gfx.cell_w;
         let wanted = self.sidebar_px.or_else(|| {
             let scale = self.gfx.scale();
             self.config.ui.sidebar_width.map(|w| w * scale)
         });
-        let wanted = wanted.unwrap_or_else(|| {
-            // In a narrow window the terminal needs the room more.
-            let window = self.gfx.size().0;
-            (cell * SIDEBAR).min(window * 0.33).max(cell * SIDEBAR / 2.0)
-        });
-        wanted.clamp(cell * SIDEBAR_RANGE.0, cell * SIDEBAR_RANGE.1).round()
+        let wanted = wanted
+            .unwrap_or_else(|| usual_sidebar_w(self.gfx.size().0, &self.gfx.metrics()));
+        wanted.clamp(cell * SIDEBAR_RANGE.0, cell * SIDEBAR_RANGE.1)
     }
 
     pub fn areas(&self) -> Areas {
@@ -664,18 +670,68 @@ impl Words {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::canvas::tests::metrics;
+    use crate::canvas::tests::{metrics, metrics_in};
+    use crate::pane::{Layout, SplitDir};
 
     #[test]
     fn a_new_window_has_room_for_a_terminal() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
-            let m = metrics(scale);
             let size = (WINDOW.0 as f32 * scale, WINDOW.1 as f32 * scale);
-            let main = Areas::of(size, Some(SIDEBAR * m.cell.0), 0, &m).main;
+            let m = metrics_in(size, scale);
+            let main = Areas::of(size, Some(usual_sidebar_w(size.0, &m)), 0, &m).main;
             let frames = Frames::of(main, &m);
             let text = frames.text(frames.layout(main));
             assert!(text.w / m.cell.0 >= 86.0, "{} at {scale}", text.w / m.cell.0);
             assert!(text.h / m.cell.1 >= 32.0, "{} at {scale}", text.h / m.cell.1);
+        }
+    }
+
+    /// The columns and rows of a terminal, in a window that the user makes larger bit
+    /// by bit: a program should not break its lines anew any more often than it has to.
+    #[test]
+    fn a_larger_window_never_has_less_of_anything() {
+        let panes = |dir: SplitDir, count: u64| {
+            let mut layout = Layout::Leaf(1);
+            for id in 1..count {
+                layout.split(id, id + 1, dir);
+            }
+            layout
+        };
+        // The size of the sidebar, and of each terminal in characters.
+        let sizes = |layout: &Layout, size: (f32, f32), scale: f32, on: bool| {
+            let m = metrics_in(size, scale);
+            let sidebar = on.then(|| usual_sidebar_w(size.0, &m));
+            let main = Areas::of(size, sidebar, 0, &m).main;
+            let frames = Frames::of(main, &m);
+            let texts = layout.pane_rects(frames.layout(main)).0.into_iter().map(|(_, part)| {
+                let text = frames.text(part);
+                ((text.w / m.cell.0) as usize, (text.h / m.cell.1) as usize)
+            });
+            (sidebar.unwrap_or(0.0), texts.collect::<Vec<_>>())
+        };
+        for (scale, on) in [(1.0, true), (1.25, true), (1.5, true), (2.0, true), (1.0, false)] {
+            for count in 1..=4 {
+                let layout = panes(SplitDir::SideBySide, count);
+                let mut last = sizes(&layout, (700.0 * scale, 800.0 * scale), scale, on);
+                for w in (700.0 * scale) as usize..(2600.0 * scale) as usize {
+                    let now = sizes(&layout, (w as f32, 800.0 * scale), scale, on);
+                    let pairs = now.1.iter().zip(&last.1);
+                    let grown = now.0 >= last.0 && pairs.clone().all(|(now, last)| now.0 >= last.0);
+                    assert!(grown, "{w} at {scale}: {now:?} after {last:?}");
+                    last = now;
+                }
+                let layout = panes(SplitDir::Stacked, count);
+                let width = 1700.0 * scale;
+                let mut last = sizes(&layout, (width, 700.0 * scale), scale, on);
+                for h in (700.0 * scale) as usize..(1500.0 * scale) as usize {
+                    let now = sizes(&layout, (width, h as f32), scale, on);
+                    for (now, last) in now.1.iter().zip(&last.1) {
+                        assert!(now.1 >= last.1, "{h} at {scale}: {now:?} after {last:?}");
+                        assert_eq!(now.0, last.0, "a higher window breaks no lines");
+                    }
+                    last = now;
+                }
+            }
         }
     }
 
