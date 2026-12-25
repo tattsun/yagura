@@ -7,7 +7,8 @@ name: CI
 # macOS and Windows. --all-targets covers the program and the tests (--tests would
 # leave out the program itself). `system` runs the tests on macOS and Windows too:
 # checking the signature of an update, and replacing a program that runs, are up to
-# the system there.
+# the system there. `linux` makes the packages for Linux as release.yml does, and
+# installs them on the oldest and the newest systems they are for.
 
 on:
   pull_request:
@@ -85,3 +86,33 @@ jobs:
         if: ${{ runner.os == 'Windows' }}
         shell: pwsh
         run: ./windows/test-installer.ps1
+
+  linux:
+    name: linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # As in release.yml.
+        include:
+          - arch: x86_64
+            os: ubuntu-22.04
+          - arch: arm64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: ./scripts/ci-install-rust.sh
+
+      - name: Build and pack
+        run: ./linux/package.sh dist
+
+      - name: Test the packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qqy desktop-file-utils x11-utils xvfb
+          ./linux/test-packages.sh dist debian:12 debian:13 ubuntu:22.04 ubuntu:26.04

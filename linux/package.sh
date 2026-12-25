@@ -51,7 +51,8 @@ trap 'rm -rf "$tmp"' EXIT
 umask 022
 
 # Without the folders of whoever builds it, which would be in the messages of panics.
-sysroot=$(${cargo%cargo}rustc --print sysroot)
+rustc="${cargo%cargo}rustc"
+sysroot=$($rustc --print sysroot)
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 RUSTFLAGS="--remap-path-prefix=$PWD=/yagura --remap-path-prefix=$cargo_home=/cargo \
     --remap-path-prefix=$sysroot=/rust" $cargo build --release --locked
