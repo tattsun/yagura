@@ -159,11 +159,9 @@ try {
 
     # In CI, this script runs as an administrator. Most people are not.
     $theirs = "$work\theirs"
-    New-Item -ItemType Directory "$theirs\temp" | Out-Null
+    New-Item -ItemType Directory $theirs | Out-Null
     Copy-Item $setup, $test $theirs
     @"
-    set TEMP=%~dp0temp
-    set TMP=%~dp0temp
     start "" /wait "%~dp0yagura-windows-setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /SP- /CURRENTUSER "/DIR=%~dp0app" "/LOG=%~dp0theirs.log"
     echo Setup has ended with %ERRORLEVEL%
     copy "%~dp0$(Split-Path -Leaf $test)" "%~dp0app\test.exe"
@@ -172,9 +170,15 @@ try {
     $password = ConvertTo-SecureString "$(New-Guid)aA1!" -AsPlainText -Force
     New-LocalUser $user -Password $password | Out-Null
     icacls $theirs /grant "${user}:(OI)(CI)M" | Out-Null
-    $process = Start-Process cmd.exe -ArgumentList '/c', "$theirs\ask.cmd > $theirs\ask.log 2>&1" `
-        -Credential ([PSCredential]::new("$env:COMPUTERNAME\$user", $password)) `
-        -LoadUserProfile -WorkingDirectory $theirs -PassThru
+    # Not with Start-Process: it hands over the environment of this script, and with that
+    # the folders of the wrong user. Like this, Windows makes a new one.
+    $start = [Diagnostics.ProcessStartInfo]::new('cmd.exe', "/c $theirs\ask.cmd > $theirs\ask.log 2>&1")
+    $start.UserName = $user
+    $start.Domain = $env:COMPUTERNAME
+    $start.Password = $password
+    $start.LoadUserProfile = $true
+    $start.WorkingDirectory = $theirs
+    $process = [Diagnostics.Process]::Start($start)
     if (-not $process.WaitForExit(90000)) { $process.Kill($true) }
     Get-Content "$theirs\ask.log" | Tee-Object -Variable lines
     Check 'for anybody else, yagura does it' ([bool] ($lines -match 'ok\. 1 passed'))
