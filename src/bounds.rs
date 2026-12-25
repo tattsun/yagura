@@ -73,7 +73,7 @@ impl Bounds {
         Self { size, frame: (0.0, 0.0), at: None, fills: None }
     }
 
-    /// Where a window opens that was here the last time.
+    /// Where a window opens that was here the last time, or that opens for the first time.
     pub fn for_screens(self, event_loop: &ActiveEventLoop) -> Self {
         self.on(&screens(event_loop), UNSEEN)
     }
@@ -141,7 +141,7 @@ impl Bounds {
     }
 
     /// Has a new window open here. It is not without a frame from the start, see
-    /// [`Self::fill`].
+    /// [`Self::settle`].
     pub fn apply(&self, attributes: WindowAttributes) -> WindowAttributes {
         let attributes = attributes
             .with_inner_size(LogicalSize::new(self.size.0, self.size.1))
@@ -155,9 +155,20 @@ impl Bounds {
         }
     }
 
-    /// To be called with the window that has opened. If it had no frame from the start, it
-    /// would not know what to go back to.
-    pub fn fill(&self, window: &Window) {
+    /// To be called with the window that has opened.
+    pub fn settle(&self, window: &Window, event_loop: &ActiveEventLoop) {
+        // Windows puts one a bit below the last one, even if it does not fit there.
+        if cfg!(windows)
+            && self.at.is_none()
+            && let Some((now, _)) = Self::of(window)
+        {
+            let inside = now.for_screens(event_loop);
+            if let Some((x, y)) = inside.at.filter(|_| inside != now) {
+                window.set_outer_position(PhysicalPosition::new(x as i32, y as i32));
+                let _ = window.request_inner_size(LogicalSize::new(inside.size.0, inside.size.1));
+            }
+        }
+        // If it had no frame from the start, it would not know what to go back to.
         if self.fills == Some(Fills::Fullscreen) {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
