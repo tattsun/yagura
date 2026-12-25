@@ -27,12 +27,19 @@ mod project_colors;
 mod shell;
 mod shortcuts;
 mod sidebar;
+// Nothing uses this one and `update` yet.
+#[cfg(any(windows, target_os = "macos", test))]
+#[allow(dead_code)]
+mod signature;
 mod term;
 mod text;
 mod theme;
 mod title;
 mod toast;
 mod toml;
+#[cfg(any(windows, target_os = "macos", test))]
+#[allow(dead_code)]
+mod update;
 mod view;
 // Compiled into unix test builds too, so the sidecar protocol and command
 // line parsing tests run in CI.

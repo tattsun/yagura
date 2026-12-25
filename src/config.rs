@@ -653,7 +653,9 @@ mod tests {
 
     #[test]
     fn a_missing_file_means_the_defaults_and_an_unreadable_one_is_an_error() {
-        let dir = std::env::temp_dir();
+        // Without the `\` at the end that Windows puts there: with it, a directory is
+        // "not found" as a file.
+        let dir: PathBuf = std::env::temp_dir().components().collect();
         let loaded = Config::load(&dir.join("yagura-no-such-dir").join("yagura.toml")).unwrap();
         assert_eq!(format!("{:?}", loaded.config.unwrap()), format!("{:?}", Config::default()));
         assert!(loaded.problems.is_empty());

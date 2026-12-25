@@ -38,10 +38,11 @@ features = ["vulkan", "gles"]
 
 [target.'cfg(windows)'.dependencies]
 # Native Windows shells: process tree, PEB reads and the WSL-installed probe;
-# and where programs and DLLs are loaded from.
+# where programs and DLLs are loaded from; and signatures of updates.
 windows-sys = { version = "0.61", features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
+    "Win32_Security_Cryptography",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
