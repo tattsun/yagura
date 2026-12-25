@@ -174,6 +174,7 @@ pub enum Kind {
     Glow = 3,
     /// A ring with one part brighter, which turns.
     Ring = 4,
+    Cross = 5,
 }
 
 #[derive(Default)]
@@ -433,6 +434,11 @@ impl<'a> Canvas<'a> {
     pub fn check(&mut self, x: f32, y: f32, color: Rgb) {
         let size = self.px(13.0);
         self.mark(x, y, size, color, Kind::Check, [0.0; 3]);
+    }
+
+    pub fn cross(&mut self, x: f32, y: f32, color: Rgb) {
+        let size = self.px(13.0);
+        self.mark(x, y, size, color, Kind::Cross, [0.0; 3]);
     }
 
     pub fn ring(&mut self, x: f32, y: f32, color: Rgb) {

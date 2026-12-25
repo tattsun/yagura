@@ -9,6 +9,7 @@
 
 use crate::agent::State;
 use crate::canvas::{Air, Canvas, Font, Hit, MARK, Metrics, TabsAt};
+use crate::chrome::wrap;
 use crate::lang::Lang;
 use crate::pane::Rect;
 use crate::theme::{Theme, Tint, mix};
@@ -24,7 +25,7 @@ pub struct Waiting {
     /// "waiting 2 min", and the same as "2m". That is empty at first.
     pub since: String,
     pub short_since: String,
-    /// What it asks, in lines.
+    /// What it asks, in up to two lines. One alone may take the room of both.
     pub question: Vec<String>,
 }
 
@@ -220,7 +221,7 @@ impl Sidebar {
         let columns = Columns::of(area.w, c, tabs);
         let footer_h = footer_h(area, c);
         let room = area.h - footer_h;
-        let card = Card::for_room(self, room * 0.5, c);
+        let card = Card::for_room(self, room * 0.5, area.w - 2.0 * columns.outer, c);
         let (above, below) = around_card(&c.m);
         let list_top = card.as_ref().map_or(c.px(4.0), |card| above + card.h + below);
         let list = Rect { y: area.y + list_top, h: (room - list_top).max(0.0), ..area };
@@ -484,13 +485,14 @@ pub fn draw_state(
         State::Working => c.ring(x, middle, ink.unwrap_or(tint.color)),
         State::NeedsInput => c.dot(x, middle, ink.unwrap_or(theme.waiting)),
         State::Done => c.check(x, middle, ink.unwrap_or(theme.done)),
+        State::Failed => c.cross(x, middle, ink.unwrap_or(theme.failed)),
     }
 }
 
 /// How much the card shows.
 struct Card {
     /// The lines of the question. None: there is one line for everything.
-    question: Option<usize>,
+    question: Option<Vec<String>>,
     /// How many other agents get a line.
     others: usize,
     /// Whether there is a line for those that do not.
@@ -505,21 +507,38 @@ const QUESTION_LINE: f32 = 18.0;
 
 impl Card {
     /// The largest one that is no higher than `room`. None if nobody waits.
-    fn for_room(view: &Sidebar, room: f32, c: &Canvas) -> Option<Self> {
-        let asked = view.waiting.first()?.question.len().min(2);
+    fn for_room(view: &Sidebar, room: f32, width: f32, c: &mut Canvas) -> Option<Self> {
+        let question = &view.waiting.first()?.question;
+        let first = &question[..question.len().min(1)];
+        let asked = match question.as_slice() {
+            [line] => {
+                let inner = width - 2.0 * Self::padding(width, &c.m);
+                let start = wrap(line, Font::SMALL, inner, c).swap_remove(0);
+                let rest = line[start.len()..].trim_start().to_string();
+                [start, rest].into_iter().filter(|line| !line.is_empty()).collect()
+            }
+            lines => lines.to_vec(),
+        };
         let others = view.waiting.len() - 1;
         let few = if others <= 3 { others } else { 2 };
-        let all = [(Some(asked), few), (Some(asked), 0), (Some(asked.min(1)), 0), (Some(0), 0)]
+        let all = [(&*asked, few), (&*asked, 0), (first, 0), (&[], 0)]
             .into_iter()
+            .map(|(lines, shown)| (Some(lines.to_vec()), shown))
             .chain([(None, 0)])
             .map(|(question, shown)| {
                 let more = question.is_some() && shown < others;
-                let h = Self::height(question, shown + usize::from(more), &c.m);
+                let lines = question.as_ref().map(Vec::len);
+                let h = Self::height(lines, shown + usize::from(more), &c.m);
                 Self { question, others: shown, more, h }
             });
         let mut all = all.collect::<Vec<_>>();
         let fits = all.iter().position(|card| card.h <= room).unwrap_or(all.len() - 1);
         Some(all.swap_remove(fits))
+    }
+
+    /// On the left and on the right of the text.
+    fn padding(width: f32, m: &Metrics) -> f32 {
+        m.airy_x(10.0, 14.0).min(width * 0.08).round()
     }
 
     /// Above and below the text, and between the name and the question.
@@ -549,7 +568,7 @@ impl Card {
         c.glow(card, theme.amber, if theme.dark { 0.1 } else { 0.35 }, c.px(38.0));
         c.round(card, theme.amber, c.px(RADIUS));
         c.click(card, Hit::Waiting { tab: first.tab, pane: first.pane });
-        let padding = c.m.airy_x(10.0, 14.0).min(card.w * 0.08).round();
+        let padding = Self::padding(card.w, &c.m);
         let (left, right) = (card.x + padding, card.x + card.w - padding);
         let inner = right - left;
         // A text at the right end if there is room for it next to one of at least
@@ -562,7 +581,7 @@ impl Card {
             c.text(text, Font::SMALL, color, right - w, middle, w + 1.0);
             inner - w - c.px(8.0)
         };
-        let Some(question) = self.question else {
+        let Some(question) = &self.question else {
             let middle = card.y + card.h / 2.0;
             let count = if others.is_empty() { String::new() } else { format!("+{}", others.len()) };
             let w = beside(&count, soft_ink, middle, c.px(40.0), c);
@@ -584,9 +603,9 @@ impl Card {
         middle += c.px(LINE + 1.0);
         c.text(&first.name, Font::LARGE, ink, left, middle, inner);
         let mut y = middle + c.px(LINE / 2.0);
-        if question > 0 {
+        if !question.is_empty() {
             y += gap;
-            for line in &first.question[..question] {
+            for line in question {
                 c.text(line, Font::SMALL, ink, left, y + c.px(QUESTION_LINE / 2.0), inner);
                 y += c.px(QUESTION_LINE);
             }
@@ -699,6 +718,7 @@ pub mod tests {
         for waiting in &mut long.waiting {
             waiting.name = "Name ".repeat(30);
             waiting.project = "プロジェクト".repeat(9);
+            waiting.question = vec!["approve Bash: 長い名前/".repeat(9)];
         }
         for view in [sidebar(1, 0), sidebar(6, 1), sidebar(12, 3), sidebar(40, 9), long] {
             for scale in [1.0, 1.5, 2.0] {
@@ -801,6 +821,23 @@ pub mod tests {
         assert_eq!(shown(400.0), (true, true, 0, true, false));
         assert_eq!(shown(300.0), (true, false, 0, true, false));
         assert_eq!(shown(120.0), (false, false, 0, false, false));
+    }
+
+    #[test]
+    fn a_long_question_gets_two_lines() {
+        let ask = "approve Bash: cargo test --locked && git commit --all";
+        let mut view = sidebar(6, 1);
+        view.waiting[0].question = vec![ask.into()];
+        let shown = |h: f32| {
+            let picture = draw(&view, 306.0, h, &mut Scroll::default());
+            let below_name = texts(&picture).into_iter().skip_while(|text| *text != "Split the settings");
+            below_name.skip(1).take(2).map(String::from).collect::<Vec<_>>()
+        };
+        let lines = shown(711.0);
+        assert!(lines[0].starts_with("approve Bash: cargo"), "{lines:?}");
+        assert!(ask.starts_with(&lines[0]) && ask.contains(lines[1].trim_end_matches('…')), "{lines:?}");
+        // With room for one, that has its beginning.
+        assert!(shown(300.0)[0].starts_with("approve Bash: cargo"));
     }
 
     /// While the user makes a window larger, everything in it only grows.

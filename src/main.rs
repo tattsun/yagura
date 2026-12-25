@@ -2,8 +2,9 @@
 //! other modules each say at their top what they are for.
 
 // GUI subsystem: no console window behind the app. eprintln diagnostics are
-// discarded on Windows release runs (attach a debugger or use unix builds).
-#![cfg_attr(windows, windows_subsystem = "windows")]
+// discarded on Windows release runs (attach a debugger or use unix builds). The
+// tests need a console, though: some of them run in a terminal of their own.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod agent;
 mod browser;
@@ -32,6 +33,8 @@ mod shell;
 mod shortcuts;
 mod sidebar;
 mod signature;
+mod status;
+mod tap;
 mod term;
 mod text;
 mod theme;
@@ -100,6 +103,7 @@ use prefix::{Action, Prefix, Press};
 use project_colors::ProjectColors;
 use shell::Profile;
 use shortcuts::{Os, Shortcut};
+use status::{Says, Word};
 use term::{CursorDamper, EventProxy, MouseRequest, TabId, TermSession};
 use theme::{Theme, Tint};
 use title::OscTitle;
@@ -310,6 +314,13 @@ struct Seen {
 /// How long an agent takes at most until it shows that it works on what it was asked for.
 const STARTS_WITHIN: Duration = Duration::from_secs(3);
 
+/// How long a program that has caused a notification has to wait for the next one, if
+/// the user does not look in the meantime. It can change its state as fast as it likes.
+const TOLD_AGAIN: Duration = Duration::from_secs(5);
+
+/// How long a shell has to be at its prompt until whatever ran in it is known to be over.
+const AT_PROMPT: Duration = Duration::from_millis(500);
+
 /// How long a shell has to be in another project before it counts. A script, or
 /// `cd` there and back, must not have a tab jump around in the list.
 const ARRIVED: Duration = Duration::from_millis(1500);
@@ -398,6 +409,14 @@ struct Pane {
     /// When the user last sent the agent something. It gets some time to begin
     /// with what it was asked for.
     sent_at: Option<Instant>,
+    /// What the program says about all this itself, if it does.
+    word: Option<Word>,
+    /// When the user last got a notification, and has not looked since.
+    told_at: Option<Instant>,
+    /// The agent that was here the last time, and when that was.
+    ran: Option<(String, Instant)>,
+    /// Since when there has been nothing but a shell at its prompt.
+    bare_since: Option<Instant>,
     seen: Seen,
     /// Shell profile this pane was started with, so splits and cwd
     /// inheritance stay within the same kind of shell.
@@ -434,6 +453,10 @@ impl Pane {
             busy: false,
             read_at: None,
             sent_at: None,
+            word: None,
+            told_at: None,
+            ran: None,
+            bare_since: None,
             seen,
             cursor: CursorDamper::default(),
             mouse: MouseRequest::default(),
@@ -451,6 +474,9 @@ impl Pane {
             self.seen.color = self.seen.project.color(colors, is_repository);
         }
         self.seen.runs(program, || procinfo::name_of(pid));
+        if self.seen.program.is_some() {
+            self.bare_since = None;
+        }
     }
 
     /// What the agent is up to.
@@ -484,8 +510,10 @@ impl Pane {
     /// Find out what the agent is up to now. Returns whether the user should get
     /// a notification of it.
     fn follow_agent(&mut self, agents: &[String], quiet: Duration, seen: bool) -> bool {
-        let runs = procinfo::agent_of(self.session.foreground_pid(), agents).is_some();
+        let agent = procinfo::agent_of(self.session.foreground_pid(), agents);
+        let runs = agent.is_some();
         let now = Instant::now();
+        self.listen(agent, seen, now);
         let before = self.state();
         if runs {
             if before == State::Idle {
@@ -494,19 +522,29 @@ impl Pane {
                 self.read_at = None;
             }
             self.read_agent();
+        } else {
+            self.activity.clear();
+            self.asks = None;
         }
         let sent = self.sent_at.is_some_and(|at| now.duration_since(at) < STARTS_WITHIN);
         let output = self.output.facts(now, quiet, self.busy);
         // Something may go on turning or blinking next to a dialog.
         let stays = |since: Instant| self.question.dialog && now.duration_since(since) >= quiet;
         let asks = self.asks.is_some_and(|since| !output.writes || stays(since));
-        let news = self.agent.update(&Facts { runs, sent, asks, seen, ..output });
+        let says = self.word.as_ref().map(|word| word.says);
+        self.told_at = self.told_at.filter(|_| !seen);
+        let enough = self.told_at.is_some_and(|at| now.duration_since(at) < TOLD_AGAIN);
+        let facts = Facts { runs, sent, asks, seen, says, enough, ..output };
+        let news = self.agent.update(&facts);
+        if news {
+            self.told_at = Some(now);
+        }
         let state = self.state();
         if state != before {
             // Without being asked for anything, it had only paused.
             if state != State::Working {
                 self.since = now;
-            } else if before != State::Done || sent {
+            } else if !matches!(before, State::Done | State::Failed) || sent {
                 self.working_since = now;
             }
             self.looked_at = false;
@@ -519,6 +557,41 @@ impl Pane {
         news
     }
 
+    /// Take in what the program here has said about itself.
+    fn listen(&mut self, agent: Option<String>, seen: bool, now: Instant) {
+        let mut records = self.session.records.lock().unwrap();
+        // An agent that has gone may not have said so. Another one in its place may
+        // already have reported something, but not before this one was last seen.
+        if let Some((_, at)) = self.ran.take_if(|(name, _)| agent.as_ref() != Some(name)) {
+            records.ended(if agent.is_some() { at } else { now });
+        }
+        if seen {
+            records.looked();
+        }
+        self.word = records.word();
+        self.ran = agent.map(|name| (name, now));
+    }
+
+    /// What the program is doing: in its own words, or else as its screen says.
+    fn activity(&self) -> &str {
+        match &self.word {
+            Some(word) if word.says == Says::Working && !word.text.is_empty() => &word.text,
+            _ => &self.activity,
+        }
+    }
+
+    /// What it needs the user for, in up to two lines.
+    fn asks_for(&self, lang: Lang) -> Vec<String> {
+        match &self.word {
+            Some(word) if !word.text.is_empty() => vec![word.text.clone()],
+            Some(Word { kind: Some(kind), .. }) if self.asks.is_none() => {
+                vec![lang.blocked(*kind).into()]
+            }
+            _ if self.asks.is_none() && self.word.is_some() => Vec::new(),
+            _ => self.question.lines.clone(),
+        }
+    }
+
     /// The terminal that is on the screen: the program's, or in copy mode the
     /// copy of it.
     fn shown(&self) -> &Screen {
@@ -529,6 +602,14 @@ impl Pane {
     /// before it is gone, along with any claim it had on the title or mouse.
     fn shell_seen(&mut self, at: Instant) {
         self.osc_title.shell_seen(at);
+        // It is also there for a moment between two commands. If one of its functions has
+        // reported that it works, that goes on.
+        if self.seen.program.is_none() {
+            let since = *self.bare_since.get_or_insert(at);
+            if let Some(until) = at.checked_sub(AT_PROMPT).filter(|until| *until >= since) {
+                self.session.records.lock().unwrap().ended(until);
+            }
+        }
         if self.mouse.orphaned(at) {
             self.session.release_mouse();
             diag::log(format!("pane {}: turned off mouse reporting its program left on", self.id));
@@ -1109,6 +1190,7 @@ impl WinState {
                     let title = tab.name.clone().unwrap_or_else(|| pane.display_title());
                     let text = match pane.state() {
                         State::NeedsInput => self.lang.waiting(&title),
+                        State::Failed => self.lang.failed(&title),
                         _ => self.lang.done(&title),
                     };
                     toast::send("yagura", &text);
@@ -1156,7 +1238,8 @@ impl WinState {
         const SETTLE: Duration = Duration::from_secs(1);
         let here = &self.tabs[self.active];
         // The user is there, but it was too early to look at the states again.
-        let noticed = |p: &Pane| p.state() == State::Done && here.shows(p.id);
+        let news = |p: &Pane| matches!(p.state(), State::Done | State::Failed);
+        let noticed = |p: &Pane| news(p) && here.shows(p.id);
         if self.focused && here.panes.iter().any(noticed) {
             return true;
         }
@@ -1164,6 +1247,7 @@ impl WinState {
         panes.any(|p| {
             matches!(p.state(), State::Resting | State::Working | State::NeedsInput)
                 || p.seen.elsewhere.is_some()
+                || p.agent.owed
                 || p.output.last().is_some_and(|at| at.elapsed() < SETTLE)
         }) || self.tabs.iter().any(|t| t.new_project().is_some())
     }
@@ -1172,7 +1256,7 @@ impl WinState {
     /// wakes yagura up for it, as `needs_ticks` does for the others.
     fn minute_due(&self) -> Option<Instant> {
         let done = self.tabs.iter().flat_map(|tab| &tab.panes).filter_map(|pane| {
-            (pane.state() == State::Done).then_some(pane.since)
+            matches!(pane.state(), State::Done | State::Failed).then_some(pane.since)
         });
         done.map(|since| since + Duration::from_secs(60 * (since.elapsed().as_secs() / 60 + 1))).min()
     }
@@ -3762,6 +3846,7 @@ mod tests {
             (State::NeedsInput, ["waiting", "needs", "入力待ち", "入力"]),
             (State::Working, ["working", "work", "作業中", "作業"]),
             (State::Done, ["done", "DONE", "完了", "完"]),
+            (State::Failed, ["failed", "error", "失敗", "失"]),
         ];
         for (state, queries) in states {
             for query in queries {

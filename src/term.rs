@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, Notify, WindowSize};
@@ -17,6 +17,8 @@ use winit::event_loop::EventLoopProxy;
 use crate::UserEvent;
 use crate::procinfo::Pid;
 use crate::shell::Profile;
+use crate::status::Records;
+use crate::tap::Tap;
 
 pub type TabId = u64;
 
@@ -56,6 +58,8 @@ impl Dimensions for GridSize {
 pub struct TermSession {
     pub term: Arc<FairMutex<Term<EventProxy>>>,
     pub listener: EventProxy,
+    /// What the programs in it say about themselves.
+    pub records: Arc<Mutex<Records>>,
     notifier: Notifier,
     /// PID of the spawned child (on macOS this is the `login` wrapper).
     #[cfg(unix)]
@@ -239,6 +243,8 @@ impl TermSession {
             }
         };
 
+        let records = Arc::new(Mutex::new(Records::default()));
+        let pty = Tap::new(pty, records.clone(), listener.clone());
         let event_loop = PtyEventLoop::new(term.clone(), listener.clone(), pty, false, false)?;
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
@@ -246,6 +252,7 @@ impl TermSession {
         Ok(Self {
             term,
             listener,
+            records,
             notifier,
             #[cfg(unix)]
             shell_pid,

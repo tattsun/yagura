@@ -1,5 +1,8 @@
-//! Whether an agent works, waits for the user or has finished, as far as that
-//! shows from outside: when it writes something, and what is on its screen.
+//! Whether an agent works, waits for the user or has finished.
+//!
+//! Some programs say so (see `status`), and then that is what counts. With all
+//! others it is what shows from outside: when they write something, and what is on
+//! their screen.
 //!
 //! An agent that asks something and one that has finished look the same at first:
 //! both go quiet, or nearly so. It counts as asking only if a question can be read
@@ -22,6 +25,7 @@
 use std::time::{Duration, Instant};
 
 use crate::agent::State;
+use crate::status::Says;
 
 /// How it is with a pane right now.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -40,6 +44,10 @@ pub struct Facts {
     pub asks: bool,
     /// The user has it in front of them.
     pub seen: bool,
+    /// What it says itself. Then all that shows of it does not matter.
+    pub says: Option<Says>,
+    /// The user has just got a notification about it.
+    pub enough: bool,
 }
 
 /// What yagura makes of the agent in a pane.
@@ -53,11 +61,13 @@ pub struct Lookout {
     /// What the user has been told of, by a notification or because they were
     /// looking, and has neither looked at since nor answered.
     told: Option<State>,
+    /// They still have to be told of the state.
+    pub owed: bool,
 }
 
 impl Default for Lookout {
     fn default() -> Self {
-        Self { state: State::Idle, in_work: false, fresh: true, told: None }
+        Self { state: State::Idle, in_work: false, fresh: true, told: None, owed: false }
     }
 }
 
@@ -70,45 +80,68 @@ impl Lookout {
         match self.state {
             State::Idle => self.fresh = true,
             State::Resting => {}
-            State::Working | State::NeedsInput | State::Done => self.fresh = false,
+            State::Working | State::NeedsInput | State::Done | State::Failed => self.fresh = false,
         }
         self.in_work = match self.state {
             State::Working => true,
             State::NeedsInput => self.in_work,
-            State::Idle | State::Resting | State::Done => false,
+            State::Idle | State::Resting | State::Done | State::Failed => false,
         };
         if now.sent {
             self.told = None;
         }
         if now.seen {
             self.told = (self.state == State::NeedsInput).then_some(self.state);
+            self.owed = false;
             return false;
         }
-        // One that only paused finishes twice, and says so once.
-        let news = self.state != before && self.state.calls() && self.told != Some(self.state);
+        if self.state != before {
+            // One that only paused finishes twice, and says so once.
+            self.owed = self.state.calls() && self.told != Some(self.state);
+        }
+        // One that says something else all the time does not get to say it all.
+        let news = self.owed && !now.enough;
         if news {
             self.told = Some(self.state);
+            self.owed = false;
         }
         news
     }
 
     fn next(&self, now: &Facts) -> State {
         use State::*;
+        if let Some(says) = now.says {
+            return match says {
+                Says::Idle => Resting,
+                Says::Working => Working,
+                Says::Blocked => NeedsInput,
+                Says::Done | Says::Error if now.seen => Resting,
+                Says::Done => Done,
+                Says::Error => Failed,
+            };
+        }
         if !now.runs {
             // What it did last, the user has seen already.
             let nothing_new = self.state == Resting && !self.fresh;
-            return if now.seen || nothing_new || self.state == Idle { Idle } else { Done };
+            return match self.state {
+                _ if now.seen || nothing_new => Idle,
+                Idle | Failed => self.state,
+                _ => Done,
+            };
         }
         let over = if now.seen { Resting } else { Done };
-        let at_rest = if self.state == Done { over } else { Resting };
+        let at_rest = match self.state {
+            Done | Failed if !now.seen => self.state,
+            _ => Resting,
+        };
         match self.state {
             // Until there is an answer, whatever else goes on.
             _ if now.asks => NeedsInput,
 
             // Drawing itself when it starts, or anew for a window of another
             // size, is no work.
-            Idle | Resting | Done if now.sent || now.works => Working,
-            Idle | Resting | Done => at_rest,
+            Idle | Resting | Done | Failed if now.sent || now.works => Working,
+            Idle | Resting | Done | Failed => at_rest,
 
             Working if now.sent || !now.quiet => Working,
             Working => over,
@@ -218,7 +251,18 @@ mod tests {
                 "quiet" => &mut facts.quiet,
                 "asks" => &mut facts.asks,
                 "seen" => &mut facts.seen,
-                _ => panic!("{word}?"),
+                "enough" => &mut facts.enough,
+                says => {
+                    facts.says = Some(match says {
+                        "idle" => Says::Idle,
+                        "working" => Says::Working,
+                        "done" => Says::Done,
+                        "blocked" => Says::Blocked,
+                        "error" => Says::Error,
+                        _ => panic!("{word}?"),
+                    });
+                    continue;
+                }
             } = true;
         }
         facts
@@ -229,7 +273,12 @@ mod tests {
     fn every_step() {
         // An agent that waits in the middle of its work, and one that asked before
         // it had any.
-        let after = |state, in_work| Lookout { state, in_work, fresh: false, told: None };
+        let after = |state, in_work| Lookout {
+            state,
+            in_work,
+            fresh: false,
+            ..Lookout::default()
+        };
         for (before, now, wanted) in [
             // No agent.
             (after(Idle, false), "", Idle),
@@ -281,6 +330,31 @@ mod tests {
             (after(Done, false), "runs asks", NeedsInput),
             (after(Done, false), "", Done),
             (after(Done, false), "seen", Idle),
+            // One that says what it does, whatever it looks like.
+            (after(Idle, false), "runs idle", Resting),
+            (after(Idle, false), "working", Working),
+            (after(Resting, false), "runs idle sent writes works", Resting),
+            (after(Resting, false), "runs working quiet", Working),
+            (after(Resting, false), "runs done", Done),
+            (after(Working, true), "runs working quiet", Working),
+            (after(Working, true), "runs working asks", Working),
+            (after(Working, true), "runs blocked writes", NeedsInput),
+            (after(Working, true), "runs done writes", Done),
+            (after(Working, true), "runs done seen", Resting),
+            (after(Working, true), "runs idle quiet", Resting),
+            (after(Working, true), "runs error", Failed),
+            (after(Working, true), "runs error seen", Resting),
+            (after(NeedsInput, true), "runs blocked sent writes seen", NeedsInput),
+            (after(NeedsInput, true), "runs working asks", Working),
+            (after(NeedsInput, true), "runs idle asks", Resting),
+            (after(Done, false), "done", Done),
+            // It has ended, and then nothing is left that it has said but a failure.
+            (after(Failed, false), "error", Failed),
+            (after(Failed, false), "", Failed),
+            (after(Failed, false), "seen", Idle),
+            (after(Failed, false), "runs quiet", Failed),
+            (after(Failed, false), "runs seen", Resting),
+            (after(Failed, false), "runs sent", Working),
         ] {
             let name = format!("{:?} and then {now:?}", before.state);
             let mut agent = before;
@@ -358,6 +432,34 @@ mod tests {
                 "says nothing until it ends",
                 &["runs seen", "runs quiet", ""],
                 "Resting Resting Done!",
+            ),
+            (
+                "says that it has finished, twice, and then that it has failed",
+                &["runs working seen", "runs done", "runs done", "runs working", "runs done", "runs error",
+                  "runs error seen", "runs error seen", "runs working", "runs error"],
+                "Working Done! Done Working Done Failed! Resting Resting Working Failed!",
+            ),
+            (
+                "waits for a login, as it says itself, and gets it",
+                &["runs working seen", "runs blocked", "runs blocked seen", "runs blocked", "runs working", "runs idle"],
+                "Working NeedsInput! NeedsInput NeedsInput Working Resting",
+            ),
+            (
+                "has just sent a notification, so that the next one has to wait",
+                &["runs working", "runs blocked", "runs working enough", "runs done enough", "runs done enough",
+                  "runs done", "runs done"],
+                "Working NeedsInput! Working Done Done Done! Done",
+            ),
+            (
+                "changes too fast to get to say all of it",
+                &["runs working", "runs done", "runs blocked enough", "runs done enough", "runs error enough",
+                  "runs working enough", "runs working"],
+                "Working Done! NeedsInput Done Failed Working Working",
+            ),
+            (
+                "is looked at before the next notification was due",
+                &["runs done", "runs error enough", "runs error enough seen", "runs error"],
+                "Done! Failed Resting Failed!",
             ),
             (
                 "is looked at, and ends a while later",
