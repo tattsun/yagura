@@ -202,8 +202,9 @@ fn a_new_version_is_installed_when_yagura_ends() {
     assert_eq!(yagura.finish(running, Mode::Auto, false), Ok(true));
     assert_eq!(place.installed(), "the new one");
     assert_eq!(place.log(), ["install 0.4.0, restart: false"]);
-    assert!(place.left().is_empty());
     let new = place.yagura_of("0.4.0", true);
+    assert_eq!(new.settle(), Ok(Settled::Updated(v("0.4.0"))));
+    assert!(place.left().is_empty());
     assert_eq!(new.settle(), Ok(Settled::Nothing));
     assert_eq!(new.look(Mode::Auto, NOW + 2 * DAY), Ok(Found::Nothing));
     assert_eq!(new.store.state().looked, NOW + 2 * DAY);
@@ -426,6 +427,10 @@ fn it_is_not_installed_while_another_yagura_runs() {
     drop(lock);
     assert_eq!(second.finish(two, Mode::Auto, false), Ok(true));
     assert_eq!(place.installed(), "the new one");
+    // Two may end at the same moment, and each be the last one. It is done once.
+    let third = first.store.enter().unwrap();
+    assert_eq!(first.finish(third, Mode::Auto, false), Ok(false));
+    assert_eq!(place.log(), ["install 0.4.0, restart: false"]);
 }
 
 #[test]
@@ -438,6 +443,9 @@ fn after_two_failures_it_only_says_that_there_is_a_new_version() {
         assert_eq!(result, Err(Failure::Disk(std::io::ErrorKind::StorageFull)));
         assert_eq!(place.installed(), "0.3.0");
         assert_eq!(place.log(), ["install 0.4.0, restart: true", "start"]);
+        // The one that starts then tells it, once.
+        assert_eq!(yagura.settle(), Ok(Settled::Failed(v("0.4.0"))));
+        assert_eq!(yagura.settle(), Ok(Settled::Nothing));
         assert_eq!(yagura.store.state().failed, Some((v("0.4.0"), times)));
     }
     assert_eq!(yagura.finish(yagura.store.enter().unwrap(), Mode::Auto, false), Ok(false));

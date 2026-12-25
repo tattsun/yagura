@@ -178,9 +178,9 @@ fn only_the_published_app_takes_the_place_of_the_old_one() {
     run("/usr/bin/codesign", &[path("--verify"), path("--deep"), path("--strict"), &bundle]);
     assert!(app::is_version_of(&bundle, &Like::App(real.clone()), v("0.2.0")));
     // The old one, which may still run, goes when the new one is there.
-    assert_eq!(place.left(), ["old"]);
+    assert_eq!(place.left().len(), 2);
     assert!(place.folder.join("state/updates/old/app/yagura.app/old").exists());
-    assert_eq!(place.yagura_of("0.2.0", true).settle(), Ok(Settled::Nothing));
+    assert_eq!(place.yagura_of("0.2.0", true).settle(), Ok(Settled::Updated(v("0.2.0"))));
     assert!(place.left().is_empty());
 
     // Somebody puts another file in the place of the one that was checked. What was

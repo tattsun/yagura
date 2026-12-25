@@ -258,23 +258,23 @@ impl Updater {
         };
         let Some(alone) = running.alone() else { return Ok(None) };
         let Some(_lock) = self.store.work()? else { return Ok(None) };
+        if self.store.state().trying.is_some() {
+            // Another one that ended just now was the last one too, and has done it.
+            return Ok(None);
+        }
         let Some((Release { version, .. }, file)) = self.ready() else { return Ok(None) };
         if self.has_given_up(version) {
             return Ok(None);
         }
-        // If this process ends in the middle, the next one knows (see `settle`).
+        // However it goes, it is the next yagura that tells the user (see `settle`): this
+        // one ends now.
         self.store.change(|state| state.trying = Some(version))?;
-        let result = installed.install(file, version, &self.store, restart);
-        match result {
+        let outcome = installed.install(file, version, &self.store, restart)?;
+        if outcome == Outcome::HandedOver {
             // Until this process has ended, no other yagura should start.
-            Ok(Outcome::HandedOver) => std::mem::forget(alone),
-            Ok(Outcome::Done) => {
-                self.store.remove_ready();
-                self.store.change(|state| (state.trying, state.failed) = (None, None))?;
-            }
-            Err(_) => self.store.change(|state| has_failed(state, version))?,
+            std::mem::forget(alone);
         }
-        result.map(Some)
+        Ok(Some(outcome))
     }
 
     /// For a yagura that has just started: how it went if the last one was being
@@ -295,15 +295,13 @@ impl Updater {
         if is_in_use(&self.store.ready().join(self.file)) {
             return Ok(Settled::NotYet);
         }
-        self.store.change(|state| has_failed(state, version))?;
+        self.store.change(|state| {
+            let before = state.failed.filter(|(failed, _)| *failed == version);
+            state.failed = Some((version, before.map_or(1, |(_, n)| n.saturating_add(1))));
+            state.trying = None;
+        })?;
         Ok(Settled::Failed(version))
     }
-}
-
-fn has_failed(state: &mut super::store::State, version: Version) {
-    let before = state.failed.filter(|(failed, _)| *failed == version).map_or(0, |(_, n)| n);
-    state.failed = Some((version, before.saturating_add(1)));
-    state.trying = None;
 }
 
 fn is_in_use(file: &Path) -> bool {
