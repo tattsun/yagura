@@ -133,9 +133,9 @@ impl Pane {
 
     /// Titles of agents have a mark in front, and yagura has its own.
     pub fn without_mark<'a>(&self, title: &'a str) -> &'a str {
-        match self.state {
-            State::Working | State::NeedsInput => agent::without_mark(title),
-            State::Idle | State::Done => title,
+        match self.state() {
+            State::Idle => title,
+            _ => agent::without_mark(title),
         }
     }
 
@@ -146,13 +146,12 @@ impl Pane {
         self.topic().or_else(place).unwrap_or_else(|| self.program())
     }
 
-    /// Since when it has been in the state it is in.
+    /// Since when it has been in the state it is in, if that matters to anybody.
     pub fn state_since(&self) -> Option<Instant> {
-        match self.state {
-            State::Idle => None,
-            State::Working => self.working_since,
-            State::NeedsInput => self.needs_since,
-            State::Done => self.done_since,
+        match self.state() {
+            State::Idle | State::Resting => None,
+            State::Working => Some(self.working_since),
+            State::NeedsInput | State::Done => Some(self.since),
         }
     }
 }
@@ -162,9 +161,9 @@ impl Tab {
     /// the most, or else the focused one.
     pub fn speaker(&self) -> &Pane {
         let urgent = self.panes.iter().max_by_key(|pane| {
-            (super::state_rank(pane.state), pane.id == self.active_pane)
+            (pane.state(), pane.id == self.active_pane)
         });
-        urgent.filter(|pane| pane.state != State::Idle).unwrap_or(self.focused())
+        urgent.filter(|pane| pane.state() != State::Idle).unwrap_or(self.focused())
     }
 
     fn row_name(&self) -> String {
@@ -247,9 +246,9 @@ impl WinState {
             .iter()
             .enumerate()
             .flat_map(|(i, tab)| tab.panes.iter().map(move |pane| (i, pane)))
-            .filter(|(_, pane)| pane.state == State::NeedsInput && pane.id != here)
+            .filter(|(_, pane)| pane.state() == State::NeedsInput && pane.id != here)
             .collect();
-        waiting.sort_by_key(|(_, pane)| (pane.looked_at, pane.needs_since));
+        waiting.sort_by_key(|(_, pane)| (pane.looked_at, pane.since));
         waiting
     }
 
@@ -311,7 +310,7 @@ impl WinState {
             .waiting()
             .into_iter()
             .map(|(tab, pane)| {
-                let time = pane.needs_since.map(|since| since.elapsed()).unwrap_or_default();
+                let time = pane.since.elapsed();
                 Waiting {
                     tab,
                     pane: pane.id,
@@ -319,7 +318,7 @@ impl WinState {
                     name: self.name_of(tab, pane),
                     since: self.lang.waiting_since(time),
                     short_since: self.lang.short_time(time, false),
-                    question: pane.question.clone(),
+                    question: pane.question.lines.clone(),
                 }
             })
             .collect();
@@ -354,11 +353,11 @@ impl WinState {
         let tab = &self.tabs[self.active];
         let pane = tab.focused();
         let count = |state: State| {
-            self.tabs.iter().flat_map(|tab| &tab.panes).filter(|pane| pane.state == state).count()
+            self.tabs.iter().flat_map(|tab| &tab.panes).filter(|pane| pane.state() == state).count()
         };
         let waiting = self.waiting();
         let note = waiting.first().filter(|_| !self.sidebar_on).map(|&(tab, first)| {
-            let time = first.needs_since.map(|since| since.elapsed()).unwrap_or_default();
+            let time = first.since.elapsed();
             WaitingNote {
                 hit: Hit::Waiting { tab, pane: first.id },
                 texts: self.lang.waiting_notes(&self.name_of(tab, first), time, waiting.len()),
@@ -449,7 +448,7 @@ impl WinState {
                     id: pane.id,
                     part,
                     focused: pane.id == tab.active_pane,
-                    state: pane.state,
+                    state: pane.state(),
                     name,
                     detail: detail.unwrap_or_default(),
                     zoomed: match tab.zoomed {

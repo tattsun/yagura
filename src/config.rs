@@ -137,7 +137,7 @@ pub struct AgentsCfg {
     /// Process names recognized as AI agents (matched against the foreground
     /// process's exe name or leading argv entries).
     pub names: Vec<String>,
-    /// Output silence (ms) after which a running agent counts as waiting.
+    /// Output silence (ms) after which a running agent has stopped working.
     pub quiet_ms: u64,
 }
 

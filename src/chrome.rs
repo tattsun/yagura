@@ -779,9 +779,10 @@ pub mod tests {
 
     #[test]
     fn tabs_at_the_top_share_the_window() {
-        let states = [State::Idle, State::Working, State::NeedsInput, State::Done];
+        let states =
+            [State::Idle, State::Resting, State::Working, State::NeedsInput, State::Done];
         for count in [1, 6, 45] {
-            let rows: Vec<TabRow> = (0..count).map(|i| row(i, states[i % 4])).collect();
+            let rows: Vec<TabRow> = (0..count).map(|i| row(i, states[i % 5])).collect();
             let groups = rows.chunks(count.div_ceil(3)).enumerate().map(|(color, tabs)| Group {
                 name: "harbor".into(),
                 color,

@@ -480,6 +480,7 @@ pub fn draw_state(
 ) {
     match state {
         State::Idle => {}
+        State::Resting => c.speck(x, middle, ink.unwrap_or(theme.soft_text)),
         State::Working => c.ring(x, middle, ink.unwrap_or(tint.color)),
         State::NeedsInput => c.dot(x, middle, ink.unwrap_or(theme.waiting)),
         State::Done => c.check(x, middle, ink.unwrap_or(theme.done)),

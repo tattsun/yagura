@@ -123,12 +123,13 @@ palette = [
 
 ## `[agents]`
 
-yagura shows on each tab whether an AI agent in it is working or waiting for you.
+yagura shows on each tab whether an AI agent in it is working, waits for your answer or
+has finished ([more about it](../README.md#what-it-does)).
 
 | Setting | Type | Default | Meaning |
 |---|---|---|---|
 | `names` | array of strings | `["claude", "codex", "gemini", "aider", "goose", "amp", "cursor-agent"]` | The programs that count as an agent. Your list replaces this one. |
-| `quiet_ms` | integer | `1500` | After this many milliseconds without output, an agent counts as waiting. |
+| `quiet_ms` | integer | `1500` | After this many milliseconds without output, an agent has stopped working: it waits for you if there is a question on its screen, and has finished if not. |
 
 ## `[updates]` (macOS and Windows only)
 
