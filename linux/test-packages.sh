@@ -85,7 +85,9 @@ starts() { # program, what it draws with
     wait $yagura || true
     local log=$state/yagura.log
     cat $log
-    [ -s $home/shell ] && grep -q " GPU: .*($2)" $log && ! grep -q panic $log
+    # Without any settings, the font is the monospaced one of the package.
+    [ -s $home/shell ] && grep -q " GPU: .*($2)" $log && ! grep -q panic $log &&
+        grep -q ' font: DejaVu Sans Mono$' $log
 }
 
 # What yagura itself writes down for a user stays, as on other systems.
