@@ -302,6 +302,7 @@ mod tests {
     use crate::chrome::tests::{SIZES, check, draw};
     use crate::lang::Lang;
     use crate::shortcuts::Os;
+    use crate::theme::Hue;
 
     fn shown(picture: &Picture, text: &str) -> bool {
         picture.layers.iter().flat_map(|layer| &layer.labels).any(|label| label.text == text)
@@ -343,7 +344,7 @@ mod tests {
                     loop {
                         let list = KeyList { title: "Keys".into(), groups: groups.clone(), top };
                         let picture = draw(w, h, 1.0, |window, theme, c| {
-                            list.draw(window, theme.project(0), theme, c);
+                            list.draw(window, theme.tint(Hue::Project(0)), theme, c);
                         });
                         check(&picture, w, 1.0);
                         for (key, seen) in all.iter().zip(&mut seen) {
@@ -359,14 +360,14 @@ mod tests {
                 // Where only one column has room, the end of it is not put next to it.
                 let list = KeyList { title: "Keys".into(), groups: groups.clone(), top: 0 };
                 let picture = draw(560.0, 400.0, 1.0, |window, theme, c| {
-                    list.draw(window, theme.project(0), theme, c);
+                    list.draw(window, theme.tint(Hue::Project(0)), theme, c);
                 });
                 assert!(!shown(&picture, &all.last().unwrap().does));
                 // In a window of the usual size, there is no need to scroll.
                 let list = KeyList { title: "Keys".into(), groups, top: 0 };
                 let (w, h) = crate::view::WINDOW;
                 let picture = draw(w as f32, h as f32 - 34.0, 1.0, |window, theme, c| {
-                    list.draw(window, theme.project(0), theme, c);
+                    list.draw(window, theme.tint(Hue::Project(0)), theme, c);
                 });
                 assert_eq!(picture.rows.last_top, 0, "{lang:?} {os:?}");
             }
