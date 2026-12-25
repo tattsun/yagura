@@ -77,8 +77,8 @@ family = "DejaVu Sans Mono"
 
 ### Test builds
 
-Every change to the main branch makes a `nightly-…` release, marked as a
-pre-release. Only the newest ones are kept.
+Before a release, there may be one to try, such as `v0.3.0-rc1`. It is marked as a
+pre-release on the [list of all releases](https://github.com/tattsun/yagura/releases).
 
 ### Check a download
 
