@@ -424,6 +424,12 @@ impl<'a> Canvas<'a> {
         self.mark(x, y, size, color, Kind::Box, [size / 2.0, 0.0, 0.0]);
     }
 
+    /// A dot that nobody has to notice.
+    pub fn speck(&mut self, x: f32, y: f32, color: Rgb) {
+        let size = self.px(4.0);
+        self.mark(x, y, size, color, Kind::Box, [size / 2.0, 0.0, 0.0]);
+    }
+
     pub fn check(&mut self, x: f32, y: f32, color: Rgb) {
         let size = self.px(13.0);
         self.mark(x, y, size, color, Kind::Check, [0.0; 3]);

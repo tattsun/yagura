@@ -356,7 +356,7 @@ impl Lang {
         self.pick(format!("{title}: waiting for input"), format!("{title}: 入力待ち"))
     }
 
-    /// Notification: that agent has exited.
+    /// Notification: that agent has finished what it was asked for, or has ended.
     pub fn done(self, title: &str) -> String {
         self.pick(format!("{title}: done"), format!("{title}: 完了"))
     }
@@ -896,7 +896,7 @@ pub fn state_words(state: State) -> &'static str {
         State::NeedsInput => "needs waiting 入力待ち",
         State::Working => "working 作業中",
         State::Done => "done 完了",
-        State::Idle => "",
+        State::Idle | State::Resting => "",
     }
 }
 

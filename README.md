@@ -24,15 +24,20 @@ you, and which one is done.
   has a mark:
   - a turning ring — it is working. The sidebar also has the time it has been
     working for, and the last thing it said it is doing
-  - amber ● — it is waiting for you
-  - green ✓ — it has exited, and you have not looked yet
+  - amber ● — it asks something, and cannot go on without your answer
+  - green ✓ — it has finished or exited, and you have not looked yet
+  - a small grey dot — it is at its prompt, and there is nothing new to see
 
-  A card above the tabs shows who is waiting, for how long and what for. Click on it
-  to go there. If the tabs are at the top, the line at the bottom has the name.
+  A card above the tabs shows who is waiting, for how long and what for, until there
+  is an answer. Click on it to go there. If the tabs are at the top, the line at the
+  bottom has the name.
 
-  yagura tells working and waiting apart by whether the program keeps writing output.
-  When an agent you are not looking at starts to wait or exits, you get a
+  When an agent you are not looking at asks something or finishes, you get a
   notification (macOS and Windows).
+
+  yagura goes by what an agent writes. One that has stopped writing asks something if
+  yagura can read a question with its answers from the screen, and has finished if
+  not. So a question in a form that yagura does not know shows up as a ✓.
 - **Panes.** Split a tab side by side or stacked, and split the panes again.
 - **[The keys of tmux](#keys-of-tmux)** for tabs and panes, next to keys of its own.
 - **On Windows, WSL and native shells together.** One tab can run Ubuntu, the
@@ -299,7 +304,8 @@ another pane and come back.
   needs XWayland for them. With X11, the prefix of [the keys of
   tmux](#keys-of-tmux) and copy mode can turn off Japanese input.
 - Windows:
-  - The taskbar does not show how many agents are waiting; the Dock on macOS does.
+  - The taskbar does not show how many agents wait for you or are done; the Dock on
+    macOS does.
   - Notifications appear as coming from "Windows PowerShell".
   - Keys like <kbd>Shift+Enter</kbd> reach a program only if Windows' console
     layer (ConPTY) lets them through. We have not tested this well.

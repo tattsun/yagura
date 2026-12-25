@@ -146,12 +146,16 @@ macOS; [the README](README.md#keys) has the others.
 - **List of shells** (Windows): open a tab of each, then reorder
   `[[shell.profiles]]` and remove one. Open tabs keep running, splitting them gives
   the same shell, and new tabs and the list follow the file.
-- **Agents**: run `claude`. The tab has a turning ring, the time and what it is doing
-  while it works, and an amber ● when it waits. Look at another tab: you get a
-  notification, and a card in the sidebar with its question. A click on the card goes
-  there. With the tabs at the top, so does one on the name in the line at the bottom.
-  - Quit it while you look at another tab: a green ✓, which goes away when you look
-    at the tab. Quit it while you watch: no ✓.
+- **Agents**: run `claude`. The tab has a small dot, and while it works, a turning
+  ring, the time and what it is doing.
+  - Let it ask for something, and look at another tab: an amber ●, a notification, and
+    a card in the sidebar with its question. All but the notification stay until there
+    is an answer, also after you have looked. A click on the card goes there. With the
+    tabs at the top, so does one on the name in the line at the bottom.
+  - Let it finish while you look at another tab: a green ✓ and one notification, but
+    no card. The ✓ goes away when you look at the tab. The same if you quit it.
+  - No ✓ if you watch it finish, if you only start it, or if you type half a request
+    and go to another tab. Nor if you make the window larger and smaller for a while.
   - ⌘J goes to the next tab that waits or is done.
 - **Updates**: with a pre-release, as described [below](#releases), since only a
   release that is signed can be replaced. Install the last release that has a higher

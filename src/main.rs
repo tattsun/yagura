@@ -19,6 +19,7 @@ mod frames;
 mod gfx;
 mod keys;
 mod lang;
+mod lookout;
 mod news;
 mod order;
 mod pane;
@@ -80,7 +81,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 
-use agent::State;
+use agent::{Question, State};
 use canvas::{Hit, Picture};
 use color::{Palette, Rgb};
 use config::{Config, Loaded, Message};
@@ -89,6 +90,7 @@ use copy_mode::{Command, CopyMode};
 use drag::{Drag, Held};
 use gfx::{CellDraw, Gfx, PaneView};
 use lang::Lang;
+use lookout::{Facts, Lookout, Output};
 use news::{Corner, Deed};
 use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
 use prefix::{Action, Prefix, Press};
@@ -302,6 +304,9 @@ struct Seen {
     elsewhere: Option<(Project, bool, Instant)>,
 }
 
+/// How long an agent takes at most until it shows that it works on what it was asked for.
+const STARTS_WITHIN: Duration = Duration::from_secs(3);
+
 /// How long a shell has to be in another project before it counts. A script, or
 /// `cd` there and back, must not have a tab jump around in the list.
 const ARRIVED: Duration = Duration::from_millis(1500);
@@ -360,29 +365,25 @@ struct Pane {
     /// What is on the screen while the pane is in copy mode.
     copy: Option<CopyMode<EventProxy>>,
     osc_title: OscTitle,
-    /// Agent state, derived from the foreground process + output activity.
-    state: State,
-    /// Recent PTY output timestamps (newest at the back). Used to tell
-    /// sustained streaming from isolated repaint bursts.
-    outputs: std::collections::VecDeque<Instant>,
-    /// An agent ran in this pane and the user has not looked at it since.
-    agent_seen: bool,
-    needs_since: Option<Instant>,
-    working_since: Option<Instant>,
-    done_since: Option<Instant>,
+    /// What the agent in it is up to, and since when. That it works is counted
+    /// from when it was asked to.
+    agent: Lookout,
+    since: Instant,
+    working_since: Instant,
+    output: Output,
     /// The user has seen it wait since then.
     looked_at: bool,
     /// What an agent here is doing, and what it asks, as far as its screen tells.
     activity: String,
-    question: Vec<String>,
-    /// The last output there was when that was read, and the state.
-    read_at: Option<(Instant, State)>,
-    /// Notification fired (or deemed unnecessary) for the current
-    /// waiting episode; cleared only when the user responds.
-    notified: bool,
-    /// When the user last typed into this pane; grants a short Working grace
-    /// so the badge doesn't flash yellow while the agent spins up.
-    responded_at: Option<Instant>,
+    question: Question,
+    /// Since when it asks that, if it still does. Whether it says that it works. And
+    /// the last output there was when all this was read.
+    asks: Option<Instant>,
+    busy: bool,
+    read_at: Option<Instant>,
+    /// When the user last sent the agent something. It gets some time to begin
+    /// with what it was asked for.
+    sent_at: Option<Instant>,
     seen: Seen,
     /// Shell profile this pane was started with, so splits and cwd
     /// inheritance stay within the same kind of shell.
@@ -408,18 +409,17 @@ impl Pane {
             copy: None,
             profile,
             osc_title: OscTitle::default(),
-            state: State::Idle,
-            outputs: std::collections::VecDeque::with_capacity(16),
-            agent_seen: false,
-            needs_since: None,
-            working_since: None,
-            done_since: None,
+            agent: Lookout::default(),
+            since: Instant::now(),
+            working_since: Instant::now(),
+            output: Output::default(),
             looked_at: false,
             activity: String::new(),
-            question: Vec::new(),
+            question: Question::default(),
+            asks: None,
+            busy: false,
             read_at: None,
-            notified: false,
-            responded_at: None,
+            sent_at: None,
             seen,
             cursor: CursorDamper::default(),
             mouse: MouseRequest::default(),
@@ -442,39 +442,76 @@ impl Pane {
         self.seen.program = program;
     }
 
+    /// What the agent is up to.
+    fn state(&self) -> State {
+        self.agent.state
+    }
+
     /// Read from its screen what the agent is doing, if that may have changed.
     fn read_agent(&mut self) {
-        let now = self.outputs.back().map(|at| (*at, self.state));
-        if now.is_none() || now == self.read_at {
+        if self.output.last().is_none() || self.output.last() == self.read_at {
             return;
         }
-        self.read_at = now;
+        self.read_at = self.output.last();
         let screen = screen_lines(&*self.session.term.lock());
-        match self.state {
-            State::Working => {
-                let activity = agent::activity(&screen);
-                // Between two repaints there may be nothing. A line that comes
-                // and goes would move all tabs below it.
-                if !activity.is_empty() {
-                    self.activity = activity;
-                }
-            }
-            State::NeedsInput => self.question = agent::question(&screen),
-            State::Idle | State::Done => {}
+        self.busy = agent::is_busy(&screen);
+        let activity = agent::activity(&screen);
+        // Between two repaints there may be nothing. A line that comes and goes
+        // would move all tabs below it.
+        if !activity.is_empty() {
+            self.activity = activity;
         }
+        let question = agent::question(&screen);
+        let same = |new: &Question| new.lines.first() == self.question.lines.first();
+        let since = self.asks.filter(|_| question.as_ref().is_some_and(same));
+        self.asks = question.is_some().then(|| since.unwrap_or_else(Instant::now));
+        if let Some(question) = question {
+            self.question = question;
+        }
+    }
+
+    /// Find out what the agent is up to now. Returns whether the user should get
+    /// a notification of it.
+    fn follow_agent(&mut self, agents: &[String], quiet: Duration, seen: bool) -> bool {
+        let runs = procinfo::agent_of(self.session.foreground_pid(), agents).is_some();
+        let now = Instant::now();
+        let before = self.state();
+        if runs {
+            if before == State::Idle {
+                // What there was before is not its own.
+                self.output.start();
+                self.read_at = None;
+            }
+            self.read_agent();
+        }
+        let sent = self.sent_at.is_some_and(|at| now.duration_since(at) < STARTS_WITHIN);
+        let output = self.output.facts(now, quiet, self.busy);
+        // Something may go on turning or blinking next to a dialog.
+        let stays = |since: Instant| self.question.dialog && now.duration_since(since) >= quiet;
+        let asks = self.asks.is_some_and(|since| !output.writes || stays(since));
+        let news = self.agent.update(&Facts { runs, sent, asks, seen, ..output });
+        let state = self.state();
+        if state != before {
+            // Without being asked for anything, it had only paused.
+            if state != State::Working {
+                self.since = now;
+            } else if before != State::Done || sent {
+                self.working_since = now;
+            }
+            self.looked_at = false;
+            if state == State::Resting {
+                // It was the answer to a question, and there is nothing to do.
+                self.sent_at = None;
+            }
+        }
+        self.looked_at |= seen && state == State::NeedsInput;
+        news
     }
 
     /// The terminal that is on the screen: the program's, or in copy mode the
     /// copy of it.
     fn shown(&self) -> &Screen {
         self.copy.as_ref().map_or(&*self.session.term, |copy| &copy.term)
-    }
-
-    fn record_output(&mut self) {
-        if self.outputs.len() >= 16 {
-            self.outputs.pop_front();
-        }
-        self.outputs.push_back(Instant::now());
     }
 
     /// A bare shell was in this pane's foreground at `at`, so whatever ran
@@ -487,13 +524,17 @@ impl Pane {
         }
     }
 
-    /// The user just typed into this pane: the current waiting episode is
-    /// answered, so notifications may fire again for the next one.
-    fn mark_responded(&mut self) {
-        self.notified = false;
-        self.needs_since = None;
-        self.looked_at = false;
-        self.responded_at = Some(Instant::now());
+    /// The user has typed something for the program here. `enter`: that was the
+    /// Enter key, which sends what was typed before.
+    fn typed(&mut self, enter: bool) {
+        let now = Instant::now();
+        self.output.stir(now);
+        // One key can be the answer to a question. And what was sent to the shell
+        // that has started the agent is nothing the agent was asked for.
+        let state = self.state();
+        if state == State::NeedsInput || enter && state != State::Idle {
+            self.sent_at = Some(now);
+        }
     }
 
     /// Title of this pane: the OSC title if the running program set one,
@@ -537,15 +578,6 @@ struct Tab {
     arrangement: Option<Arrangement>,
     /// What the user has called the tab. None: it is named after what runs.
     name: Option<String>,
-}
-
-fn state_rank(state: State) -> u8 {
-    match state {
-        State::NeedsInput => 3,
-        State::Working => 2,
-        State::Done => 1,
-        State::Idle => 0,
-    }
 }
 
 impl Tab {
@@ -613,13 +645,14 @@ impl Tab {
         &mut self.panes[idx]
     }
 
-    /// Aggregate badge across panes: the most urgent state wins.
+    /// The state of the pane that needs the user the most.
     fn state(&self) -> State {
-        self.panes
-            .iter()
-            .map(|p| p.state)
-            .max_by_key(|&s| state_rank(s))
-            .unwrap_or(State::Idle)
+        self.panes.iter().map(Pane::state).max().unwrap_or(State::Idle)
+    }
+
+    /// Whether nothing hides that pane when the tab is on the screen.
+    fn shows(&self, id: u64) -> bool {
+        !self.zoomed || id == self.active_pane
     }
 
     /// The name the user gave it, or the title of the pane it is about.
@@ -881,6 +914,7 @@ impl WinState {
                 if let Some(pane) = self.tabs[i].pane_mut(id) {
                     pane.session
                         .resize(cols, rows, self.gfx.cell_w as u16, self.gfx.cell_h as u16);
+                    pane.output.stir(Instant::now());
                     if let Some(copy) = &mut pane.copy {
                         copy.resize(cols, rows);
                     }
@@ -1048,100 +1082,35 @@ impl WinState {
             return false;
         }
         self.last_eval = Instant::now();
-        let quiet = Duration::from_millis(self.config.agents.quiet_ms);
-        let agents = self.config.agents.names.clone();
+        let quiet = self.quiet();
         for i in 0..self.tabs.len() {
-            // Every pane of the active tab is on screen.
-            let is_visible = i == self.active && self.focused;
-            let name = self.tabs[i].name.clone();
-            for pane in &mut self.tabs[i].panes {
+            let tab = &mut self.tabs[i];
+            let on_screen = i == self.active && self.focused;
+            let seen: Vec<bool> =
+                tab.panes.iter().map(|pane| on_screen && tab.shows(pane.id)).collect();
+            for (pane, seen) in tab.panes.iter_mut().zip(seen) {
                 pane.look(&mut self.project_colors);
                 if let Some(at) = pane.session.shell_seen() {
                     pane.shell_seen(at);
                 }
-                let agent = procinfo::agent_of(pane.session.foreground_pid(), &agents);
-                let now = Instant::now();
-                let new_state = if agent.is_some() {
-                    pane.agent_seen = true;
-                    let last = pane.outputs.back().copied();
-                    let output_recent = last.is_some_and(|t| now.duration_since(t) < quiet);
-                    // A lone repaint burst (idle-prompt hint cycling etc.) is not
-                    // work: require output sustained over 300ms inside the window.
-                    let streaming = {
-                        let first = pane
-                            .outputs
-                            .iter()
-                            .copied()
-                            .find(|&t| now.duration_since(t) < quiet);
-                        match (first, last) {
-                            (Some(f), Some(l)) => l.duration_since(f) >= Duration::from_millis(300),
-                            _ => false,
-                        }
+                if pane.follow_agent(&self.config.agents.names, quiet, seen) {
+                    let title = tab.name.clone().unwrap_or_else(|| pane.display_title());
+                    let text = match pane.state() {
+                        State::NeedsInput => self.lang.waiting(&title),
+                        _ => self.lang.done(&title),
                     };
-                    let responded_grace = pane
-                        .responded_at
-                        .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3));
-                    if (output_recent && streaming) || responded_grace {
-                        State::Working
-                    } else {
-                        State::NeedsInput
-                    }
-                } else if pane.agent_seen {
-                    State::Done
-                } else {
-                    State::Idle
-                };
-                if new_state != pane.state {
-                    let title = name.clone().unwrap_or_else(|| pane.display_title());
-                    match new_state {
-                        State::NeedsInput => {
-                            if pane.needs_since.is_none() {
-                                pane.needs_since = Some(now);
-                                pane.looked_at = false;
-                            }
-                            if is_visible {
-                                // The user is looking right at it.
-                                pane.notified = true;
-                            } else if !pane.notified {
-                                toast::send("yagura", &self.lang.waiting(&title));
-                                pane.notified = true;
-                            }
-                        }
-                        State::Done => {
-                            pane.needs_since = None;
-                            pane.done_since = Some(now);
-                            if !pane.notified && !is_visible {
-                                toast::send("yagura", &self.lang.done(&title));
-                            }
-                            pane.notified = true;
-                        }
-                        State::Working => {
-                            // Without an answer it had only paused.
-                            if pane.needs_since.is_none() || pane.working_since.is_none() {
-                                pane.working_since = Some(now);
-                                pane.activity.clear();
-                            }
-                        }
-                        State::Idle => {
-                            pane.needs_since = None;
-                            pane.notified = false;
-                        }
-                    }
-                    pane.state = new_state;
-                }
-                pane.read_agent();
-                pane.looked_at |= is_visible && pane.state == State::NeedsInput;
-                // Looking at a finished pane acknowledges it.
-                if pane.state == State::Done && is_visible {
-                    pane.agent_seen = false;
-                    pane.notified = false;
-                    pane.state = State::Idle;
+                    toast::send("yagura", &text);
                 }
             }
         }
         self.follow_projects();
         self.update_dock_badge();
         true
+    }
+
+    /// How long an agent has to write nothing until it counts as having stopped.
+    fn quiet(&self) -> Duration {
+        Duration::from_millis(self.config.agents.quiet_ms)
     }
 
     /// The window title follows the program in the foreground, which can change
@@ -1154,13 +1123,13 @@ impl WinState {
         }
     }
 
-    /// Mirror the number of input-waiting panes onto the Dock icon.
+    /// Put the number of panes that want the user to come onto the Dock icon.
     fn update_dock_badge(&mut self) {
         let count = self
             .tabs
             .iter()
             .flat_map(|t| t.panes.iter())
-            .filter(|p| p.state == State::NeedsInput)
+            .filter(|p| p.state().calls())
             .count();
         if count != self.dock_badge {
             self.dock_badge = count;
@@ -1173,11 +1142,17 @@ impl WinState {
         // Output means something may have started or exited, which the process
         // pollers only report a moment later.
         const SETTLE: Duration = Duration::from_secs(1);
+        let here = &self.tabs[self.active];
+        // The user is there, but it was too early to look at the states again.
+        let noticed = |p: &Pane| p.state() == State::Done && here.shows(p.id);
+        if self.focused && here.panes.iter().any(noticed) {
+            return true;
+        }
         let mut panes = self.tabs.iter().flat_map(|t| t.panes.iter());
         panes.any(|p| {
-            matches!(p.state, State::Working | State::NeedsInput)
+            matches!(p.state(), State::Resting | State::Working | State::NeedsInput)
                 || p.seen.elsewhere.is_some()
-                || p.outputs.back().is_some_and(|at| at.elapsed() < SETTLE)
+                || p.output.last().is_some_and(|at| at.elapsed() < SETTLE)
         }) || self.tabs.iter().any(|t| t.new_project().is_some())
     }
 
@@ -1185,7 +1160,7 @@ impl WinState {
     /// wakes yagura up for it, as `needs_ticks` does for the others.
     fn minute_due(&self) -> Option<Instant> {
         let done = self.tabs.iter().flat_map(|tab| &tab.panes).filter_map(|pane| {
-            pane.done_since.filter(|_| pane.state == State::Done)
+            (pane.state() == State::Done).then_some(pane.since)
         });
         done.map(|since| since + Duration::from_secs(60 * (since.elapsed().as_secs() / 60 + 1))).min()
     }
@@ -1705,13 +1680,13 @@ impl WinState {
 
     /// Go to the next tab that waits for the user or is done, and to the pane in it.
     fn go_to_next_waiting(&mut self) {
-        let calls = |state: State| matches!(state, State::NeedsInput | State::Done);
         let count = self.tabs.len();
         let next = (1..=count)
             .map(|step| (self.active + step) % count)
-            .find(|&index| calls(self.tabs[index].state()));
+            .find(|&index| self.tabs[index].state().calls());
         let Some(index) = next else { return };
-        let pane = self.tabs[index].panes.iter().find(|pane| calls(pane.state));
+        let state = self.tabs[index].state();
+        let pane = self.tabs[index].panes.iter().find(|pane| pane.state() == state);
         if let Some(id) = pane.map(|pane| pane.id) {
             self.select_tab(index);
             self.focus_pane(id);
@@ -2486,7 +2461,7 @@ fn paste(ws: &mut WinState) {
         .contains(TermMode::BRACKETED_PASTE);
     session.scroll_to_bottom();
     session.write(paste_bytes(&text, bracketed));
-    ws.tabs[ws.active].focused_mut().mark_responded();
+    ws.tabs[ws.active].focused_mut().typed(false);
     ws.window.request_redraw();
 }
 
@@ -2754,8 +2729,9 @@ fn type_bytes(ws: &mut WinState, bytes: Vec<u8>) {
     let session = ws.active_session();
     session.term.lock().selection = None;
     session.scroll_to_bottom();
+    let enter = bytes == b"\r";
     session.write(bytes);
-    ws.tabs[ws.active].focused_mut().mark_responded();
+    ws.tabs[ws.active].focused_mut().typed(enter);
     ws.window.request_redraw();
 }
 
@@ -2933,8 +2909,9 @@ impl ApplicationHandler<UserEvent> for App {
         };
         match event {
             TermEvent::Wakeup => {
+                let quiet = ws.quiet();
                 if let Some(pane) = ws.tabs[index].pane_mut(pane_id) {
-                    pane.record_output();
+                    pane.output.wrote(Instant::now(), quiet);
                 }
                 if index == ws.active {
                     ws.wakeups += 1;
@@ -2955,11 +2932,11 @@ impl ApplicationHandler<UserEvent> for App {
                 ws.redraw_if_changed();
             }
             TermEvent::Bell => {
-                // A bell from an agent almost always means it wants attention:
-                // treat the pane as quiet so the state machine flips right away.
                 if let Some(pane) = ws.tabs[index].pane_mut(pane_id) {
-                    pane.outputs.clear();
-                    pane.responded_at = None;
+                    pane.output.ring();
+                    pane.sent_at = None;
+                    // What the bell came with is not in `output` yet.
+                    pane.read_at = None;
                 }
                 ws.evaluate_states(true);
                 ws.redraw_if_changed();

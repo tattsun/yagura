@@ -575,7 +575,7 @@ impl WinState {
         let (name, state, color) = match drag.held {
             Held::Tab(id) => tab(id).map(|tab| (self.name_in_list(tab), tab.state(), tab.color()))?,
             Held::Project(id) => tab(id).map(|tab| (tab.project.name(), State::Idle, tab.color()))?,
-            Held::Pane(id) => pane(id).map(|pane| (pane.row_name(), pane.state, pane.seen.color))?,
+            Held::Pane(id) => pane(id).map(|pane| (pane.row_name(), pane.state(), pane.seen.color))?,
         };
         let ((parts, _), frames) = (self.active_layout(), self.frames());
         let part = |id: u64| parts.iter().find(|(other, _)| *other == id).map(|(_, part)| *part);
