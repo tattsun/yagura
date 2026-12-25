@@ -70,19 +70,21 @@ fn the_installer_takes_over() {
     let installed = crate::shell::user_registry_string(KEY, "InstallLocation").unwrap();
     assert!(is_same(&folder, &installed), "{installed}");
 
-    let place = Place::new();
     let contents = fs::read(setup).unwrap();
-    place.put_release("0.4.0", &contents);
-    let new = |version: &str| {
-        let installed = Program { folder: folder.clone() };
-        Updater { installed: Some(Box::new(installed)), ..place.yagura_of(version, true) }
-    };
     for (restart, ends) in [(false, true), (true, true), (true, false)] {
+        // Not the same folder again: a yagura that has handed over keeps its lock until its
+        // process has ended, and this one goes on.
+        let place = Place::new();
+        place.put_release("0.4.0", &contents);
+        let new = |version: &str| {
+            let installed = Program { folder: folder.clone() };
+            Updater { installed: Some(Box::new(installed)), ..place.yagura_of(version, true) }
+        };
         // Another one than what is in the installer, and it still runs.
         let mut old = fs::read(&exe).unwrap();
         old.extend(b"old");
         fs::write(&exe, &old).unwrap();
-        let mut running = Command::new(&exe).spawn().unwrap();
+        let mut running = Started::new(&exe);
 
         let yagura = new("0.3.0");
         assert_eq!(yagura.look(Mode::Auto, NOW), Ok(Found::Ready(v("0.4.0"))));
@@ -95,12 +97,8 @@ fn the_installer_takes_over() {
         assert_eq!(yagura.settle(), Ok(Settled::NotYet));
         assert_eq!(fs::read(&exe).unwrap(), old);
 
-        let stop = |running: &mut std::process::Child| {
-            running.kill().unwrap();
-            running.wait().unwrap();
-        };
         if ends {
-            stop(&mut running);
+            running.stop();
         }
         let start = Instant::now();
         while is_in_use(&file) {
@@ -114,7 +112,7 @@ fn the_installer_takes_over() {
             assert_eq!(place.left(), ["install.log"]);
         } else {
             assert_eq!(new("0.3.0").settle(), Ok(Settled::Failed(v("0.4.0"))));
-            stop(&mut running);
+            running.stop();
         }
         std::thread::sleep(Duration::from_secs(1));
         let again = started_by_the_installer(&exe);
@@ -127,6 +125,30 @@ fn the_installer_takes_over() {
             assert!(start.elapsed() < Duration::from_secs(90), "yagura does not end");
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+/// A yagura that ends with the test, however that ends. It must not have the output of the
+/// test open: whoever reads that would wait for it.
+struct Started(std::process::Child);
+
+impl Started {
+    fn new(exe: &Path) -> Self {
+        let nothing = std::process::Stdio::null;
+        let mut yagura = Command::new(exe);
+        yagura.stdin(nothing()).stdout(nothing()).stderr(nothing());
+        Self(yagura.spawn().unwrap())
+    }
+
+    fn stop(&mut self) {
+        let _ = self.0.kill();
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
