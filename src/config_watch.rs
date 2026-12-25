@@ -261,7 +261,8 @@ mod tests {
         assert_eq!(watch.look(), Look::Settling);
         fs::write(&path, "a =").unwrap();
         assert_eq!(watch.look(), Look::Settling);
-        fs::write(&path, "a = 2").unwrap();
+        // Not as long as at first: the clock of Windows may not have moved since then.
+        fs::write(&path, "a = 23").unwrap();
         assert_one_change(&mut watch);
     }
 
