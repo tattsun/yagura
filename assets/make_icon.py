@@ -1,117 +1,196 @@
 #!/usr/bin/env python3
-"""Render the app icon: a yagura (櫓, a Japanese lookout tower) whose cabin
-glows with a shell prompt.
+"""Draw the app icon: a watchman. The roof of a yagura (櫓, a Japanese lookout
+tower) is his hat, and its two lit windows, shaped like block cursors, are his
+eyes. They sit a little to the right: he is looking sideways.
 
     assets/icon.png  1024x1024 on the macOS icon grid
-    assets/icon.ico  16-256px for Windows: the rounded square fills the canvas,
-                     and sizes up to 32px use a simplified tower
+    assets/icon-16.png, icon-32.png, icon-64.png  the same at the sizes that
+                     macos/bundle.sh does not scale down from icon.png
+    assets/icon.ico  16-256px for Windows: the tile fills the canvas
     assets/wizard-small.png  the same at 147px for the installer's wizard pages
 
-Drawn at 4x and downsampled for antialiasing. Needs Pillow and numpy:
+Every size is drawn on its own. Up to 64px, all that is straight and level is on
+whole pixels, so that the eyes are sharp and stay apart.
+
+This script is the only source of the images: change it and run it again. Needs
+Pillow and numpy, and makes the same files every time:
     python3 assets/make_icon.py
 """
 
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image
 
-S = 4  # supersampling factor
-N = 1024 * S
+HERE = Path(__file__).parent
+SAMPLES = 8  # per pixel in each direction, for antialiasing
 
-BG_TOP = (36, 44, 82)
-BG_BOTTOM = (12, 15, 32)
-AMBER = (247, 172, 52)
-GLOW = (255, 196, 92)
-CABIN = (20, 24, 46)
+SKY = (120, 197, 214)
+WALL = (29, 24, 38)
+EYES = (255, 208, 131)
+ROOF = (65, 55, 90)
 
+# File, width of the tile, width of the canvas. Apple's grid has a tile of 824px on
+# a canvas of 1024px. The small ones are the nearest that start on a pixel, but at
+# 16px, where 12 would be nearer than 14, there would be too little to see.
+MAC = [
+    ("icon.png", 824, 1024),
+    ("icon-16.png", 14, 16),
+    ("icon-32.png", 26, 32),
+    ("icon-64.png", 52, 64),
+]
 ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
-SMALL_MAX = 32  # taskbar / title bar sizes, drawn with tower(small=True)
+WIZARD = 147  # Inno Setup's own default WizardSmallImageFile
+
+# The radius of the tile's corners, as a part of its width: 185.4 of 824px, the shape
+# of icons since macOS 11, and the same on Windows. macOS 26 has a rounder tile and
+# cuts icons of this shape to it, but one that does not look like a tile it makes
+# smaller and puts on a gray one. So leave no gap that it could find: no rounder
+# corners than these, and nothing translucent, such as a shadow.
+# https://developer.apple.com/videos/play/wwdc2025/220
+CORNER = 185.4 / 824
 
 
-def p(*xy):
-    """Scale 1024-space coordinates to the supersampled canvas."""
-    return [v * S for v in xy]
+class Watchman(NamedTuple):
+    """Where he is on a tile, in pixels from its top left corner. The right half
+    mirrors the left one, which is given here. Only the eyes are not the same."""
+
+    ridge: tuple  # x, y: the top of the roof
+    tip: tuple  # x, y: the upper end of the eaves
+    lip: tuple  # x, y: the lower end of the eaves
+    brim: tuple  # x, y: from here to the middle, the roof's lower edge is level
+    wall: tuple  # x, y, x, y: two points on the outer edge of the wall
+    eyes: tuple  # x of the left one, x of the right one, width, y of the lower end
 
 
-def background():
-    # macOS icon grid: an 824px rounded square centered on the 1024 canvas.
-    t = np.linspace(0.0, 1.0, N)[:, None, None]
-    grad = (np.array(BG_TOP) * (1 - t) + np.array(BG_BOTTOM) * t).astype(np.uint8)
-    grad = np.broadcast_to(grad, (N, N, 3))
-    img = Image.fromarray(np.ascontiguousarray(grad), "RGB").convert("RGBA")
-    mask = Image.new("L", (N, N), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(p(100, 100, 924, 924), radius=185 * S, fill=255)
-    out = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-    out.paste(img, (0, 0), mask)
-    return out
+# As he was designed.
+DESIGN = 824
+WATCHMAN = Watchman(
+    ridge=(338, 96), tip=(28, 370), lip=(52.5, 440), brim=(412, 490),
+    wall=(150, 400, 88, 900), eyes=(296, 488, 96, 666),
+)
+
+# Where rounding is not enough, by the width of the tile: the eyes would be only 1
+# or 2 pixels apart. The wall is upright on the two smallest: a slope would blur it,
+# and the tile's corners would cut off its foot.
+BY_HAND = {
+    14: Watchman(ridge=(6, 2), tip=(1, 5.85), lip=(1.5, 7), brim=(2, 8),
+                 wall=(2, 8, 2, 14), eyes=(4, 9, 2, 12)),
+    16: Watchman(ridge=(6, 2), tip=(1, 6.8), lip=(1.5, 8), brim=(3, 9),
+                 wall=(3, 9, 3, 16), eyes=(5, 10, 2, 13)),
+    24: Watchman(ridge=(10, 3), tip=(1, 10.7), lip=(1.5, 12), brim=(4, 14),
+                 wall=(4, 14, 3, 24), eyes=(8, 15, 3, 19)),
+}
 
 
-def tower(d, small=False):
-    # At small sizes the cross bracing only smears the legs into a solid
-    # block, so drop it (and the finial) and thicken the remaining strokes.
-    w = 33 * S if small else 22 * S
-    # Legs, splayed outward toward the ground.
-    d.line(p(372, 560, 318, 812), fill=AMBER, width=w)
-    d.line(p(652, 560, 706, 812), fill=AMBER, width=w)
-    if small:
-        d.line(p(340, 724, 684, 724), fill=AMBER, width=24 * S)
-    else:
-        # Tie beams and cross bracing in two tiers.
-        d.line(p(352, 682, 672, 682), fill=AMBER, width=16 * S)
-        d.line(p(332, 788, 692, 788), fill=AMBER, width=16 * S)
-        for (x0, y0, x1, y1) in [(372, 566, 664, 682), (652, 566, 360, 682),
-                                 (360, 682, 692, 788), (664, 682, 332, 788)]:
-            d.line(p(x0, y0, x1, y1), fill=AMBER, width=10 * S)
-    # Railing platform.
-    d.rounded_rectangle(p(318, 528, 706, 562), radius=6 * S, fill=AMBER)
-    # Cabin.
-    d.rectangle(p(358, 372, 666, 528), fill=CABIN, outline=AMBER,
-                width=27 * S if small else 18 * S)
-    # Hipped roof with upturned eaves.
-    d.polygon(p(470, 232, 554, 232, 704, 344, 760, 352, 742, 382,
-                282, 382, 264, 352, 320, 344), fill=AMBER)
-    if not small:
-        # Finial.
-        d.ellipse(p(498, 196, 526, 224), fill=AMBER)
+def watchman(width):
+    """The watchman for a tile of this many pixels."""
+    if width in BY_HAND:
+        return BY_HAND[width]
+    k = width / DESIGN
+    man = Watchman(*(tuple(v * k for v in field) for field in WATCHMAN))
+    if width > 64:
+        return man
+    ridge, tip, lip, brim, eyes = (
+        tuple(round(v) for v in field)
+        for field in (man.ridge, man.tip, man.lip, man.brim, man.eyes))
+    # The slope of the roof is lowest just before the tip, which is a little higher:
+    # it is the lowest point that goes on a pixel.
+    tip = (tip[0], ridge[1] + (tip[1] - ridge[1]) / 1.04)
+    # Level above both eyes, or their upper ends would be blurred.
+    brim = (width - eyes[1] - eyes[2], brim[1])
+    return Watchman(ridge, tip, lip, brim, man.wall, eyes)
 
 
-def prompt_glow(small=False):
-    # A `>_` prompt lit inside the cabin, with a soft halo.
-    layer = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    d.line(p(438, 418, 482, 450, 438, 482), fill=GLOW,
-           width=25 * S if small else 18 * S, joint="curve")
-    d.rounded_rectangle(p(502, 466 if small else 470, 584, 486), radius=4 * S, fill=GLOW)
-    halo = layer.filter(ImageFilter.GaussianBlur(16 * S))
-    return Image.alpha_composite(halo, layer)
+def curve(*points):
+    """Points on the Bezier curve with these control points."""
+    t = np.linspace(0, 1, 129)[:, None]
+    points = [np.array(point, float) for point in points]
+    while len(points) > 1:
+        points = [a + (b - a) * t for a, b in zip(points, points[1:])]
+    return points[0]
 
 
-def compose(small=False):
-    img = background()
-    tower(ImageDraw.Draw(img), small)
-    return Image.alpha_composite(img, prompt_glow(small))
+def mirrored(width, *left):
+    """The outline whose left half goes through these points, from the top down."""
+    left = np.concatenate([np.atleast_2d(points) for points in left])
+    return np.concatenate([left, (left * (-1, 1) + (width, 0))[::-1]])
+
+
+def tile_outline(width):
+    # The rounded corner of Apple's UIBezierPath, for a radius of 1. It bends more
+    # slowly at both ends than an arc, and so begins further from the corner.
+    bend = curve((1.5287, 0), (1.0885, 0), (0.8684, 0), (0.6315, 0.0749))
+    turn = curve((0.6315, 0.0749), (0.3728, 0.1691), (0.1691, 0.3728), (0.0749, 0.6315))
+    top = np.concatenate([bend, turn, bend[::-1, ::-1]]) * CORNER * width
+    return mirrored(width, top, (top * (1, -1) + (0, width))[::-1])
+
+
+def roof_outline(width, man):
+    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = man.ridge, man.tip, man.lip, man.brim
+    slope = curve(man.ridge,
+                  (x0 + (x1 - x0) * 0.26, y0 + (y1 - y0) * 0.8515),
+                  (x0 + (x1 - x0) * 0.62, y0 + (y1 - y0) * 1.1588),
+                  man.tip)
+    return mirrored(width, slope, curve(man.lip, (x2 + (x3 - x2) * 0.3377, y3), man.brim))
+
+
+def eye_outline(x, top, width, bottom):
+    return np.array([(x, top), (x + width, top), (x + width, bottom), (x, bottom)], float)
+
+
+def inside(outline, width):
+    """Which samples of a tile are inside an outline."""
+    n = width * SAMPLES
+    a = outline * SAMPLES - 0.5  # the middle of a sample is at a whole number
+    b = np.roll(a, -1, axis=0)
+    samples = np.zeros((n, n), bool)
+    for y in range(n):
+        crosses = (a[:, 1] <= y) != (b[:, 1] <= y)
+        (ax, ay), (bx, by) = a[crosses].T, b[crosses].T
+        xs = np.ceil(np.sort(ax + (y - ay) * (bx - ax) / (by - ay)))
+        xs = xs.clip(0, n).astype(int)
+        for start, end in zip(xs[::2], xs[1::2]):
+            samples[y, start:end] = True
+    return samples
+
+
+def draw(width, canvas=None):
+    """The icon, with a tile of `width` pixels in the middle of the canvas."""
+    man = watchman(width)
+    left, right, eye, bottom = man.eyes
+    top = man.lip[1]  # behind the roof
+    layers = [
+        (WALL, mirrored(width, man.wall[:2], man.wall[2:])),
+        (EYES, eye_outline(left, top, eye, bottom)),
+        (EYES, eye_outline(right, top, eye, bottom)),
+        (ROOF, roof_outline(width, man)),
+    ]
+    colors = [SKY, WALL, EYES, ROOF]
+    samples = np.zeros((width * SAMPLES, width * SAMPLES), np.uint8)  # in colors
+    for color, outline in layers:
+        samples[inside(outline, width)] = colors.index(color)
+    samples[~inside(tile_outline(width), width)] = len(colors)  # none
+
+    # How much of each pixel has each color.
+    samples = samples.reshape(width, SAMPLES, width, SAMPLES)
+    parts = np.stack([(samples == i).mean(axis=(1, 3)) for i in range(len(colors))], axis=-1)
+    alpha = parts.sum(axis=-1, keepdims=True)
+    rgb = parts @ np.array(colors, float) / np.where(alpha > 0, alpha, 1)
+    pixels = np.concatenate([rgb, alpha * 255], axis=-1).round().astype(np.uint8)
+    margin = ((canvas or width) - width) // 2
+    return Image.fromarray(np.pad(pixels, ((margin, margin), (margin, margin), (0, 0))))
 
 
 def main():
-    full = compose()
-    png = Path(__file__).with_name("icon.png")
-    full.resize((1024, 1024), Image.LANCZOS).save(png)
-    print(png)
+    for name, width, canvas in MAC:
+        draw(width, canvas).save(HERE / name)
 
-    # Windows icons have no grid margin: crop to the rounded square.
-    box = p(100, 100, 924, 924)
-    full, small = full.crop(box), compose(small=True).crop(box)
-    frames = [(small if s <= SMALL_MAX else full).resize((s, s), Image.LANCZOS)
-              for s in ICO_SIZES]
-    ico = Path(__file__).with_name("icon.ico")
-    frames[-1].save(ico, sizes=[(s, s) for s in ICO_SIZES], append_images=frames[:-1])
-    print(ico)
-
-    # Inno Setup's own default WizardSmallImageFile is 147px.
-    wizard = Path(__file__).with_name("wizard-small.png")
-    full.resize((147, 147), Image.LANCZOS).save(wizard)
-    print(wizard)
+    frames = [draw(size) for size in ICO_SIZES]
+    frames[-1].save(HERE / "icon.ico", sizes=[f.size for f in frames],
+                    append_images=frames[:-1])
+    draw(WIZARD).save(HERE / "wizard-small.png")
 
 
 if __name__ == "__main__":
