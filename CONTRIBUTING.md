@@ -24,7 +24,8 @@ Without mise, install that version with [rustup](https://rustup.rs) and tell mak
 to use it: `make run CARGO=cargo`, or just `cargo run --release`.
 
 - **Linux** needs a C compiler, which Rust uses for linking. The result is
-  `target/release/yagura`; copy it to wherever you like.
+  `target/release/yagura`; copy it to wherever you like. The packages are made by
+  [`linux/package.sh`](linux/package.sh), on Debian or Ubuntu with `dpkg-dev`.
 - **macOS**: `make app` makes `target/release/yagura.app`, signed for your own
   computer only.
 
@@ -81,6 +82,9 @@ finds that it can be replaced, for a user without administrator rights.
 The tests of updates need `curl` in its usual place, and talk to a server of their own
 on this computer. Only `Test with a published release` in CI goes to GitHub.
 
+On Linux, CI installs the packages in containers, starts yagura and removes it again,
+with [`linux/test-packages.sh`](linux/test-packages.sh).
+
 The signatures in `tests/update` are made by `make.sh` there, with keys that it
 throws away. No private key is ever committed, not even one for tests.
 
@@ -93,6 +97,14 @@ macOS; [the README](README.md#keys) has the others.
   Ctrl keys.
 - **Width**: `echo "日本語 漢字 カナ 🦀 ┌─┐ ABC"` lines up with the text below it.
 - **Programs**: vim and htop, scrolling with the wheel, selecting, ⌘C and ⌘V.
+- **Links**: with an address in the text, in the middle of a Japanese sentence, and one
+  that goes on in the next line. Hold ⌘ (Ctrl on Windows and Linux) without moving the
+  mouse: the line under it and the hand come, and go when you let go. A click opens it. So
+  it does after scrolling back, in copy mode and in another pane.
+  - `printf '\e]8;;https://example.com/a\e\\text\e]8;;\e\\\n'`: the address is shown next to
+    the text. With `file:///etc/hosts` there is no link.
+  - In vim with `:set mouse=a`, and in Claude Code: with the key, a click on a link opens
+    it, and one next to it gets to the program. Without the key, all of them do.
 - **Throughput**: `make bigfile`, then `time cat /tmp/big.txt` in yagura.
 - **Tabs**: ⌘T starts in the same directory; ⌘W, ⌘1–9, ⌘{ and ⌘}, clicking,
   dragging. `exit` closes the tab, and in the last tab, yagura.
@@ -242,8 +254,8 @@ that is missing or does not belong to one of the public keys in
 [`src/update-keys.pem`](src/update-keys.pem), nothing is published. Fix the secret and
 run the failed job again.
 
-**A push to `main` publishes nothing.** It only shows that yagura builds for macOS
-and Windows. To try that on a branch, start the workflow by hand:
+**A push to `main` publishes nothing.** It only shows that yagura builds for macOS,
+Windows and Linux. To try that on a branch, start the workflow by hand:
 `gh workflow run release.yml --ref <branch>`. The result is not signed and is only
 kept as an artifact of that run.
 

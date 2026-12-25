@@ -6,6 +6,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod agent;
+mod browser;
 mod canvas;
 mod chrome;
 mod color;
@@ -19,6 +20,7 @@ mod frames;
 mod gfx;
 mod keys;
 mod lang;
+mod links;
 mod lookout;
 mod news;
 mod order;
@@ -90,6 +92,7 @@ use copy_mode::{Command, CopyMode};
 use drag::{Drag, Held};
 use gfx::{CellDraw, Gfx, PaneView};
 use lang::Lang;
+use links::Links;
 use lookout::{Facts, Lookout, Output};
 use news::{Corner, Deed};
 use pane::{Arrangement, Layout, MIN_PANE, Recent, Rect, Room, SplitDir, Toward};
@@ -877,6 +880,7 @@ struct WinState {
     drag: Option<Drag>,
     /// What the mouse is on, if that shows.
     hovered: Option<Hit>,
+    links: Links,
     last_ime_pos: Option<Rect>,
     frames: u32,
     frame_accum_ms: f32,
@@ -2153,6 +2157,7 @@ fn build_pane_view(
         origin: (rect.x, rect.y),
         size: (rect.w, rect.h),
         cells,
+        underlines: Vec::new(),
         cursor: cursor.map(|at| (at, cursor_color)),
     }
 }
@@ -2800,6 +2805,13 @@ impl ApplicationHandler<UserEvent> for App {
             };
             attrs.with_window_icon(icon(16.0)).with_taskbar_icon(icon(32.0))
         };
+        // As linux/yagura.desktop is called, which has the icon for this window. With X11,
+        // that is its name anyway. This sets it for both.
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let attrs = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attrs.with_name("yagura", "yagura")
+        };
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         window.set_ime_allowed(true);
 
@@ -2861,6 +2873,7 @@ impl ApplicationHandler<UserEvent> for App {
             mouse_last_cell: None,
             drag: None,
             hovered: None,
+            links: Links::default(),
             last_ime_pos: None,
             frames: 0,
             frame_accum_ms: 0.0,
@@ -3020,7 +3033,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 ws.rescale(scale_factor as f32);
             }
-            WindowEvent::ModifiersChanged(mods) => ws.modifiers = mods.state(),
+            WindowEvent::ModifiersChanged(mods) => {
+                ws.modifiers = mods.state();
+                ws.look_for_link();
+            }
             WindowEvent::Focused(focused) => {
                 ws.focused = focused;
                 if focused {
@@ -3031,6 +3047,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else {
                     ws.stop_waiting();
                     ws.abandon_drag();
+                    ws.links.forget_press();
                     ws.gfx.set_turning(false);
                 }
                 ws.window.request_redraw();
@@ -3310,6 +3327,7 @@ impl ApplicationHandler<UserEvent> for App {
             },
             WindowEvent::CursorMoved { position, .. } => {
                 ws.mouse_pos = (position.x, position.y);
+                ws.links.mouse_inside = true;
                 if ws.resizing_sidebar {
                     ws.sidebar_px = Some(position.x as f32);
                     ws.window.request_redraw();
@@ -3360,9 +3378,11 @@ impl ApplicationHandler<UserEvent> for App {
                     ws.window.request_redraw();
                 } else {
                     ws.mouse_motion();
+                    ws.look_for_link();
                     let modal = ws.switcher.is_some() || ws.pending_close.is_some();
                     let hit = ws.picture.hit(position.x, position.y);
                     let icon = match hit {
+                        _ if ws.links.is_hovered() => CursorIcon::Pointer,
                         _ if !modal && ws.on_sidebar_edge(position.x) => CursorIcon::ColResize,
                         Some(Hit::PaneName(_)) if modal || ws.key_list.is_some() => {
                             CursorIcon::Default
@@ -3389,7 +3409,11 @@ impl ApplicationHandler<UserEvent> for App {
                     }));
                 }
             }
-            WindowEvent::CursorLeft { .. } => ws.hover(None),
+            WindowEvent::CursorLeft { .. } => {
+                ws.links.mouse_inside = false;
+                ws.look_for_link();
+                ws.hover(None);
+            }
             // While something is dragged, the other buttons do nothing.
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. }
                 if ws.carrying() && button != MouseButton::Left => {}
@@ -3410,6 +3434,7 @@ impl ApplicationHandler<UserEvent> for App {
                     ws.stop_waiting();
                     // The button has come up where yagura was not told.
                     ws.abandon_drag();
+                    ws.links.forget_press();
                     let (x, y) = ws.mouse_pos;
                     let hit = ws.picture.hit(x, y);
                     if ws.pending_close.is_some() {
@@ -3486,6 +3511,8 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     } else if let Some(div) = ws.divider_at(x, y) {
                         ws.resizing_split = Some(div);
+                    } else if ws.press_link() {
+                        // It opens when the button comes up.
                     } else if ws.mouse_press(0) {
                         // The app in the pane handles the click.
                     } else if let Some((pane_id, rect)) = ws.pane_at(x, y) {
@@ -3509,6 +3536,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 ElementState::Released => {
                     ws.mouse_release(0);
+                    ws.release_link();
                     ws.dragging = false;
                     ws.resizing_split = None;
                     ws.drop_held();
