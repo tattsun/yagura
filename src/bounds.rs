@@ -68,12 +68,12 @@ struct Screen {
 }
 
 impl Bounds {
-    /// Of a window that opens for the first time.
+    /// Of a window that opens for the first time. Nobody knows yet what its frame adds.
     pub fn new(size: (f32, f32)) -> Self {
-        Self { size, frame: (0.0, 0.0), at: None, fills: None }
+        Self { size, frame: FRAME, at: None, fills: None }
     }
 
-    /// Where a window opens that was here the last time.
+    /// Where a window opens that was here the last time, or that opens for the first time.
     pub fn for_screens(self, event_loop: &ActiveEventLoop) -> Self {
         self.on(&screens(event_loop), UNSEEN)
     }
@@ -141,7 +141,7 @@ impl Bounds {
     }
 
     /// Has a new window open here. It is not without a frame from the start, see
-    /// [`Self::fill`].
+    /// [`Self::settle`].
     pub fn apply(&self, attributes: WindowAttributes) -> WindowAttributes {
         let attributes = attributes
             .with_inner_size(LogicalSize::new(self.size.0, self.size.1))
@@ -155,9 +155,20 @@ impl Bounds {
         }
     }
 
-    /// To be called with the window that has opened. If it had no frame from the start, it
-    /// would not know what to go back to.
-    pub fn fill(&self, window: &Window) {
+    /// To be called with the window that has opened.
+    pub fn settle(&self, window: &Window, event_loop: &ActiveEventLoop) {
+        // Windows puts one a bit below the last one, even if it does not fit there.
+        if cfg!(windows)
+            && self.at.is_none()
+            && let Some((now, _)) = Self::of(window)
+        {
+            let inside = now.for_screens(event_loop);
+            if let Some((x, y)) = inside.at.filter(|_| inside != now) {
+                window.set_outer_position(PhysicalPosition::new(x as i32, y as i32));
+                let _ = window.request_inner_size(LogicalSize::new(inside.size.0, inside.size.1));
+            }
+        }
+        // If it had no frame from the start, it would not know what to go back to.
         if self.fills == Some(Fills::Fullscreen) {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
@@ -408,6 +419,19 @@ mod tests {
         assert_eq!(half.on(&screens, 0.0).at, Some((0.0, 0.0)));
         let below = window(-7.0, 1000.0, 974.0, 500.0).on(&screens, 8.0);
         assert_eq!(below.at, Some((-7.0, 548.0)));
+    }
+
+    /// Its usual size is larger than the screen of a small laptop.
+    #[test]
+    fn a_new_window_fits_too() {
+        let new = Bounds::new((1240.0, 760.0));
+        assert_eq!(new.on(&[screen(0.0, 0.0, 1920.0, 1040.0, 1.0)], 8.0), new);
+        let small = [screen(0.0, 0.0, 1366.0, 728.0, 1.0)];
+        let now = new.on(&small, 0.0);
+        assert_eq!((now.size, now.at), ((1240.0, 668.0), None));
+        // Then the system says where it is, and how large its frame.
+        let placed = Bounds { frame: (16.0, 39.0), at: Some((130.0, 130.0)), ..now };
+        assert_eq!(placed.on(&small, 8.0), Bounds { at: Some((118.0, 29.0)), ..placed });
     }
 
     #[test]

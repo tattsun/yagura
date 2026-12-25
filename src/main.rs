@@ -3215,10 +3215,7 @@ impl ApplicationHandler<UserEvent> for App {
 
         let (keeper, open) = Keeper::start(restore, self.afresh);
         let last = open.as_ref().and_then(|open| open.window);
-        let bounds = match last {
-            Some(last) => last.for_screens(event_loop),
-            None => Bounds::new(view::WINDOW),
-        };
+        let bounds = last.unwrap_or(Bounds::new(view::WINDOW)).for_screens(event_loop);
         let attrs = bounds.apply(Window::default_attributes().with_title("yagura"));
         // Option acts as Meta (ESC prefix), like other terminals; without this
         // Option+b would compose "∫" instead of moving by word.
@@ -3253,7 +3250,7 @@ impl ApplicationHandler<UserEvent> for App {
             attrs.with_name("yagura", "yagura")
         };
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
-        bounds.fill(&window);
+        bounds.settle(&window, event_loop);
         window.set_ime_allowed(true);
 
         let gfx = gfx::block_on(Gfx::new(

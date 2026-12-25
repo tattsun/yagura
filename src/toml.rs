@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-/// How deep arrays and inline tables may nest, to stay clear of the end of
+/// How deep arrays, inline tables and dotted keys may nest, to stay clear of the end of
 /// the stack.
 const MAX_DEPTH: usize = 80;
 
@@ -469,6 +469,10 @@ impl<'a> Parser<'a> {
             if self.at == at {
                 return self.unexpected(Wanted::Key);
             }
+            // Every part but the last one is a table in a table.
+            if self.depth + parts.len() > MAX_DEPTH {
+                return err(at, Problem::TooDeep);
+            }
             parts.push((at, part));
             self.skip_spaces();
             if !self.eat(".") {
@@ -481,7 +485,10 @@ impl<'a> Parser<'a> {
         let key = self.key()?;
         self.expect("=")?;
         self.skip_spaces();
+        let tables = key.len() - 1;
+        self.depth += tables;
         let item = self.item()?;
+        self.depth -= tables;
         insert(table, key, item)
     }
 
@@ -853,5 +860,17 @@ mod tests {
         for open in ["[", "{a="] {
             assert_eq!(error(&format!("a = {}", open.repeat(100_000))), "line 1: nested too deep");
         }
+        let deep = "a.".repeat(MAX_DEPTH);
+        for text in [format!("[{deep}a]"), format!("[[{deep}a]]"), format!("{deep}a = 1")] {
+            assert!(parse(&text).is_ok());
+            let deeper = text.replace(&deep, &"a.".repeat(500_000));
+            assert_eq!(error(&deeper), "line 1: nested too deep");
+        }
+        // All of it counts together.
+        assert_eq!(error(&format!("{deep}a = []")), "line 1: nested too deep");
+        assert_eq!(error(&format!("a = {{ {deep}a = 1 }}")), "line 1: nested too deep");
+        // What was between brackets before does not.
+        let many: String = (0..200).map(|n| format!("a.b.k{n} = [{{ c.d = 1 }}]\n")).collect();
+        assert!(parse(&many).is_ok());
     }
 }
