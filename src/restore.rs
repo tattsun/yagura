@@ -1288,10 +1288,10 @@ folder = \"/home/me/app\"
         assert_eq!(open, None);
         // The user has closed all tabs.
         keeper.end(Last::Nothing);
-        assert_eq!(start(Some(true), false).1, Some(one("/home/me")));
+        let (mut keeper, open) = start(Some(true), false);
+        assert_eq!(open, Some(one("/home/me")));
 
         // Never: also while yagura runs, and then again.
-        let (mut keeper, _) = start(Some(true), false);
         keeper.set(Some(false));
         assert!(!keeper.is_on() && lab.names().is_empty());
         keeper.set(Some(true));
