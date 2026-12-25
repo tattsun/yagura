@@ -211,6 +211,8 @@ ran do not come back.
   [`restore`](docs/configuration.md#startup) to `false`.
 - If a folder is gone, its pane starts in your home folder, and a line at the bottom says
   so.
+- If yagura crashes or is killed in the first 10 seconds, it does not open the same again,
+  in case that was the reason. What was open is then in a file that ends in `.bad`.
 - While yagura is open, another one starts with one new tab. When both have crashed or
   lost their power, start yagura twice to have both back. If you quit them, the one you
   quit last comes back.
