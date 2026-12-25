@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use winit::dpi::{LogicalSize, Position};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Fullscreen, Window, WindowAttributes};
 
@@ -146,9 +146,12 @@ impl Bounds {
         let attributes = attributes
             .with_inner_size(LogicalSize::new(self.size.0, self.size.1))
             .with_maximized(self.fills == Some(Fills::Maximized));
-        match self.at {
-            Some(at) => attributes.with_position(position(at)),
-            None => attributes,
+        let Some((x, y)) = self.at else { return attributes };
+        if cfg!(target_os = "macos") {
+            // For a new window, winit takes it for the place of what is below the title bar.
+            attributes.with_position(LogicalPosition::new(x, y + self.frame.1))
+        } else {
+            attributes.with_position(PhysicalPosition::new(x as i32, y as i32))
         }
     }
 
@@ -264,14 +267,6 @@ fn without(a: Rect, b: Rect) -> Vec<Rect> {
         Rect { x: right, y: both.y, w: a.x + a.w - right, h: both.h },
     ];
     parts.into_iter().filter(|part| part.w > 1.0 && part.h > 1.0).collect()
-}
-
-fn position((x, y): (f32, f32)) -> Position {
-    if cfg!(target_os = "macos") {
-        winit::dpi::LogicalPosition::new(x, y).into()
-    } else {
-        winit::dpi::PhysicalPosition::new(x as i32, y as i32).into()
-    }
 }
 
 /// The main one first, if there is one. Empty if the system does not say.
