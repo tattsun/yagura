@@ -190,8 +190,8 @@ impl Report {
             return None;
         }
         let number = |key: &str| {
-            let value = |pair: &'_ str| Some(pair.strip_prefix(key)?.strip_prefix('=')?.to_string());
-            let digits = signed.split(':').find_map(value)?;
+            let mut pairs = signed.split(':').filter_map(|pair| pair.split_once('='));
+            let (_, digits) = pairs.find(|(is, _)| *is == key)?;
             let fits = !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit());
             digits.parse::<u64>().ok().filter(|_| fits)
         };
@@ -317,23 +317,42 @@ pub mod tests {
     /// The valid ones in the specification, with their hashes.
     #[test]
     fn the_examples_can_be_read() {
-        let nvim = "bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt";
-        let long = format!("pid=74877:time=1795543200:argv={nvim}");
-        let dir = "pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==";
-        let wrap = "pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94";
-        let session = "/home/user/.local/state/nvim/sessions/8f2c1d.vim";
-        for (body, mac, words) in [
-            (&*long, "9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b", Some(&["nvim", "-S", session][..])),
-            (dir, "35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1", Some(&["lazygit"])),
-            (wrap, "e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65", Some(&["resume-wrap", "ssh", "devbox"])),
-            ("pid=74877:time=1795543200:clear=1", "c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93", None),
+        let nvim = "bnZpbQ==,LVM=,\
+            L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt";
+        let lazygit = "bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==";
+        let wrap = "cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94";
+        for (pid, keys, mac, words) in [
+            (
+                74877,
+                format!("argv={nvim}"),
+                "9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b",
+                "nvim -S /home/user/.local/state/nvim/sessions/8f2c1d.vim",
+            ),
+            (
+                74877,
+                "clear=1".into(),
+                "c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93",
+                "",
+            ),
+            (
+                74877,
+                format!("argv={lazygit}"),
+                "35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1",
+                "lazygit",
+            ),
+            (
+                90412,
+                format!("argv={wrap}"),
+                "e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65",
+                "resume-wrap ssh devbox",
+            ),
         ] {
-            assert_eq!(signed(body), format!("{body}:mac={mac}"));
+            let body = format!("pid={pid}:time={T}:{keys}");
+            assert_eq!(signed(&body), format!("{body}:mac={mac}"));
             let report = read(&format!("{body}:mac={mac}")).unwrap();
-            assert_eq!((report.pid.to_string(), report.time), (body[4..9].into(), T));
             // None of them is an agent.
-            assert_eq!(report.what, None);
-            assert_eq!(super::argv(body).as_deref(), words.map(|words| words.iter().map(|word| word.to_string()).collect::<Vec<_>>()).as_deref());
+            assert_eq!((report.pid, report.time, report.what), (pid, T, None));
+            assert_eq!(super::argv(&body).unwrap_or_default().join(" "), words);
         }
     }
 
@@ -375,9 +394,10 @@ pub mod tests {
         ];
         // All of these would be right without what is wrong with them.
         for wrong in [
-            "argv={}:argv={}", "argv={}:need=", "argv={}:cwd=", "argv={}:cwd=L2hv!", "argv={}:clear=1",
-            "argv={}:", "argv={}:x", "argv={}:X=1", "argv={}:x=a b", "argv={}:mac=1", "clear=1:argv={}",
-            "argv=,{}", "argv={},Zg=", "argv={},Zg===", "argv={},Zh==", "argv={},/w==", "argv={},Cg==",
+            "argv={}:argv={}", "argv={}:need=", "argv={}:cwd=", "argv={}:cwd=L2hv!", "argv={}:",
+            "argv={}:clear=1", "clear=1:argv={}", "argv={}:x", "argv={}:X=1", "argv={}:x=a b",
+            "argv={}:mac=1", "argv=,{}", "argv={},Zg=", "argv={},Zg===", "argv={},Zh==",
+            "argv={},/w==", "argv={},Cg==",
         ] {
             rejected.push(wrong.replace("{}", &codex));
         }
@@ -395,7 +415,8 @@ pub mod tests {
             recalls.report_at(body.as_bytes(), T);
             assert_eq!(of(&mut recalls, Agent::Codex), None, "{keys}");
         }
-        for right in ["argv={}", "argv={}:need=cwd,argv", "argv={}:later=1", "argv={},", "argv={},Zg"] {
+        let more = ["argv={}:need=cwd,argv", "argv={}:later=1", "argv={},", "argv={},Zg"];
+        for right in ["argv={}"].into_iter().chain(more) {
             let body = signed(&format!("pid=1:time={T}:{}", right.replace("{}", &codex)));
             assert!(read(&body).unwrap().what.is_some(), "{right}");
         }
@@ -431,9 +452,10 @@ pub mod tests {
         };
         let (claude, codex) = (Some((Agent::Claude, ID.into())), Some((Agent::Codex, ID.into())));
         assert_eq!(what(&["claude", "--resume", ID]), claude);
-        assert_eq!(what(&["/home/me/.local/bin/claude", "--model", "x", "--resume", ID, "--x"]), claude);
+        assert_eq!(what(&["/opt/claude", "--model", "x", "--resume", ID, "--x"]), claude);
         assert_eq!(what(&["codex", "resume", ID]), codex);
-        assert_eq!(what(&["/opt/codex-aarch64-apple-darwin", "resume", ID, "--no-daemon"]), codex);
+        let release = "/opt/codex-aarch64-apple-darwin";
+        assert_eq!(what(&[release, "resume", ID, "--no-daemon"]), codex);
         for other in [
             &["claude"][..], &["claude", "--continue"], &["claude", "--resume"], &["claude", ID],
             &["claude", "--resume", "$(reboot)"], &["claude", "--resume", &format!("{ID} ; ls")],

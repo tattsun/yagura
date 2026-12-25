@@ -1,15 +1,17 @@
 //! Going on with a conversation that an agent had with the user when yagura ended.
 //!
 //! yagura writes down which agent ran in a pane and, if that says so, in which conversation
-//! (see `recall`), and nothing else about it (see `restore`). The next time, there is a shell in the folder where the agent was, and an
-//! [`Offer`] in the frame of the pane: with one key, yagura types the command that goes on
-//! with it. The user sees the command, and it is in the history of the shell.
+//! (see `recall`), and nothing else about it (see `restore`). The next time, there is a
+//! shell in the folder where the agent was, and an [`Offer`] in the frame of the pane: with
+//! one key, yagura types the command that goes on with it. The user sees the command, and
+//! it is in the history of the shell.
 //!
 //! **Nothing is ever run that somebody else could have chosen.** The commands are the ones
-//! in here, whatever the file says, and nothing on a screen gets into them. yagura types
-//! one only if the user asks for it, into a shell that is at its prompt and into which
-//! nothing was typed yet: `claude --continue` after half an `rm ` would be another command.
-//! And never into cmd, which would run a `claude.bat` in the folder rather than the agent.
+//! in here, whatever the file says and whatever is on a screen. All that is ever added to
+//! them is an [`Id`], in which there is no place for more than a UUID. yagura types one only
+//! if the user asks for it, into a shell that is at its prompt and into which nothing was
+//! typed yet: `claude --continue` after half an `rm ` would be another command. And never
+//! into cmd, which would run a `claude.bat` in the folder rather than the agent.
 //!
 //! **Which conversation it is** may not be known. Both agents can go on with the latest one
 //! of a folder. That is the right one if there was only one of them there, and if none has
