@@ -8,7 +8,7 @@ pub type Rgb = [u8; 3];
 pub struct Palette {
     pub bg: Rgb,
     pub fg: Rgb,
-    /// None: it has the color of the project.
+    /// None: it has the color of the place it is in, like everything around it.
     pub cursor: Option<Rgb>,
     pub selection_bg: Rgb,
     pub ansi: [Rgb; 16],

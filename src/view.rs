@@ -25,7 +25,7 @@ use crate::pane::Rect;
 use crate::resume::Offer;
 use crate::shortcuts::Os;
 use crate::sidebar::{Button, Group, Scroll, Sidebar, TabRow, Waiting};
-use crate::theme::{Theme, Tint};
+use crate::theme::{Hue, Theme, Tint};
 use crate::title;
 
 /// The size of a new window, in logical pixels: with the usual font, the terminal
@@ -94,10 +94,12 @@ impl Areas {
     }
 }
 
-/// What everything around the terminals says. If it says the same as in the last
-/// frame, there is no need for another one.
+/// What everything around the terminals says, and in which color. If that is the same
+/// as in the last frame, there is no need for another one.
 #[derive(PartialEq)]
 pub struct Words {
+    /// Of the place that the focused pane is in.
+    color: Hue,
     /// Drawn as a sidebar, or at the top.
     sidebar: Sidebar,
     status: StatusLine,
@@ -542,6 +544,7 @@ impl WinState {
         let typing = self.search.is_some() || self.renaming.is_some();
         let elsewhere = popup || typing || self.pending_close.is_some();
         Words {
+            color: self.tabs[self.active].focused().seen.color,
             sidebar,
             status: self.status_words(),
             panes: self.pane_words(),
@@ -597,8 +600,7 @@ impl WinState {
         let areas = self.areas();
         let frames = Frames::of(areas.main, &self.gfx.metrics());
         let words = self.words();
-        let color = self.tabs[self.active].focused().seen.color;
-        let tint = self.theme.project(color);
+        let tint = self.theme.tint(words.color);
         let focused_match = self.search.as_ref().and_then(|search| search.focused.clone());
 
         let tab = &mut self.tabs[self.active];

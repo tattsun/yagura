@@ -88,14 +88,15 @@ these settings.
 Colors are strings like `"#1e1a26"`. One that cannot be read keeps its default.
 These are the colors of the terminal. Those of the sidebar, the frames and
 everything else around it are made from its background and text, so that they
-fit a light background as well as a dark one. Every project has a color that it
-keeps, and amber is for agents that wait for you.
+fit a light background as well as a dark one. Every Git repository has a color that
+it keeps, everywhere else it is the same gray, and amber is for agents that wait for
+you.
 
 | Setting | Type | Default | Meaning |
 |---|---|---|---|
 | `background` | string | `"#1e1a26"` | Background of the terminal. |
 | `foreground` | string | `"#ddd6e8"` | Text of the terminal. |
-| `cursor` | string | the color of the project | The cursor. |
+| `cursor` | string | the color of the repository, or gray | The cursor. |
 | `selection_background` | string | `"#453d55"` | Background of selected text. |
 | `palette` | array of strings | the colors below | The 16 ANSI colors: black, red, green, yellow, blue, magenta, cyan and white, then their bright versions. A shorter list changes only the first ones. |
 

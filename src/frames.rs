@@ -338,6 +338,7 @@ mod tests {
     use super::*;
     use crate::canvas::tests::{Monospace, metrics, metrics_in};
     use crate::color::Palette;
+    use crate::theme::Hue;
     use crate::pane::{Layout, SplitDir};
 
     fn area(w: f32, h: f32) -> Rect {
@@ -419,7 +420,7 @@ mod tests {
             let frames = Frames::of(area(794.0, 711.0), &m);
             let mut measure = Monospace(15.0);
             let mut c = Canvas::new(m, &mut measure);
-            draw(&frames, &[pane], theme.project(0), &theme, &mut c);
+            draw(&frames, &[pane], theme.tint(Hue::Project(0)), &theme, &mut c);
             let mut end = 0.0;
             let mut labels = c.picture.layers[0].labels.clone();
             labels.sort_by(|a, b| a.x.total_cmp(&b.x));
