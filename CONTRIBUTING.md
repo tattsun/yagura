@@ -169,6 +169,10 @@ macOS; [the README](README.md#keys) has the others.
     no card. The ✓ goes away when you look at the tab.
   - No ✓ if you watch it finish, if you only start it, or if you type half a request
     and go to another tab. Nor if you make the window larger and smaller for a while.
+  - Under `[notifications]`, with `done = false`, there is the ✓ but no notification, and
+    one that waits right after that still comes at once. With `sound = true`, they can be
+    heard, except while the system is not to disturb you.
+  - A tab called `<b>x</b> &lt; \074b` (Ctrl+B and `,`) has that name in the notification.
   - ⌘J goes to the next tab that waits, has failed or is done.
   - All that with an agent that reports what it does (Claude Code or Codex), and with
     one that does not. If the first fails, there is a red ✗ instead of the ✓.
