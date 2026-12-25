@@ -239,7 +239,8 @@ Good to know:
   - An address ends at the first character that is not ASCII, because Japanese goes on
     right after it, without a space. One that a program breaks into lines itself is only
     whole if the program says that it is one link (OSC 8 with an `id`).
-  - On Linux, `xdg-open` opens it, which comes with most desktops (`xdg-utils`).
+  - On Linux, `xdg-open` opens it, which comes with most desktops and with the `.deb`
+    (`xdg-utils`).
 - **Panes with the mouse**: drag a tab onto a pane to put it next to that pane, on the
   side that the mouse is nearest to. Drag a pane by its name, which is in its frame,
   to put it next to another one, or onto the tabs to make it a tab of its own. You see

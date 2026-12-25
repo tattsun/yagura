@@ -47,7 +47,8 @@ recommends="
 # is no graphics card. And yagura does not start if the system has no font at all. In
 # this package, there is a monospaced one.
 depends_too="libgl1-mesa-dri, fonts-dejavu-core"
-recommends_too="mesa-vulkan-drivers | vulkan-icd"
+# The last one has xdg-open, which opens links.
+recommends_too="mesa-vulkan-drivers | vulkan-icd, xdg-utils"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
