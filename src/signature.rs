@@ -23,6 +23,7 @@ const BEFORE_EXPONENT: [u8; 2] = [0x02, 0x03];
 
 pub type Signature = [u8; SIZE];
 
+#[derive(PartialEq)]
 pub struct PublicKey {
     modulus: [u8; SIZE],
 }
