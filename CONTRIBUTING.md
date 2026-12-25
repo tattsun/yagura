@@ -158,6 +158,9 @@ macOS; [the README](README.md#keys) has the others.
   - Quit, and start yagura again: all is where it was, the same pane has the focus, and
     `vim` is a shell. No tab has a mark, and there is no notification.
   - The same after killing yagura (`kill -9`, or the Task Manager) a few seconds later.
+  - The window is where it was, and maximized or full screen if it was. Leave that: it is
+    as large as before. With a lower resolution, or without the screen it was on, all of
+    it can be seen. The sidebar is as wide as you have dragged it.
   - Delete one of the folders in between: its pane is at home, and there is a line at the
     bottom.
   - `exit` in the last tab: there is one new tab the next time.

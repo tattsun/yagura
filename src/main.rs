@@ -7,6 +7,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod agent;
+mod bounds;
 mod browser;
 mod canvas;
 mod chrome;
@@ -81,7 +82,6 @@ use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{Term, TermMode, point_to_viewport, viewport_to_point};
 use alacritty_terminal::vte::ansi::CursorShape;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
 use winit::event::{
     ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
@@ -91,6 +91,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 
 use agent::{Question, State};
+use bounds::{Bounds, Follower};
 use canvas::{Hit, Picture};
 use color::{Palette, Rgb};
 use config::{Config, Loaded, Message, StartupCfg};
@@ -1053,6 +1054,8 @@ struct WinState {
     restarts: bool,
     /// Writes down what is open, for the next time.
     keeper: Keeper,
+    /// Knows how large the window is and where.
+    follower: Follower,
     /// What was open when the user closed the window. After that, the shells end one by
     /// one.
     parting: Option<restore::Open>,
@@ -1628,7 +1631,20 @@ impl WinState {
                 panes: panes.collect(),
             }
         });
-        restore::Open { tabs: tabs.collect(), active: self.active }
+        // A width in the settings is the one for the next time.
+        let dragged = self.sidebar_px.filter(|_| self.config.ui.sidebar_width.is_none());
+        restore::Open {
+            window: Some(self.follower.bounds()),
+            sidebar: dragged.map(|_| self.sidebar_w() / self.gfx.scale()),
+            tabs: tabs.collect(),
+            active: self.active,
+        }
+    }
+
+    /// The same, right before it is gone.
+    fn open_at_last(&mut self) -> restore::Open {
+        self.follower.finish(&self.window);
+        self.open_now()
     }
 
     /// Open what was open the last time. Only shells are started, whatever ran there.
@@ -2064,7 +2080,7 @@ impl WinState {
                 .is_some_and(|index| self.close_pane(index, pane_id)),
             CloseTarget::Window | CloseTarget::Restart => {
                 self.restarts = matches!(target, CloseTarget::Restart);
-                self.parting = Some(self.open_now());
+                self.parting = Some(self.open_at_last());
                 for tab in &self.tabs {
                     for pane in &tab.panes {
                         pane.session.shutdown();
@@ -3235,9 +3251,10 @@ impl ApplicationHandler<UserEvent> for App {
         });
         let palette = config.palette();
 
-        let attrs = Window::default_attributes()
-            .with_title("yagura")
-            .with_inner_size(LogicalSize::new(view::WINDOW.0, view::WINDOW.1));
+        let (keeper, open) = Keeper::start(restore, self.afresh);
+        let last = open.as_ref().and_then(|open| open.window);
+        let bounds = last.unwrap_or(Bounds::new(view::WINDOW)).for_screens(event_loop);
+        let attrs = bounds.apply(Window::default_attributes().with_title("yagura"));
         // Option acts as Meta (ESC prefix), like other terminals; without this
         // Option+b would compose "∫" instead of moving by word.
         #[cfg(target_os = "macos")]
@@ -3271,6 +3288,7 @@ impl ApplicationHandler<UserEvent> for App {
             attrs.with_name("yagura", "yagura")
         };
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        bounds.settle(&window, event_loop);
         window.set_ime_allowed(true);
 
         let gfx = gfx::block_on(Gfx::new(
@@ -3305,7 +3323,8 @@ impl ApplicationHandler<UserEvent> for App {
             key_list: None,
             corner: None,
             restarts: false,
-            keeper: Keeper::default(),
+            keeper,
+            follower: Follower::new(bounds),
             parting: None,
             died: false,
             typed_at: None,
@@ -3349,11 +3368,15 @@ impl ApplicationHandler<UserEvent> for App {
             wakeups: 0,
             stats_since: Instant::now(),
         };
-        // Not before now: if there is no window, nothing is wrong with what was open.
-        let (keeper, open) = Keeper::start(restore, self.afresh);
-        ws.keeper = keeper;
         if let Some(open) = open {
-            ws.bring_back(&self.proxy, open);
+            if ws.config.ui.sidebar_width.is_none() {
+                ws.sidebar_px = open.sidebar.map(|width| width * ws.gfx.scale());
+            }
+            if !open.tabs.is_empty() {
+                // Not before now: if there is no window, nothing is wrong with the tabs.
+                ws.keeper.trying();
+                ws.bring_back(&self.proxy, open);
+            }
         }
         if ws.tabs.is_empty() {
             ws.new_tab(&self.proxy, shell::default_profile());
@@ -3375,15 +3398,12 @@ impl ApplicationHandler<UserEvent> for App {
     /// The last that yagura gets to do, also when macOS ends it.
     fn exiting(&mut self, _: &ActiveEventLoop) {
         let Some(ws) = &mut self.win else { return };
+        let open = ws.parting.take().unwrap_or_else(|| ws.open_at_last());
         // It can take a moment, and there is nothing left to see.
         ws.window.set_visible(false);
         let ended = if ws.restarts { Ended::Restart } else { Ended::Quit };
-        ws.keeper.end(match ws.parting.take() {
-            Some(open) => Last::Open(open, ended),
-            None if !ws.tabs.is_empty() => Last::Open(ws.open_now(), ended),
-            None if ws.died => Last::AsItWas,
-            None => Last::Nothing,
-        });
+        let died = open.tabs.is_empty() && ws.died;
+        ws.keeper.end(if died { Last::AsItWas } else { Last::Open(open, ended) });
         ws.toasts.end();
         // The yagura that takes this one's place may start in here, and brings back what
         // has just been written down.
@@ -3519,15 +3539,18 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Resized(size) => {
                 // Windows never reports a window as occluded, but a minimized
                 // one as empty.
+                ws.follower.changed(Instant::now());
                 ws.set_visible(size.width > 0 && size.height > 0);
                 ws.gfx.resize(size.width, size.height);
                 ws.unaim();
                 ws.resize_sessions();
                 ws.window.request_redraw();
             }
+            WindowEvent::Moved(_) => ws.follower.changed(Instant::now()),
             // Moved to a display with a different scale (e.g. Retina to a 1x
             // external monitor): font metrics are in physical px, so redo them.
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                ws.follower.changed(Instant::now());
                 ws.rescale(scale_factor as f32);
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -4222,6 +4245,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // The focus may have gone to a pane in copy mode, or left one.
         ws.sync_ime();
+        if ws.follower.deadline().is_some_and(|due| due <= now) {
+            ws.follower.look(&ws.window);
+        }
         if ws.keeper.wants_to_see(now) {
             let open = ws.open_now();
             ws.keeper.saw(open, now);
@@ -4253,7 +4279,8 @@ impl ApplicationHandler<UserEvent> for App {
         let turn_wake = turn_due.filter(|due| *due > now);
         let key_due = [ws.prefix.deadline(now), ws.numbers_until, corner.filter(|at| *at > now)];
         let due = [tick, cursor_wake, rebuild_wake, turn_wake, ws.minute_due(), ws.front_at];
-        let due = due.into_iter().chain(key_due).chain([ws.keeper.deadline()]);
+        let written_due = [ws.keeper.deadline(), ws.follower.deadline()];
+        let due = due.into_iter().chain(key_due).chain(written_due);
         match due.flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),

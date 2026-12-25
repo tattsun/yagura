@@ -178,7 +178,7 @@ mod tests {
             focus: 0,
             panes: vec![pane],
         };
-        restore::Open { tabs: panes.into_iter().map(tab).collect(), active: 0 }
+        restore::Open { tabs: panes.into_iter().map(tab).collect(), ..restore::Open::default() }
     }
 
     fn commands(panes: Vec<restore::Pane>) -> Vec<Option<&'static str>> {
