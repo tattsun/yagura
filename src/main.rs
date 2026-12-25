@@ -3819,12 +3819,13 @@ impl ApplicationHandler<UserEvent> for App {
         // is running, and titles lag the output that comes with a new program;
         // otherwise sleep until the next event.
         let tick = ws.needs_ticks().then(|| now + Duration::from_millis(500));
-        // A rebuild already due waits on the redraw requested above, not on a
+        // What is already due waits on the redraw requested above, not on a
         // timer that would fire again right away.
+        let cursor_wake = cursor_due.filter(|due| *due > now);
         let rebuild_wake = rebuild_due.filter(|due| *due > now);
         let turn_wake = turn_due.filter(|due| *due > now);
         let key_due = [ws.prefix.deadline(now), ws.numbers_until, corner.filter(|at| *at > now)];
-        let due = [tick, cursor_due, rebuild_wake, turn_wake, ws.minute_due()];
+        let due = [tick, cursor_wake, rebuild_wake, turn_wake, ws.minute_due()];
         let due = due.into_iter().chain(key_due);
         match due.flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),

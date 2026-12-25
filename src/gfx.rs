@@ -1059,6 +1059,9 @@ impl Gfx {
             }
         }
         gpu.queue.submit(Some(encoder.finish()));
+        // With Wayland, the next request to draw then waits until this frame was shown.
+        // Without this, `present` waits for that, and a window that nobody can see hangs.
+        self.window.pre_present_notify();
         gpu.queue.present(frame);
         true
     }
