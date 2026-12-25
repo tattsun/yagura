@@ -470,6 +470,9 @@ pub mod tests {
             (b"one\x1b[31mtwo\x1b]7501;state=working:msg=UnVu\x07three\x1b]7501;state=idle\x1b\\", &["Working Run", "Idle "]),
             (b"\x1b]7501;?\x07", &["Query"]),
             (b"\x1b]7501; ? \x1b\\", &["Query"]),
+            // Whether that is right is not decided here.
+            (b"a\x1b]7577;pid=1:x\x1b\\b\x1b]7577;?\x07", &["Recall([112, 105, 100, 61, 49, 58, 120])", "Recall([63])"]),
+            (b"\x1b]7577;pid=1\x18\x1b]757;?\x07\x1b]75777;?\x07", &[]),
             // Our own answer, back from a shell that repeats it, is no question.
             (ANSWER.as_bytes(), &[]),
             // It ends in the middle, and something else begins.
