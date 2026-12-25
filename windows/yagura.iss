@@ -64,6 +64,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\icon.ico"; DestDir: "{app}"; DestName: "yagura.ico"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -73,6 +74,15 @@ Source: "..\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; %USERPROFILE% at launch, so this is right for all-users installs too.
 Name: "{autoprograms}\yagura"; Filename: "{app}\yagura.exe"; WorkingDir: "%USERPROFILE%"
 Name: "{autodesktop}\yagura"; Filename: "{app}\yagura.exe"; WorkingDir: "%USERPROFILE%"; Tasks: desktopicon
+
+[Registry]
+; Who notifications are from (src/toast/windows.rs), by the name and the icon that they
+; have then. From somebody who is not registered, Windows shows none. HKA is the user, or
+; all of them. The shortcuts do not have this AppUserModelID: yagura would have to run with
+; it as well then, and to the taskbar, one that is pinned already would be another program.
+#define Identity "Software\Classes\AppUserModelId\BettaLab.yagura"
+Root: HKA; Subkey: "{#Identity}"; ValueType: string; ValueName: "DisplayName"; ValueData: "yagura"; Flags: uninsdeletekey
+Root: HKA; Subkey: "{#Identity}"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\yagura.ico"
 
 [Run]
 Filename: "{app}\yagura.exe"; WorkingDir: "{%USERPROFILE}"; Description: "{cm:LaunchProgram,yagura}"; Flags: nowait postinstall skipifsilent
