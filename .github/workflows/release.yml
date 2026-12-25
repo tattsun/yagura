@@ -4,6 +4,7 @@ name: Release build
 #   macOS: yagura.app, signed with a Developer ID and notarized (universal:
 #          Apple silicon and Intel)
 #   Windows: an installer (Inno Setup) with yagura.exe
+#   Linux: a .deb and a .tar.gz, for x86_64 and for arm64
 #
 #   push of a v* tag  A release, which releases/latest points at. The tag equals
 #                     the version in Cargo.toml and is on a commit in main. A
@@ -22,6 +23,7 @@ name: Release build
 #               Windows it only sees the size and the SHA-256, for the list below.
 #   publish     The only job that can make a release. It too only compares the
 #               files with their checksums and puts them there.
+# What is for Linux is not signed: it goes from build-linux right to publish.
 # Jobs that run code of dependencies use no cache, so that nothing gets in from
 # other runs.
 #
@@ -29,10 +31,11 @@ name: Release build
 # update themselves (src/update.rs). There is no release without it: if UPDATE_KEY is
 # missing, or belongs to none of the public keys in src/update-keys.pem, that stops the
 # release before anything is published. A pre-release has no list, but shows whether it
-# would work. Between the jobs, "none" says that there is no list, or no public key in
+# would work. The files for Linux are not on it, since yagura does not update itself
+# there. Between the jobs, "none" says that there is no list, or no public key in
 # the app, which would not need one. An empty value is a mistake.
 #
-# A job may end without ever getting a macOS runner. A release waits for both
+# A job may end without ever getting a macOS runner. A release waits for all three
 # systems, so run the failed job again.
 #
 # To make a release, raise the version in Cargo.toml, merge that into main, and
@@ -70,8 +73,8 @@ defaults:
   run:
     shell: bash
 
-# Built into yagura: only a version for a tag updates itself (see src/update.rs). It has
-# an effect in the two build jobs only.
+# Built into yagura: only a version for a tag updates itself (see src/update.rs), and
+# none on Linux. It has an effect in the build jobs only.
 env:
   YAGURA_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
 
@@ -438,8 +441,63 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # ci.yml does the same for a pull request, and tries what comes out.
+  build-linux:
+    needs: [deps, check-tag]
+    if: ${{ !failure() && !cancelled() }}
+    strategy:
+      matrix:
+        # The oldest that GitHub has, because yagura needs the glibc of the system it is
+        # built on, or a newer one. GitHub removes them on 2027-04-17. With 24.04 in
+        # their place, yagura would not run on Debian 12 and Ubuntu 22.04 any more.
+        include:
+          - arch: x86_64
+            os: ubuntu-22.04
+          - arch: arm64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    # Each of the two sets its own ones.
+    outputs:
+      x86_64_deb: ${{ steps.hash.outputs.x86_64_deb }}
+      x86_64_tar: ${{ steps.hash.outputs.x86_64_tar }}
+      arm64_deb: ${{ steps.hash.outputs.arm64_deb }}
+      arm64_tar: ${{ steps.hash.outputs.arm64_tar }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: ./scripts/ci-install-rust.sh
+
+      # Also checks which libraries yagura needs.
+      - name: Build and pack
+        run: ./linux/package.sh dist
+
+      - name: Hash
+        id: hash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          DEB="$(sha256sum "dist/yagura-linux-$ARCH.deb" | cut -d' ' -f1)"
+          TAR="$(sha256sum "dist/yagura-linux-$ARCH.tar.gz" | cut -d' ' -f1)"
+          echo "${ARCH}_deb=$DEB" | tee -a "$GITHUB_OUTPUT"
+          echo "${ARCH}_tar=$TAR" | tee -a "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yagura-linux-${{ matrix.arch }}
+          path: |
+            dist/yagura-linux-${{ matrix.arch }}.deb
+            dist/yagura-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
-    needs: [build-windows, sign-macos]
+    needs: [build-windows, build-linux, sign-macos]
     # As for sign-macos: nothing is published unless every job has succeeded.
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
@@ -470,6 +528,16 @@ jobs:
           path: dist
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: yagura-linux-x86_64
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: yagura-linux-arm64
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ needs.sign-macos.outputs.list_sha256 != 'none' }}
         with:
           name: yagura-update
@@ -481,17 +549,25 @@ jobs:
         env:
           WINDOWS_SHA256: ${{ needs.build-windows.outputs.sha256 }}
           MACOS_SHA256: ${{ needs.sign-macos.outputs.sha256 }}
+          X86_64_DEB: ${{ needs.build-linux.outputs.x86_64_deb }}
+          X86_64_TAR: ${{ needs.build-linux.outputs.x86_64_tar }}
+          ARM64_DEB: ${{ needs.build-linux.outputs.arm64_deb }}
+          ARM64_TAR: ${{ needs.build-linux.outputs.arm64_tar }}
           LIST_SHA256: ${{ needs.sign-macos.outputs.list_sha256 }}
         run: |
           cd dist
           {
             echo "$MACOS_SHA256  yagura-macos.zip"
             echo "$WINDOWS_SHA256  yagura-windows-setup.exe"
+            echo "$X86_64_DEB  yagura-linux-x86_64.deb"
+            echo "$X86_64_TAR  yagura-linux-x86_64.tar.gz"
+            echo "$ARM64_DEB  yagura-linux-arm64.deb"
+            echo "$ARM64_TAR  yagura-linux-arm64.tar.gz"
             [ "$LIST_SHA256" = none ] || echo "$LIST_SHA256  yagura-update.txt"
           } > SHA256SUMS.txt
           cat SHA256SUMS.txt
           # Let no empty or malformed value through.
-          if grep -qvE '^[0-9a-f]{64}  [a-z.-]+$' SHA256SUMS.txt; then
+          if grep -qvE '^[0-9a-f]{64}  [a-z0-9_.-]+$' SHA256SUMS.txt; then
             echo "::error::Malformed checksum from the build jobs"
             exit 1
           fi
@@ -511,7 +587,10 @@ jobs:
           ATTESTED: ${{ !github.event.repository.private }}
           LIST_SHA256: ${{ needs.sign-macos.outputs.list_sha256 }}
         run: |
-          FILES=(dist/yagura-macos.zip dist/yagura-windows-setup.exe dist/SHA256SUMS.txt)
+          FILES=(dist/yagura-macos.zip dist/yagura-windows-setup.exe
+            dist/yagura-linux-x86_64.deb dist/yagura-linux-x86_64.tar.gz
+            dist/yagura-linux-arm64.deb dist/yagura-linux-arm64.tar.gz
+            dist/SHA256SUMS.txt)
           [ "$LIST_SHA256" = none ] || FILES+=(dist/yagura-update.txt)
           case "$GITHUB_REF_NAME" in
             v*-*) FLAGS=(--prerelease --latest=false) ;;
@@ -523,8 +602,12 @@ jobs:
             echo "- **Windows**: \`yagura-windows-setup.exe\` (x64, Windows 10 1809 or later). Installs for the"
             echo "  current user by default, without administrator rights. The installer is not signed: if"
             echo "  SmartScreen stops it, choose \"More info\" and then \"Run anyway\"."
+            echo "- **Linux**: \`yagura-linux-x86_64.deb\` or \`yagura-linux-arm64.deb\` for Debian 12, Ubuntu"
+            echo "  22.04 and later (\`sudo apt install ./yagura-linux-x86_64.deb\`), and a \`.tar.gz\` of each for"
+            echo "  other systems with glibc 2.35 or later."
             echo
-            echo "SHA-256 checksums are in \`SHA256SUMS.txt\` (\`shasum -a 256 --ignore-missing -c SHA256SUMS.txt\`)."
+            echo "SHA-256 checksums are in \`SHA256SUMS.txt\` (\`shasum -a 256 --ignore-missing -c SHA256SUMS.txt\`,"
+            echo "on Linux \`sha256sum --ignore-missing -c SHA256SUMS.txt\`)."
             [ "$LIST_SHA256" = none ] || echo "\`yagura-update.txt\` is for yagura itself, to update."
             if [ "$ATTESTED" = true ]; then
               echo "To check that a file was built by GitHub Actions in this repository:"

@@ -6,6 +6,8 @@ eyes. They sit a little to the right: he is looking sideways.
     assets/icon.png  1024x1024 on the macOS icon grid
     assets/icon-16.png, icon-32.png, icon-64.png  the same at the sizes that
                      macos/bundle.sh does not scale down from icon.png
+    assets/icon-48.png, icon-128.png, icon-256.png, icon-512.png  the same at the
+                     other sizes that linux/package.sh takes
     assets/icon.ico  16-256px for Windows: the tile fills the canvas
     assets/wizard-small.png  the same at 147px for the installer's wizard pages
 
@@ -39,6 +41,13 @@ MAC = [
     ("icon-16.png", 14, 16),
     ("icon-32.png", 26, 32),
     ("icon-64.png", 52, 64),
+]
+# Icons that are square take up as much of the canvas on GNOME as on macOS.
+LINUX = [
+    ("icon-48.png", 38, 48),
+    ("icon-128.png", 104, 128),
+    ("icon-256.png", 206, 256),
+    ("icon-512.png", 412, 512),
 ]
 ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 WIZARD = 147  # Inno Setup's own default WizardSmallImageFile
@@ -184,7 +193,7 @@ def draw(width, canvas=None):
 
 
 def main():
-    for name, width, canvas in MAC:
+    for name, width, canvas in MAC + LINUX:
         draw(width, canvas).save(HERE / name)
 
     frames = [draw(size) for size in ICO_SIZES]

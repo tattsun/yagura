@@ -63,7 +63,7 @@ pub use windows::find;
 #[cfg(target_os = "macos")]
 pub use macos::find;
 
-/// Yagura has no installer for Linux.
+/// Yagura does not replace itself on Linux.
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn find(_: &Store) -> Result<Box<dyn Install>, &'static str> {
     Err("there is no installer for this system")

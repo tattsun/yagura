@@ -2824,6 +2824,13 @@ impl ApplicationHandler<UserEvent> for App {
             };
             attrs.with_window_icon(icon(16.0)).with_taskbar_icon(icon(32.0))
         };
+        // As linux/yagura.desktop is called, which has the icon for this window. With X11,
+        // that is its name anyway. This sets it for both.
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let attrs = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attrs.with_name("yagura", "yagura")
+        };
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         window.set_ime_allowed(true);
 

@@ -249,8 +249,9 @@ fn a_release_stops_if_it_cannot_be_signed() {
     stops("v0.4.0", &key.0, &key.1, WINDOWS, "");
 }
 
-/// The job that publishes runs on Linux. It takes the list along, or nothing if the
-/// signing job has said so.
+/// The job that publishes runs on Linux. It takes all files that the other jobs have
+/// made, and no others. It takes the list along, or nothing if the signing job has said
+/// so.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_list_is_published_with_the_files() {
@@ -265,27 +266,43 @@ fn the_list_is_published_with_the_files() {
         let output = Command::new("sha256sum").arg(file).output().unwrap();
         String::from_utf8(output.stdout).unwrap()[..64].to_string()
     };
-    for (name, contents) in [
-        ("dist/yagura-macos.zip", "for macOS"),
-        ("dist/yagura-windows-setup.exe", "for Windows"),
-        ("dist/yagura-update.txt", "the list"),
-    ] {
-        job.write(name, contents);
-    }
-    let mac = sum(job.0.join("dist/yagura-macos.zip"));
-    let windows = sum(job.0.join("dist/yagura-windows-setup.exe"));
+    let files = [
+        ("MACOS_SHA256", "dist/yagura-macos.zip"),
+        ("WINDOWS_SHA256", "dist/yagura-windows-setup.exe"),
+        ("X86_64_DEB", "dist/yagura-linux-x86_64.deb"),
+        ("X86_64_TAR", "dist/yagura-linux-x86_64.tar.gz"),
+        ("ARM64_DEB", "dist/yagura-linux-arm64.deb"),
+        ("ARM64_TAR", "dist/yagura-linux-arm64.tar.gz"),
+    ];
+    let made = files.map(|(variable, file)| {
+        job.write(file, file);
+        (variable, sum(job.0.join(file)))
+    });
+    job.write("dist/yagura-update.txt", "the list");
     let list = sum(job.0.join("dist/yagura-update.txt"));
-    let verify = |list: &str| {
-        let sums = [("MACOS_SHA256", &*mac), ("WINDOWS_SHA256", &*windows), ("LIST_SHA256", list)];
+    // With one of the others replaced, if there is one.
+    let verify_with = |list: &str, other: Option<(usize, &str)>| {
+        let mut sums: Vec<_> = made.iter().map(|(variable, sum)| (*variable, &**sum)).collect();
+        if let Some((index, sum)) = other {
+            sums[index].1 = sum;
+        }
+        sums.push(("LIST_SHA256", list));
         job.run("Verify checksums", &sums).worked
     };
+    let verify = |list: &str| verify_with(list, None);
     // Nothing that is missing or wrong passes for "there is none".
-    assert!(!verify("") && !verify("None") && !verify(&mac));
+    assert!(!verify("") && !verify("None") && !verify(&made[0].1));
+    for index in 0..files.len() {
+        assert!(!verify_with("none", Some((index, ""))));
+        assert!(!verify_with("none", Some((index, "none"))));
+        assert!(!verify_with("none", Some((index, &list))));
+    }
 
     for (list, expected) in [("none", false), (&*list, true)] {
         assert!(verify(list));
         let sums = fs::read_to_string(job.0.join("dist/SHA256SUMS.txt")).unwrap();
         assert_eq!(sums.contains("yagura-update.txt"), expected);
+        assert_eq!(sums.lines().count(), files.len() + usize::from(expected));
         let publish = [
             ("LIST_SHA256", list),
             ("GITHUB_REF_NAME", "v0.4.0"),
@@ -296,10 +313,11 @@ fn the_list_is_published_with_the_files() {
         assert!(outcome.worked, "{}", outcome.log);
         let arguments = fs::read_to_string(job.0.join("arguments")).unwrap();
         assert!(arguments.starts_with("release\ncreate\nv0.4.0\n--verify-tag\n--latest\n"));
-        let files: Vec<_> = arguments.lines().filter(|line| line.starts_with("dist/")).collect();
-        let mut all =
-            vec!["dist/yagura-macos.zip", "dist/yagura-windows-setup.exe", "dist/SHA256SUMS.txt"];
+        let published: Vec<_> =
+            arguments.lines().filter(|line| line.starts_with("dist/")).collect();
+        let mut all = files.map(|(_, file)| file).to_vec();
+        all.push("dist/SHA256SUMS.txt");
         all.extend(expected.then_some("dist/yagura-update.txt"));
-        assert_eq!(files, all);
+        assert_eq!(published, all);
     }
 }

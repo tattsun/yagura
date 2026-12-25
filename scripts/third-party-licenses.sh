@@ -1,8 +1,8 @@
 #!/bin/sh
 # Collects the name, version, license, copyright notices and license text of
-# every crate that ends up in what we distribute (the .app for macOS and the
-# installer for Windows), and of the Rust standard library, in
-# THIRD-PARTY-LICENSES.txt. Both ship it next to LICENSE.
+# every crate that ends up in what we distribute (the .app for macOS, the installer
+# for Windows and the packages for Linux), and of the Rust standard library, in
+# THIRD-PARTY-LICENSES.txt. All of them ship it next to LICENSE.
 #
 #   scripts/third-party-licenses.sh            write it anew (make licenses)
 #   scripts/third-party-licenses.sh --check    does it match Cargo.lock? (make check-licenses)
@@ -55,7 +55,8 @@ std_tree() {
         --config "source.rust-src.directory='$library/vendor'"
 }
 
-for t in "macOS aarch64-apple-darwin" "macOS x86_64-apple-darwin" "Windows x86_64-pc-windows-msvc"; do
+for t in "macOS aarch64-apple-darwin" "macOS x86_64-apple-darwin" "Windows x86_64-pc-windows-msvc" \
+    "Linux x86_64-unknown-linux-gnu" "Linux aarch64-unknown-linux-gnu"; do
     # shellcheck disable=SC2086
     tree $t
     # shellcheck disable=SC2086
@@ -156,17 +157,17 @@ rule="==========================================================================
 {
     cat <<EOS
 yagura is distributed under the MIT license; see the file LICENSE next to this
-one. The yagura.app for macOS and the yagura.exe for Windows also contain the
-Rust packages listed here and the Rust standard library, each under its own
-license. Where a package offers a choice of licenses, the one used is MIT if it
-is among them. The notices and texts follow the list.
+one. The yagura.app for macOS, the yagura.exe for Windows and the yagura for Linux
+also contain the Rust packages listed here and the Rust standard library, each
+under its own license. Where a package offers a choice of licenses, the one used
+is MIT if it is among them. The notices and texts follow the list.
 
 Made by scripts/third-party-licenses.sh from Cargo.lock. Do not edit.
 
 EOS
-    printf '%-46s %-18s %s\n' "PACKAGE" "PART OF" "LICENSE"
-    printf '%-46s %-18s %s\n' "Rust standard library $rust" "Windows, macOS" "MIT OR Apache-2.0, and others"
-    awk -F'|' '{ printf "%-46s %-18s %s\n", $1, $3, $2 }' "$tmp/list"
+    printf '%-46s %-22s %s\n' "PACKAGE" "PART OF" "LICENSE"
+    printf '%-46s %-22s %s\n' "Rust standard library $rust" "Linux, Windows, macOS" "MIT OR Apache-2.0, and others"
+    awk -F'|' '{ printf "%-46s %-22s %s\n", $1, $3, $2 }' "$tmp/list"
     printf '\n%s\n%s\n%s\n\n' "$rule" "Rust standard library $rust" "$rule"
     cat "$tmp/std"
     while read -r id; do

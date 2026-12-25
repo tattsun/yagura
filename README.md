@@ -64,11 +64,43 @@ version 1809 or later.
 
 ### Linux
 
-There is no download; [build it from source](CONTRIBUTING.md#build).
+| | |
+|---|---|
+| Debian 12, Ubuntu 22.04 or later | `yagura-linux-x86_64.deb`, or `yagura-linux-arm64.deb` for ARM |
+| Others with glibc 2.35 or later | `yagura-linux-x86_64.tar.gz`, or `yagura-linux-arm64.tar.gz` for ARM |
+
+yagura is then in the list of applications, and `yagura` starts it from a shell.
+
+**The `.deb`** brings the libraries it needs:
+
+```sh
+sudo apt install ./yagura-linux-x86_64.deb
+sudo apt remove yagura                       # to uninstall it
+```
+
+**The `.tar.gz`** has the same files, for your `~/.local` or for `/usr/local`:
+
+```sh
+mkdir -p ~/.local
+tar -xzf yagura-linux-x86_64.tar.gz -C ~/.local --strip-components=1
+```
+
+- If `~/.local/bin` is new, log out and in again, so that your desktop looks there.
+- It needs what a desktop usually has: the libraries of X11 (with Xcursor and Xi) or
+  Wayland, xkbcommon, and Vulkan or EGL with a driver, and at least one font.
+- To uninstall it:
+
+  ```sh
+  cd ~/.local
+  rm -r bin/yagura share/applications/yagura.desktop share/doc/yagura
+  rm share/icons/hicolor/*/apps/yagura.png
+  ```
+
+Uninstalling keeps your settings.
 
 You will probably want to set a font: yagura looks for one that is named
-`monospace`, and if there is none, the characters do not line up. In
-`~/.config/yagura/yagura.toml`:
+`monospace`, and if there is none, the characters do not line up. The `.deb` brings
+the one below. In `~/.config/yagura/yagura.toml`:
 
 ```toml
 [font]
@@ -78,7 +110,9 @@ family = "DejaVu Sans Mono"
 ### Updates
 
 On macOS and Windows, yagura can update itself. It asks you first, with a few words at
-the right end of the line at the bottom, and does nothing before you answer.
+the right end of the line at the bottom, and does nothing before you answer. On Linux,
+it neither updates itself nor looks for new versions: install a new one like the first
+one.
 
 - **Use**: it looks for a new version when it starts and once a day, and downloads it.
   Then the same place says so. The new version is installed when you restart yagura
@@ -123,6 +157,7 @@ pre-release on the [list of all releases](https://github.com/tattsun/yagura/rele
 
 ```sh
 shasum -a 256 --ignore-missing -c SHA256SUMS.txt   # macOS
+sha256sum --ignore-missing -c SHA256SUMS.txt       # Linux
 ```
 
 ```powershell
