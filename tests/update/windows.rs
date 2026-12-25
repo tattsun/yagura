@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::super::super::install::windows::{KEY, Program, find, is_same};
+use super::super::super::token;
 use super::*;
 
 #[test]
@@ -57,6 +58,13 @@ fn only_a_yagura_that_was_installed_for_this_user_is_replaced() {
     assert!(!is_same(folder, r"C:\Users\me\AppData\Local\Programs\"));
     assert!(!is_same(folder, r"C:\Program Files\yagura\"));
     assert!(!is_same(folder, "") && !is_same(Path::new(""), ""));
+}
+
+/// Without these answers, yagura would never replace itself.
+#[test]
+fn windows_says_who_yagura_runs_as() {
+    assert!(token::is_elevated().is_some());
+    assert!(token::user().unwrap().starts_with("S-1-5-"));
 }
 
 /// windows/test-installer.ps1 puts the program of the tests next to a yagura that it has
