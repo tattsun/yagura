@@ -840,7 +840,8 @@ impl Tab {
     /// The project that all of its panes have left for another one, if they have.
     fn new_project(&self) -> Option<&Project> {
         let left = self.panes.iter().all(|pane| pane.seen.project != self.project);
-        left.then(|| &self.focused().seen.project)
+        // A shell that has not said yet where it is may well be where the tab is.
+        left.then(|| &self.focused().seen.project).filter(|project| project.is_known())
     }
 
     /// The color of its project.

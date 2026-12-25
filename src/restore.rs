@@ -180,13 +180,21 @@ impl Open {
         // A path like `app` would depend on where yagura was started.
         let there = there(folders.filter(|folder| folder.is_absolute()).collect());
         let mut gone = 0;
-        let panes = self.tabs.iter_mut().flat_map(|tab| &mut tab.panes);
-        for pane in panes.filter(|pane| on_host(pane)) {
-            if pane.folder.as_ref().is_none_or(|folder| !there.contains(folder)) {
-                gone += usize::from(pane.folder.is_some());
-                pane.folder = home.map(Path::to_path_buf);
-                // Its conversation belongs to that folder.
-                pane.agent = None;
+        for tab in &mut self.tabs {
+            let mut at_home = 0;
+            for pane in tab.panes.iter_mut().filter(|pane| on_host(pane)) {
+                if pane.folder.as_ref().is_none_or(|folder| !there.contains(folder)) {
+                    gone += usize::from(pane.folder.is_some());
+                    pane.folder = home.map(Path::to_path_buf);
+                    // Its conversation belongs to that folder.
+                    pane.agent = None;
+                    at_home += 1;
+                }
+            }
+            // Or else it would only get there when its shell says so, and several of them
+            // would leave their places in the list one after the other.
+            if at_home == tab.panes.len() {
+                tab.project = home.map(Path::to_path_buf);
             }
         }
         gone
@@ -1202,6 +1210,17 @@ folder = \"/home/me/app\"
         let folders = open.tabs[0].panes.iter().map(|pane| pane.folder.as_deref().unwrap());
         let wanted = [&here, home, home, home, home, Path::new("/x")];
         assert_eq!((gone, folders.collect::<Vec<_>>()), (3, wanted.to_vec()));
+    }
+
+    #[test]
+    fn a_tab_without_any_of_its_folders_belongs_to_home() {
+        let tabs = ["/app", "/old", "/lib"].map(|folder| one(folder).tabs.remove(0)).into();
+        let mut open = Open { tabs, active: 0 };
+        open.tabs[2].panes.push(pane("/old"));
+        let there = |_| HashSet::from(["/app", "/lib"].map(PathBuf::from));
+        assert_eq!(open.leave_gone_folders(Some(Path::new("/home/me")), |_| true, there), 2);
+        let projects = open.tabs.iter().map(|tab| tab.project.as_deref().unwrap());
+        assert!(projects.eq(["/app", "/home/me", "/lib"].map(Path::new)));
     }
 
     #[test]
