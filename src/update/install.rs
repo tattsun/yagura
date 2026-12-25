@@ -12,7 +12,8 @@
 //! `[Code]` in windows/yagura.iss.
 //!
 //! Where that is not possible without asking for a password or the like, yagura only
-//! says that there is a new version. That is also so if anything here is unclear.
+//! says that there is a new version. That is also so if anything here is unclear. The log
+//! says why.
 
 use std::path::Path;
 
@@ -64,8 +65,8 @@ pub use macos::find;
 
 /// Yagura has no installer for Linux.
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn find(_: &Store) -> Option<Box<dyn Install>> {
-    None
+pub fn find(_: &Store) -> Result<Box<dyn Install>, &'static str> {
+    Err("there is no installer for this system")
 }
 
 #[cfg(target_os = "macos")]
@@ -98,15 +99,21 @@ pub mod macos {
         pub like: Like,
     }
 
-    /// None if yagura does not run from an app that is signed by its developer, or that
-    /// this user cannot replace.
-    pub fn find(store: &Store) -> Option<Box<dyn Install>> {
-        let program = std::env::current_exe().ok()?.canonicalize().ok()?;
-        let bundle = bundle_of(&program)?;
-        let found = unsafe { geteuid() } != 0
-            && can_be_replaced(bundle, store)
-            && app::is_from_a_developer(bundle);
-        found.then(|| Box::new(App { bundle: bundle.into(), like: Like::Running }) as _)
+    /// The app that yagura runs from. If it cannot be replaced, this says why.
+    pub fn find(store: &Store) -> Result<Box<dyn Install>, &'static str> {
+        let program = std::env::current_exe().and_then(|program| program.canonicalize());
+        let program = program.map_err(|_| "it does not know where it is")?;
+        let bundle = bundle_of(&program).ok_or("it does not run from an app")?;
+        if unsafe { geteuid() } == 0 {
+            return Err("it runs as root");
+        }
+        if !can_be_replaced(bundle, store) {
+            return Err("this user cannot replace the app where it is");
+        }
+        if !app::is_from_a_developer(bundle) {
+            return Err("the app is not signed by a developer");
+        }
+        Ok(Box::new(App { bundle: bundle.into(), like: Like::Running }))
     }
 
     fn bundle_of(program: &Path) -> Option<&Path> {
@@ -257,14 +264,20 @@ pub mod windows {
         pub folder: PathBuf,
     }
 
-    /// None if yagura was installed for all users, or not by the installer.
-    pub fn find(_store: &Store) -> Option<Box<dyn Install>> {
-        let program = std::env::current_exe().ok()?;
-        let folder = program.parent()?;
-        let installed = crate::shell::user_registry_string(KEY, "InstallLocation")?;
+    /// The yagura that the installer has installed for this user. If this is another one,
+    /// or it cannot be replaced, this says why.
+    pub fn find(_store: &Store) -> Result<Box<dyn Install>, &'static str> {
+        let program = std::env::current_exe().map_err(|_| "it does not know where it is")?;
+        let installed = crate::shell::user_registry_string(KEY, "InstallLocation");
+        let folder = program.parent().zip(installed);
+        let folder = folder.filter(|(folder, installed)| is_same(folder, installed));
+        let (folder, _) = folder.ok_or("it was not installed for this user alone")?;
         // As administrator, the new one would run as administrator as well.
-        let found = is_same(folder, &installed) && token::is_elevated() == Some(false);
-        found.then(|| Box::new(Program { folder: folder.into() }) as _)
+        match token::is_elevated() {
+            Some(false) => Ok(Box::new(Program { folder: folder.into() })),
+            Some(true) => Err("it runs as administrator"),
+            None => Err("Windows does not say whether it runs as administrator"),
+        }
     }
 
     /// The installer writes a `\` at the end.

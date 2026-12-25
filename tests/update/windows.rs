@@ -49,13 +49,24 @@ fn cannot_be_exchanged(file: &Path) {
 fn only_a_yagura_that_was_installed_for_this_user_is_replaced() {
     let place = Place::new();
     // The program of the tests is not where the installer puts yagura.
-    assert!(find(&place.yagura().store).is_none());
+    let why = find(&place.yagura().store).err();
+    assert_eq!(why, Some("it was not installed for this user alone"));
     let folder = Path::new(r"C:\Users\me\AppData\Local\Programs\yagura");
     assert!(is_same(folder, r"C:\Users\me\AppData\Local\Programs\yagura\"));
     assert!(is_same(folder, r"c:\users\me\appdata\local\programs\YAGURA"));
     assert!(!is_same(folder, r"C:\Users\me\AppData\Local\Programs\"));
     assert!(!is_same(folder, r"C:\Program Files\yagura\"));
     assert!(!is_same(folder, "") && !is_same(Path::new(""), ""));
+}
+
+/// windows/test-installer.ps1 puts the program of the tests next to a yagura that it has
+/// installed, and starts it there: once as a user like any other, for whom yagura has to
+/// update itself, and once as an administrator.
+#[test]
+#[ignore = "started by windows/test-installer.ps1"]
+fn what_is_installed_can_be_replaced() {
+    let why_not = std::env::var("YAGURA_TEST_WHY_NOT").ok();
+    assert_eq!(find(&Place::new().yagura().store).err(), why_not.as_deref());
 }
 
 /// The way of an update with the real installer, which windows/test-installer.ps1 has
