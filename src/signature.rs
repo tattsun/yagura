@@ -23,6 +23,9 @@ const BEFORE_EXPONENT: [u8; 2] = [0x02, 0x03];
 
 pub type Signature = [u8; SIZE];
 
+#[cfg(target_os = "macos")]
+pub use imp::{Owned, Ref};
+
 #[derive(PartialEq)]
 pub struct PublicKey {
     modulus: [u8; SIZE],
@@ -76,7 +79,6 @@ impl PublicKey {
 }
 
 /// None if it is too much for the system to take at once.
-#[cfg(any(windows, target_os = "macos"))]
 pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     imp::sha256(data)
 }
@@ -115,6 +117,22 @@ pub fn base64(text: &str) -> Option<Vec<u8>> {
         out.extend(&bits[4 - bytes..]);
     }
     Some(out)
+}
+
+/// For the tests on Linux: updates are not for Linux.
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+mod imp {
+    pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut sum = Command::new("sha256sum");
+        let mut sum = sum.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+        sum.stdin.take()?.write_all(data).ok()?;
+        let output = sum.wait_with_output().ok()?.stdout;
+        let output = str::from_utf8(output.get(..64)?).ok()?;
+        let bytes = (0..32).map(|i| u8::from_str_radix(&output[2 * i..2 * i + 2], 16).ok());
+        bytes.collect::<Option<Vec<u8>>>()?.try_into().ok()
+    }
 }
 
 #[cfg(windows)]
@@ -179,7 +197,7 @@ mod imp {
 
     use super::{PublicKey, Signature};
 
-    type Ref = *const c_void;
+    pub type Ref = *const c_void;
 
     unsafe extern "C" {
         fn CC_SHA256(data: Ref, len: c_uint, hash: *mut u8) -> *mut u8;
@@ -219,11 +237,15 @@ mod imp {
     }
 
     /// An object that is ours to release.
-    struct Owned(Ref);
+    pub struct Owned(Ref);
 
     impl Owned {
-        fn new(object: Ref) -> Option<Self> {
+        pub fn new(object: Ref) -> Option<Self> {
             (!object.is_null()).then_some(Self(object))
+        }
+
+        pub fn get(&self) -> Ref {
+            self.0
         }
 
         fn data(bytes: &[u8]) -> Option<Self> {
@@ -313,7 +335,6 @@ mod tests {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn sha256_is_the_one_of_the_standard() {
         let hex = |data: &[u8]| -> String {

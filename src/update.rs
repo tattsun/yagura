@@ -1,8 +1,16 @@
-//! What a release says about its files, and whether to believe it.
+//! Updates: how yagura gets its own new versions. This file is about what a release
+//! says about its files, and whether to believe it. The others are
 //!
-//! yagura does not update itself yet. This is the part that decides, once it does,
-//! whether a file that was downloaded may replace the program. Whoever gets past
-//! it runs code on the computer of everyone who uses yagura.
+//! - `updater`: the way from looking for a new version to installing it,
+//! - `fetch`: downloads,
+//! - `store`: what is kept on the disk, and several yaguras at the same time,
+//! - `install`: replaces the yagura that is installed; `app` and `token` help it on
+//!   macOS and Windows.
+//!
+//! Nothing calls them yet, and there is no key (see [`KEYS`]).
+//!
+//! The list of a release decides whether a file that was downloaded may replace the
+//! program. Whoever gets past it runs code on the computer of everyone who uses yagura.
 //!
 //! A release comes with a small list, signed with a key that only the maintainer
 //! has:
@@ -33,7 +41,18 @@
 //! not known are skipped, and that there may be several signatures, of which one
 //! has to be right. That is for changing keys: see [`KEYS`].
 
+#[cfg(target_os = "macos")]
+mod app;
+mod fetch;
+mod install;
+mod store;
+#[cfg(windows)]
+mod token;
+mod updater;
+
 use crate::signature::{PublicKey, Signature, base64};
+
+pub use updater::Failure;
 
 /// The keys whose signatures count, as PEM: the one that signs the releases, and
 /// a spare one that is kept somewhere else. If the first one is lost or gets into
@@ -51,10 +70,18 @@ use crate::signature::{PublicKey, Signature, base64};
 /// that one of them has signed is not published.
 const KEYS: &str = include_str!("update-keys.pem");
 
+/// Set by release.yml when it builds a version for a tag. What somebody has built on
+/// their own is not replaced by something else.
+const RELEASED: bool = matches!(option_env!("YAGURA_RELEASE"), Some(mark) if !mark.is_empty());
+
 /// Whether this yagura could update itself. If not, it must not ask whether it
 /// should, nor look for a new version.
 pub fn possible() -> bool {
-    !keys_in(KEYS).is_empty()
+    could_be(RELEASED, KEYS)
+}
+
+fn could_be(released: bool, keys: &str) -> bool {
+    released && cfg!(any(windows, target_os = "macos")) && !keys_in(keys).is_empty()
 }
 
 /// Each of the keys in a file, still as PEM. Between them there may be comments.
@@ -103,6 +130,14 @@ impl Version {
     }
 }
 
+/// For a release. What comes after the `-` of a pre-release is not known any more.
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let [major, minor, patch] = self.numbers;
+        write!(f, "{major}.{minor}.{patch}")
+    }
+}
+
 /// A newer version, and the file with it for this system.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Release {
@@ -114,7 +149,6 @@ pub struct Release {
 
 impl Release {
     /// Whether this is the file from the list.
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn is(&self, file: &[u8]) -> bool {
         file.len() as u64 == self.size && crate::signature::sha256(file) == Some(self.sha256)
     }
@@ -131,19 +165,13 @@ pub enum Refusal {
     Contents,
 }
 
-/// Reads the list of the latest release. None if this version is as new.
-#[cfg(any(windows, target_os = "macos"))]
-pub fn read(list: &[u8]) -> Result<Option<Release>, Refusal> {
-    let running = Version::new(env!("CARGO_PKG_VERSION")).ok_or(Refusal::Contents)?;
-    read_as(list, FILE, running, |text, signature| signed_by(&keys_in(KEYS), text, signature))
-}
-
 #[cfg(any(windows, target_os = "macos"))]
 fn signed_by(keys: &[&str], text: &[u8], signature: &Signature) -> bool {
     let mut keys = keys.iter().filter_map(|key| PublicKey::from_pem(key));
     keys.any(|key| key.has_signed(text, signature))
 }
 
+/// Reads the list of the latest release. None if the version that runs is as new.
 /// `genuine` is whether a signature belongs to a text. Nothing in the text counts
 /// before that is clear.
 fn read_as(
@@ -243,6 +271,7 @@ mod tests {
         assert_eq!((windows.version, windows.size), (version("0.4.0"), "for Windows".len() as u64));
         assert_ne!(mac.sha256, windows.sha256);
         assert!([MAC, WINDOWS].contains(&FILE));
+        assert_eq!(mac.version.to_string(), "0.4.0");
     }
 
     #[test]
@@ -339,7 +368,6 @@ mod tests {
     #[test]
     fn there_is_a_spare_key() {
         let keys = keys_in(KEYS);
-        assert_eq!(possible(), !keys.is_empty());
         assert!(matches!(keys.len(), 0 | 2));
         let key = |pem: &&str| PublicKey::from_pem(pem).expect("a key that works");
         let (real, test): (Vec<_>, Vec<_>) =
@@ -350,6 +378,16 @@ mod tests {
         let comments = keys.iter().fold(KEYS.to_string(), |rest, key| rest.replacen(key, "#", 1));
         assert!(comments.lines().all(|line| line.starts_with('#')), "{comments}");
         assert!(!comments.contains("-----") && !KEYS.contains('\r'));
+    }
+
+    #[test]
+    fn only_a_release_with_keys_updates_itself() {
+        let (keys, system) = (TEST_KEYS.concat(), cfg!(any(windows, target_os = "macos")));
+        assert_eq!(could_be(true, &keys), system);
+        assert!(!could_be(false, &keys));
+        assert!(!could_be(true, "# None yet.\n"));
+        // What runs here is not a release.
+        assert!(!possible());
     }
 
     #[test]
@@ -422,10 +460,6 @@ mod tests {
             // Signed by a key that does not count, or no longer.
             assert_eq!(read(BY_1, &TEST_KEYS[1..]), Err(Refusal::Signature));
             assert_eq!(read(BY_1, &[]), Err(Refusal::Signature));
-            // As it is now: nobody has a key, so nothing is believed.
-            if !possible() {
-                assert_eq!(super::super::read(BY_1.as_bytes()), Err(Refusal::Signature));
-            }
         }
 
         /// Every single bit of the signature and of the text counts.
