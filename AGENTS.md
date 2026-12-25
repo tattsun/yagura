@@ -12,8 +12,8 @@ yagura is a terminal for macOS, Windows and Linux, written in Rust.
   the maintainer has agreed to a new crate, run `make allow-crates`. After any
   change to `Cargo.lock` or the version of Rust, run `make licenses`. Commit what
   they change.
-- **Merging to `main` publishes** a nightly build, and **pushing a `v*` tag
-  publishes a release**. Do neither unless you were asked to.
+- **Pushing a `v*` tag publishes a release.** Do not push one, and do not merge to
+  `main`, unless you were asked to.
 - **Check** before you push:
 
   ```sh

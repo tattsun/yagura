@@ -8,12 +8,10 @@ name: Release build
 #   push of a v* tag  A release, which releases/latest points at. The tag equals
 #                     the version in Cargo.toml and is on a commit in main. A
 #                     published version is never replaced.
-#   push to main      A nightly: a prerelease per commit, tagged
-#                     nightly-<date>-<commit>. The last 10 are kept.
-#   any other manual run  Not signed, only kept as artifacts.
-#
-# There is a tag per commit because GitHub's immutable releases (nothing can be
-# swapped after publication) do not allow using a tag name again.
+#                     A version with a hyphen, such as v0.3.0-rc1, is a
+#                     pre-release: releases/latest does not point at it.
+#   push to main,     Only shows that yagura builds. What comes out is not signed
+#   manual run        or published, only kept as artifacts.
 #
 # Who does what:
 #   build-*     Runs build scripts and proc macros of dependencies. Has no
@@ -26,16 +24,16 @@ name: Release build
 # Jobs that run code of dependencies use no cache, so that nothing gets in from
 # other runs.
 #
-# A job may end without ever getting a macOS runner. A nightly then comes out for
-# Windows only. A release waits for both, so run the failed job again.
+# A job may end without ever getting a macOS runner. A release waits for both
+# systems, so run the failed job again.
 #
 # To make a release, raise the version in Cargo.toml, merge that into main, and
 #   git tag v0.2.0 && git push origin v0.2.0
 # on that commit.
 #
 # With a required reviewer on the environment `signing`, sign-macos waits for the
-# approval. If it is rejected, a nightly comes out for Windows only and a release
-# not at all. Artifacts are gone after 14 days, so decide before that.
+# approval. If it is rejected, nothing is published. Artifacts are gone after 14
+# days, so decide before that.
 #
 # Secrets it needs (in the environment `signing`; without it, those of the
 # repository are used):
@@ -144,12 +142,12 @@ jobs:
   # commands macOS comes with.
   sign-macos:
     needs: build-macos
-    if: >-
-      ${{ !cancelled() && needs.build-macos.result == 'success'
-      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    # A condition without !cancelled() or the like also requires that every job
+    # before this one has succeeded, check-tag included.
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: macos-latest
     timeout-minutes: 60
-    # This environment has a required reviewer and is limited to main and v*.
+    # This environment has a required reviewer, and limits which refs may use it.
     environment: signing
     permissions: {}
     outputs:
@@ -340,56 +338,31 @@ jobs:
 
   publish:
     needs: [build-windows, sign-macos]
-    # !cancelled(): nothing is published when a newer push stops this run.
-    if: >-
-      ${{ !cancelled() && needs.build-windows.result == 'success'
-      && (github.ref == 'refs/heads/main'
-      || (startsWith(github.ref, 'refs/tags/v') && needs.sign-macos.result == 'success')) }}
+    # As for sign-macos: nothing is published unless every job has succeeded.
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: write # to make releases and tags
+      contents: write # to make releases
       id-token: write # to sign attestations (only used when the repository is public)
       attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Choose the tag
-        id: plan
+      - name: Check that the version is not released yet
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            TAG="$GITHUB_REF_NAME"
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              echo "::error::$TAG is already released. Bump the version instead of replacing it."
-              exit 1
-            fi
-          else
-            # No nightly of an old commit. (Tagging one with changes to a
-            # workflow would also be a 403 with GITHUB_TOKEN.)
-            HEAD="$(gh api "repos/$GH_REPO/commits/main" --jq '.sha + " " + .commit.committer.date')"
-            if [ "${HEAD% *}" != "$GITHUB_SHA" ]; then
-              echo "::notice::main is now at ${HEAD::7}; skipping release for ${GITHUB_SHA::7}"
-              exit 0
-            fi
-            DATE="${HEAD#* }"
-            DATE="${DATE%%T*}"
-            TAG="nightly-${DATE//-/}-${GITHUB_SHA::7}"
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              echo "::notice::$TAG is already released"
-              exit 0
-            fi
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::error::$GITHUB_REF_NAME is already released. Bump the version instead of replacing it."
+            exit 1
           fi
-          echo "tag=$TAG" | tee -a "$GITHUB_OUTPUT"
 
-      - if: ${{ steps.plan.outputs.tag != '' }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yagura-windows
           path: dist
 
-      - if: ${{ steps.plan.outputs.tag != '' && needs.sign-macos.result == 'success' }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yagura-macos
           path: dist
@@ -397,15 +370,13 @@ jobs:
       # Compare with what the build and signing jobs said. Another job could
       # replace an artifact, but not the outputs of a job.
       - name: Verify checksums
-        if: ${{ steps.plan.outputs.tag != '' }}
         env:
           WINDOWS_SHA256: ${{ needs.build-windows.outputs.sha256 }}
           MACOS_SHA256: ${{ needs.sign-macos.outputs.sha256 }}
-          MACOS_RESULT: ${{ needs.sign-macos.result }}
         run: |
           cd dist
           {
-            [ "$MACOS_RESULT" != success ] || echo "$MACOS_SHA256  yagura-macos.zip"
+            echo "$MACOS_SHA256  yagura-macos.zip"
             echo "$WINDOWS_SHA256  yagura-windows-setup.exe"
           } > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -419,50 +390,23 @@ jobs:
       # Proof of which workflow and commit the files come from. For a private
       # repository that takes Enterprise Cloud, so only when it is public.
       - name: Attest build provenance
-        if: ${{ steps.plan.outputs.tag != '' && !github.event.repository.private }}
+        if: ${{ !github.event.repository.private }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS.txt
 
       # Given the assets, gh release create uploads them to a draft and then publishes it.
       - name: Publish release
-        if: ${{ steps.plan.outputs.tag != '' }}
         env:
-          TAG: ${{ steps.plan.outputs.tag }}
           ATTESTED: ${{ !github.event.repository.private }}
         run: |
-          SHORT="${GITHUB_SHA::7}"
-          ASSETS=(dist/yagura-windows-setup.exe dist/SHA256SUMS.txt)
-          [ ! -f dist/yagura-macos.zip ] || ASSETS+=(dist/yagura-macos.zip)
-          case "$TAG" in
-            nightly-*)
-              TITLE="yagura nightly (main $SHORT)"
-              FLAGS=(--target "$GITHUB_SHA" --prerelease --latest=false) ;;
-            v*-*)
-              TITLE="yagura $TAG"
-              FLAGS=(--verify-tag --prerelease --latest=false) ;;
-            *)
-              TITLE="yagura $TAG"
-              FLAGS=(--verify-tag --latest) ;;
+          case "$GITHUB_REF_NAME" in
+            v*-*) FLAGS=(--prerelease --latest=false) ;;
+            *) FLAGS=(--latest) ;;
           esac
           {
-            if [[ "$TAG" == nightly-* ]]; then
-              echo "A test build of main at \`$SHORT\`. Old ones are deleted. For everyday use, take the"
-              echo "[latest release](https://github.com/$GH_REPO/releases/latest)."
-              echo
-            fi
-            if [ -f dist/yagura-macos.zip ]; then
-              echo "- **macOS**: \`yagura-macos.zip\` (Apple silicon and Intel, signed with a Developer ID and"
-              echo "  notarized). Unzip it and move \`yagura.app\` to the Applications folder."
-            else
-              # Only nightlies get here. Point at the last one with a macOS build.
-              PREV="$(gh api "repos/$GH_REPO/releases?per_page=100" --jq '
-                [.[] | select(.prerelease and (.tag_name | startswith("nightly-"))
-                  and any(.assets[]; .name == "yagura-macos.zip"))]
-                | sort_by(.published_at) | last | .tag_name // empty')"
-              echo "- **macOS**: not included, as there was no signed build this time. The last one is in"
-              echo "  [${PREV:-latest}](https://github.com/$GH_REPO/releases/${PREV:+tag/}${PREV:-latest})."
-            fi
+            echo "- **macOS**: \`yagura-macos.zip\` (Apple silicon and Intel, signed with a Developer ID and"
+            echo "  notarized). Unzip it and move \`yagura.app\` to the Applications folder."
             echo "- **Windows**: \`yagura-windows-setup.exe\` (x64, Windows 10 1809 or later). Installs for the"
             echo "  current user by default, without administrator rights. The installer is not signed: if"
             echo "  SmartScreen stops it, choose \"More info\" and then \"Run anyway\"."
@@ -473,23 +417,6 @@ jobs:
               echo "\`gh attestation verify <file> -R $GH_REPO\`"
             fi
           } > "$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" "${ASSETS[@]}" "${FLAGS[@]}" \
-            --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md"
-
-      # Keep the last 10 nightlies, and the last one with a macOS build. Only tags
-      # of the form given above are deleted, never releases or ones made by hand.
-      - name: Remove old nightlies
-        if: ${{ startsWith(steps.plan.outputs.tag, 'nightly-') }}
-        run: |
-          # $mac is a variable of jq.
-          # shellcheck disable=SC2016
-          gh api "repos/$GH_REPO/releases?per_page=100" --jq '
-            [.[] | select(.prerelease and (.draft | not)
-              and (.tag_name | test("^nightly-[0-9]{8}-[0-9a-f]{7}$")))]
-            | sort_by(.published_at) | reverse
-            | (map(select(any(.assets[]; .name == "yagura-macos.zip"))) | first | .tag_name) as $mac
-            | .[10:][] | .tag_name | select(. != $mac)' > "$RUNNER_TEMP/old.txt"
-          while read -r OLD; do
-            echo "removing $OLD"
-            gh release delete "$OLD" --cleanup-tag --yes
-          done < "$RUNNER_TEMP/old.txt"
+          gh release create "$GITHUB_REF_NAME" --verify-tag "${FLAGS[@]}" \
+            --title "yagura $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" \
+            dist/yagura-macos.zip dist/yagura-windows-setup.exe dist/SHA256SUMS.txt

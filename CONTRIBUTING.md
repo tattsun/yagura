@@ -181,19 +181,23 @@ new crate, open an issue first.
 [`release.yml`](.github/workflows/release.yml) makes them, and explains the details
 at its top.
 
-- **Every push to `main` publishes a nightly**: a pre-release with a tag
-  `nightly-<date>-<commit>`. The last 10 are kept.
-- **A tag `v…` publishes a release.** Raise `version` in `Cargo.toml`, build once
-  so that `Cargo.lock` follows, and merge that. Then tag that commit on `main`; the
-  tag has to match the version:
+**A tag `v…` publishes a release**, once the maintainer has approved the signing.
+Raise `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, and merge
+that. Then tag that commit on `main`; the tag has to match the version:
 
-  ```sh
-  git tag v0.2.0 && git push origin v0.2.0
-  ```
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
 
-A published version is never replaced. If something is wrong with it, fix it in
-the next one.
+**To try a release first**, make a pre-release in the same way: raise `version` to
+`0.3.0-rc1`, merge that, and tag it `v0.3.0-rc1`. It is built, signed and published
+like any other, but the link to the latest release does not lead to it. If it is
+good, raise `version` to `0.3.0` and release that.
 
-To try the workflow on a branch, start it by hand:
+A published version is never replaced, and neither is a pre-release. If something is
+wrong with it, fix it in the next one.
+
+**A push to `main` publishes nothing.** It only shows that yagura builds for macOS
+and Windows. To try that on a branch, start the workflow by hand:
 `gh workflow run release.yml --ref <branch>`. The result is not signed and is only
 kept as an artifact of that run.
