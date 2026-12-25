@@ -43,6 +43,9 @@ function Get-Hashes($files) {
 }
 $kept = Get-Hashes $updates
 
+# Who notifications are from, for Windows.
+$identity = 'HKCU:\Software\Classes\AppUserModelId\BettaLab.yagura'
+
 # What is installed before an update: something at the end of the file makes it another
 # one, and it still runs.
 function Set-Old {
@@ -84,6 +87,9 @@ try {
     $code = Invoke-Setup 'first' @()
     Check 'it is installed' (($code -eq 0) -and (Test-Exe $new))
     Check 'nothing was started' ((Get-Yagura).Count -eq 0)
+    $shown = Get-ItemProperty $identity
+    Check 'Windows knows its name and its icon' (
+        ($shown.DisplayName -eq 'yagura') -and (Test-Path $shown.IconUri))
 
     foreach ($none in @(), @('/UPDATE=0', '/RELAUNCH=0')) {
         Set-Old
@@ -188,6 +194,7 @@ try {
     $process = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -PassThru
     $process.WaitForExit()
     Check 'it is gone' (($process.ExitCode -eq 0) -and -not (Test-Path $exe))
+    Check 'Windows does not know it any more' (-not (Test-Path $identity))
     Check 'the settings and the colors are still there' ((Get-Hashes $others) -eq $before)
     Check 'what was kept for updates is gone' (-not (Test-Path "$data\updates"))
 } catch {

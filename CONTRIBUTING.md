@@ -172,7 +172,16 @@ macOS; [the README](README.md#keys) has the others.
   - Under `[notifications]`, with `done = false`, there is the ✓ but no notification, and
     one that waits right after that still comes at once. With `sound = true`, they can be
     heard, except while the system is not to disturb you.
-  - A tab called `<b>x</b> &lt; \074b` (Ctrl+B and `,`) has that name in the notification.
+  - A tab called `<b>x</b> &lt; 50% %s` (Ctrl+B and `,`) has that name in the notification.
+  - With two yaguras, a click on a notification brings the right one to the front, with the
+    right tab: from behind another window, minimized, and from the notification center. If
+    it asks whether to close something, or you are renaming a tab, that goes away. If you
+    look at the tab without a click, the notification does.
+  - They are from "yagura". On Windows, that takes the installer: one from `cargo run` says
+    "Windows PowerShell". On macOS, it takes the `.app`: with `cargo run`, `osascript` shows
+    them, and a click does nothing.
+  - On macOS, the first one makes the system ask whether yagura may show them. After a no
+    there are none, and after a change in System Settings, there are.
   - ⌘J goes to the next tab that waits, has failed or is done.
   - All that with an agent that reports what it does (Claude Code or Codex), and with
     one that does not. If the first fails, there is a red ✗ instead of the ✓.

@@ -34,9 +34,9 @@ you, and which one is done.
   bottom has the name.
 
   When an agent you are not looking at asks something, finishes or fails, you get a
-  notification. [Which ones, and whether with a sound](docs/configuration.md#notifications),
-  is up to you. On Linux, `notify-send` shows them, which comes with most desktops and with
-  the `.deb` (`libnotify-bin`).
+  notification. Click on it to get to that tab. [Which ones, and whether with a
+  sound](docs/configuration.md#notifications), is up to you. macOS asks you for the first
+  one whether yagura may show them.
 
   Claude Code (from 2.1.295, but [not on Windows](#known-limits)) and Codex (from 0.164)
   tell yagura what they are doing, and so can [any other
@@ -374,11 +374,12 @@ rsync -a ~/Photos backup:/photos && status done "Copied" || status error "rsync 
 - A double click does not select a word.
 - Linux: copy and paste go through X11, so a Wayland session needs XWayland for
   them. With X11, the prefix of [the keys of tmux](#keys-of-tmux) and copy mode can turn
-  off Japanese input.
+  off Japanese input. With Wayland, the desktop decides whether a click on a notification
+  brings yagura to the front. Sway, for example, only marks the window until you set
+  `focus_on_window_activation focus`.
 - Windows:
   - The taskbar does not show how many agents wait for you or are done; the Dock on
     macOS does.
-  - Notifications appear as coming from "Windows PowerShell".
   - Keys like <kbd>Shift+Enter</kbd> reach a program only if Windows' console
     layer (ConPTY) lets them through. We have not tested this well.
   - In PowerShell and cmd, yagura has to guess which program is in the
