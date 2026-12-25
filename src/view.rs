@@ -12,7 +12,7 @@ use super::{
     build_pane_view, group_headers, new_tab_label,
 };
 use crate::agent::{self, State};
-use crate::canvas::{Canvas, Font, Hit, Measure, Metrics, Picture};
+use crate::canvas::{Canvas, Font, Hit, Measure, Metrics, Picture, TabsAt};
 use crate::chrome::{BAR, Input, List, ListRow, Notice, Question, StatusLine, TopTabs, WaitingNote};
 use crate::config::Message;
 use crate::drag::Carried;
@@ -20,7 +20,8 @@ use crate::frames::{self, Framed, Frames};
 use crate::keys::{Guide, Key, KeyList};
 use crate::lang::{Closing, Hints};
 use crate::pane::Rect;
-use crate::sidebar::{Group, Scroll, Sidebar, TabRow, Waiting};
+use crate::shortcuts::Os;
+use crate::sidebar::{Button, Group, Scroll, Sidebar, TabRow, Waiting};
 use crate::theme::{Theme, Tint};
 use crate::title;
 
@@ -313,15 +314,28 @@ impl WinState {
             .collect();
         let new_tab_keys = match self.prefix.chord {
             Some(chord) => format!("{} c", chord.label()),
-            None if cfg!(target_os = "macos") => "⌘T".into(),
-            None => "Ctrl+Shift+T".into(),
+            None => Os::HERE.chord("T"),
+        };
+        let (mark, label) = match self.sidebar_on {
+            true => (TabsAt::Top, self.lang.tabs_at_top()),
+            false => (TabsAt::Left, self.lang.tabs_in_sidebar()),
         };
         Sidebar {
             lang: self.lang,
             groups: self.groups(waiting.first().map(|first| first.pane)),
             waiting,
-            new_tab: new_tab_label(self.lang.new_tab()),
-            new_tab_keys,
+            new_tab: Button {
+                mark: None,
+                label: new_tab_label(self.lang.new_tab()),
+                keys: new_tab_keys,
+                hovered: self.hovered == Some(Hit::NewTab),
+            },
+            switch: Button {
+                mark: Some(mark),
+                label: label.into(),
+                keys: Os::HERE.chord("B"),
+                hovered: self.hovered == Some(Hit::SwitchList),
+            },
         }
     }
 
@@ -433,7 +447,7 @@ impl WinState {
                     number: self.numbers_until.and_then(|_| number_of(pane.id)),
                     // Alone it is the tab itself, which is in the list.
                     movable: tab.panes.len() > 1,
-                    hovered: tab.panes.len() > 1 && self.hovered == Some(pane.id),
+                    hovered: tab.panes.len() > 1 && self.hovered == Some(Hit::PaneName(pane.id)),
                     gone: self.is_pane_gone(pane.id),
                 }
             })
@@ -476,8 +490,8 @@ impl WinState {
         let top = self.key_list?;
         let prefix = self.prefix.chord.map(|chord| chord.label()).unwrap_or_default();
         Some(KeyList {
-            title: self.lang.prefix_keys_title(&prefix),
-            groups: self.lang.all_keys(&prefix),
+            title: self.lang.keys().into(),
+            groups: self.lang.all_keys(&prefix, Os::HERE),
             top,
         })
     }
@@ -609,7 +623,8 @@ impl Words {
             self.sidebar.draw(area, theme, scroll, &mut c);
         }
         if let Some(bar) = areas.top {
-            TopTabs { groups: &self.sidebar.groups, new_tab: "+" }.draw(bar, theme, &mut c);
+            let Sidebar { groups, new_tab, switch, .. } = &self.sidebar;
+            TopTabs { groups, new_tab, switch }.draw(bar, theme, &mut c);
         }
         self.status.draw(areas.status, tint, &mut c, theme);
         if let (Some(notice), Some(strip)) = (&self.notice, areas.notice) {

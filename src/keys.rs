@@ -183,7 +183,9 @@ impl KeyList {
         let lines = self.columns(usize::MAX, false)[0].len();
         let mut find = |broken: bool, longest: usize| {
             (1..=MOST).rev().find_map(|most| {
-                let columns = (lines.div_ceil(most)..=longest)
+                // A blank line between two groups goes away where a column ends.
+                let least = (lines + 1).saturating_sub(most).div_ceil(most);
+                let columns = (least..=longest)
                     .map(|rows| self.columns(rows, broken))
                     .find(|columns| {
                         columns.len() <= most && columns.iter().all(|lines| lines.len() <= longest)
@@ -212,7 +214,7 @@ impl KeyList {
         const HEAD: f32 = 42.0;
         let margin = c.px(20.0).min(window.w * 0.03).round();
         let padding = c.px(18.0).min(window.w * 0.04).round();
-        let gap = c.px(32.0);
+        let gap = c.px(28.0);
         let inner = window.w - 2.0 * (margin + padding);
         let below = c.px(14.0);
         let room = (window.h - 2.0 * margin - c.px(HEAD) - below) / c.px(ROW);
@@ -275,6 +277,7 @@ mod tests {
     use crate::canvas::Picture;
     use crate::chrome::tests::{SIZES, check, draw};
     use crate::lang::Lang;
+    use crate::shortcuts::Os;
 
     fn shown(picture: &Picture, text: &str) -> bool {
         picture.layers.iter().flat_map(|layer| &layer.labels).any(|label| label.text == text)
@@ -307,40 +310,42 @@ mod tests {
     #[test]
     fn all_keys_can_be_reached_in_every_window() {
         for lang in [Lang::En, Lang::Ja] {
-            let groups: Vec<_> = lang.all_keys("Ctrl+B");
-            let all: Vec<Key> = groups.iter().flat_map(|(_, keys)| keys.clone()).collect();
-            for (w, h) in SIZES {
-                let mut seen = vec![false; all.len()];
-                let mut top = 0;
-                loop {
-                    let list = KeyList { title: "Keys".into(), groups: groups.clone(), top };
-                    let picture = draw(w, h, 1.0, |window, theme, c| {
-                        list.draw(window, theme.project(0), theme, c);
-                    });
-                    check(&picture, w, 1.0);
-                    for (key, seen) in all.iter().zip(&mut seen) {
-                        *seen |= shown(&picture, &key.does);
+            for os in [Os::Mac, Os::Windows, Os::Linux] {
+                let groups: Vec<_> = lang.all_keys("Ctrl+B", os);
+                let all: Vec<Key> = groups.iter().flat_map(|(_, keys)| keys.clone()).collect();
+                for (w, h) in SIZES {
+                    let mut seen = vec![false; all.len()];
+                    let mut top = 0;
+                    loop {
+                        let list = KeyList { title: "Keys".into(), groups: groups.clone(), top };
+                        let picture = draw(w, h, 1.0, |window, theme, c| {
+                            list.draw(window, theme.project(0), theme, c);
+                        });
+                        check(&picture, w, 1.0);
+                        for (key, seen) in all.iter().zip(&mut seen) {
+                            *seen |= shown(&picture, &key.does);
+                        }
+                        if top >= picture.rows.last_top {
+                            break;
+                        }
+                        top = (top + picture.rows.visible).min(picture.rows.last_top);
                     }
-                    if top >= picture.rows.last_top {
-                        break;
-                    }
-                    top = (top + picture.rows.visible).min(picture.rows.last_top);
+                    assert!(seen.iter().all(|seen| *seen) || w <= 150.0, "{lang:?} {os:?} {w}x{h}: {seen:?}");
                 }
-                assert!(seen.iter().all(|seen| *seen) || w <= 150.0, "{lang:?} {w}x{h}: {seen:?}");
+                // Where only one column has room, the end of it is not put next to it.
+                let list = KeyList { title: "Keys".into(), groups: groups.clone(), top: 0 };
+                let picture = draw(560.0, 400.0, 1.0, |window, theme, c| {
+                    list.draw(window, theme.project(0), theme, c);
+                });
+                assert!(!shown(&picture, &all.last().unwrap().does));
+                // In a window of the usual size, there is no need to scroll.
+                let list = KeyList { title: "Keys".into(), groups, top: 0 };
+                let (w, h) = crate::view::WINDOW;
+                let picture = draw(w as f32, h as f32 - 34.0, 1.0, |window, theme, c| {
+                    list.draw(window, theme.project(0), theme, c);
+                });
+                assert_eq!(picture.rows.last_top, 0, "{lang:?} {os:?}");
             }
-            // Where only one column has room, the end of it is not put next to it.
-            let list = KeyList { title: "Keys".into(), groups: groups.clone(), top: 0 };
-            let picture = draw(560.0, 400.0, 1.0, |window, theme, c| {
-                list.draw(window, theme.project(0), theme, c);
-            });
-            assert!(!shown(&picture, &all.last().unwrap().does));
-            // In a window of the usual size, there is no need to scroll.
-            let list = KeyList { title: "Keys".into(), groups, top: 0 };
-            let (w, h) = crate::view::WINDOW;
-            let picture = draw(w as f32, h as f32 - 34.0, 1.0, |window, theme, c| {
-                list.draw(window, theme.project(0), theme, c);
-            });
-            assert_eq!(picture.rows.last_top, 0);
         }
     }
 }

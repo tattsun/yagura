@@ -11,6 +11,15 @@ use crate::theme::{mix, to_linear};
 /// The lengths in the design are for text this large.
 const DESIGN_FONT_PX: f32 = 13.0;
 
+/// Where a `window_mark` has its tabs, and its size in the design.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TabsAt {
+    Top,
+    Left,
+}
+
+pub const MARK: (f32, f32) = (15.0, 13.0);
+
 /// How large things are, in physical pixels.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Metrics {
@@ -135,6 +144,8 @@ pub enum Hit {
     /// The name of the project whose first tab this is.
     Project(usize),
     NewTab,
+    /// Put the tabs at the top, or back in the sidebar.
+    SwitchList,
     /// The name of a pane, which it can be dragged by.
     PaneName(u64),
     /// Go to the pane of an agent that waits.
@@ -362,6 +373,21 @@ impl<'a> Canvas<'a> {
         self.mark(x, y, size, color, Kind::Ring, [0.0, line, 0.0]);
         let shown = self.clip.is_none_or(|clip| clip.contains(x.into(), y.into()));
         self.picture.turns |= shown;
+    }
+
+    /// A small window that shows where the tabs go, from `x` on.
+    pub fn window_mark(&mut self, x: f32, middle: f32, color: Rgb, tabs: TabsAt) {
+        let (w, h) = (self.px(MARK.0), self.px(MARK.1));
+        let window = Rect { x: x.round(), y: (middle - h / 2.0).round(), w, h };
+        let line = self.m.thin();
+        self.frame(window, color, line, self.px(2.5));
+        let inside = Rect { x: window.x + 2.0 * line, y: window.y + 2.0 * line, ..window };
+        let (w, h) = (w - 4.0 * line, h - 4.0 * line);
+        let (w, h) = match tabs {
+            TabsAt::Top => (w, (h * 0.4).round()),
+            TabsAt::Left => ((w * 0.36).round(), h),
+        };
+        self.fill(Rect { w, h, ..inside }, color);
     }
 
     /// Writes a line of text no wider than `width`, with its middle at `middle`.
