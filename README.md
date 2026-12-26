@@ -448,8 +448,8 @@ rsync -a ~/Photos backup:/photos && status done "Copied" || status error "rsync 
 
 ## Known limits
 
-- One window. [What comes back the next time](#the-next-time) are tabs, panes and
-  folders, not the size of the window or the programs that ran.
+- One window. [What comes back the next time](#the-next-time) is that window with its
+  tabs, panes and folders, not the programs that ran.
 - Underlined and struck-through text is drawn without the line.
 - Accents and marks that are separate characters (combining characters) are not
   drawn, and emoji made of several characters appear as separate ones.
