@@ -214,8 +214,9 @@ and the sidebar is as wide as you dragged it. If the screen is gone or has becom
 smaller, the window moves to where you can see all of it, and gets smaller if it has to.
 With Wayland, only the size comes back: the system decides on the place.
 
-- It is written down a few seconds after you change something. So it is also there after
-  a crash or a power cut, and when yagura restarts to update itself.
+- It is written down shortly after you change something, at the latest after about 10
+  seconds. So it is also there after a crash or a power cut, and when yagura restarts to
+  update itself.
 - To start with one new tab for once, close the last tab yourself, or start yagura with
   `yagura --new` (on macOS `open -n -a yagura --args --new`). To always do that, set
   [`restore`](docs/configuration.md#startup) to `false`. After you closed the last tab,
