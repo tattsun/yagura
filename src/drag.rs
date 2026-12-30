@@ -107,12 +107,12 @@ fn grown(rect: Rect, by: f32) -> Rect {
     Rect { x: rect.x - by, y: rect.y - by, w: rect.w + 2.0 * by, h: rect.h + 2.0 * by }
 }
 
-fn holds(rect: Rect, (x, y): (f32, f32)) -> bool {
+pub fn holds(rect: Rect, (x, y): (f32, f32)) -> bool {
     rect.contains(x.into(), y.into())
 }
 
 /// The pane that the mouse is on, or has only just left.
-fn pane_under(
+pub fn pane_under(
     panes: &[(u64, Rect)],
     at: (f32, f32),
     last: Option<u64>,
@@ -672,44 +672,13 @@ impl Carried {
             c.veil(terminal, theme.bg, 0.6, 0.0);
         }
         if let Some((zone, text)) = self.zone {
-            self.draw_zone(zone, text, tint, theme, c);
+            draw_zone(zone, text, self.fits, !self.nowhere, tint, theme, c);
         }
         if let Some(at) = self.gap.and_then(|gap| gap.at(&c.picture.places)) {
             draw_gap(at, areas, tint, theme, c);
         }
         c.next_layer();
         self.draw_name(areas.popups(), tint, theme, c);
-    }
-
-    fn draw_zone(&self, zone: Rect, text: &str, tint: &Tint, theme: &Theme, c: &mut Canvas) {
-        // Inside of the frame of the pane, if it is not too small for that.
-        let inset = c.px(8.0).min(zone.w * 0.1).min(zone.h * 0.1).round();
-        let zone = grown(zone, -inset);
-        let radius = c.px(5.0);
-        let (plate, ink, line) = if self.fits {
-            c.veil(zone, tint.color, theme.veil, radius);
-            (tint.zone, tint.zone_ink, tint.color)
-        } else {
-            (theme.panel, theme.text, theme.soft_text)
-        };
-        if !self.nowhere {
-            c.dashes(zone, line, c.m.thick(), radius);
-        }
-        let (padding, h) = (c.px(10.0), c.px(26.0));
-        let text_w = c.width(text, Font::BOLD).min(zone.w - 2.0 * padding);
-        if text_w < c.m.cell.0 * 3.0 || zone.h < h + c.px(4.0) {
-            return;
-        }
-        // The text of the terminal would run into it.
-        let plate_rect = Rect {
-            x: (zone.x + (zone.w - text_w) / 2.0 - padding).round(),
-            y: (zone.y + (zone.h - h) / 2.0).round(),
-            w: (text_w + 2.0 * padding).round(),
-            h,
-        };
-        c.round(plate_rect, plate, radius);
-        let middle = plate_rect.y + h / 2.0;
-        c.text(text, Font::BOLD, ink, plate_rect.x + padding, middle, text_w + 1.0);
     }
 
     /// The name next to the mouse, where it does not hide what the mouse is on, nor
@@ -742,6 +711,47 @@ impl Carried {
         draw_state(self.state, left + c.px(5.5), middle, None, tint, theme, c);
         c.text(&self.name, Font::NORMAL, ink, left + mark_w, middle, name_w + 1.0);
     }
+}
+
+/// A place where something goes when it is let go, and what that does. If it does not go
+/// there, why not.
+pub fn draw_zone(
+    zone: Rect,
+    text: &str,
+    fits: bool,
+    outlined: bool,
+    tint: &Tint,
+    theme: &Theme,
+    c: &mut Canvas,
+) {
+    // Inside of the frame of the pane, if it is not too small for that.
+    let inset = c.px(8.0).min(zone.w * 0.1).min(zone.h * 0.1).round();
+    let zone = grown(zone, -inset);
+    let radius = c.px(5.0);
+    let (plate, ink, line) = if fits {
+        c.veil(zone, tint.color, theme.veil, radius);
+        (tint.zone, tint.zone_ink, tint.color)
+    } else {
+        (theme.panel, theme.text, theme.soft_text)
+    };
+    if outlined {
+        c.dashes(zone, line, c.m.thick(), radius);
+    }
+    let (padding, h) = (c.px(10.0), c.px(26.0));
+    let text_w = c.width(text, Font::BOLD).min(zone.w - 2.0 * padding);
+    if text_w < c.m.cell.0 * 3.0 || zone.h < h + c.px(4.0) {
+        return;
+    }
+    // The text of the terminal would run into it.
+    let plate_rect = Rect {
+        x: (zone.x + (zone.w - text_w) / 2.0 - padding).round(),
+        y: (zone.y + (zone.h - h) / 2.0).round(),
+        w: (text_w + 2.0 * padding).round(),
+        h,
+    };
+    c.round(plate_rect, plate, radius);
+    let middle = plate_rect.y + h / 2.0;
+    c.text(text, Font::BOLD, ink, plate_rect.x + padding, middle, text_w + 1.0);
 }
 
 /// A line between two tabs, where another one goes.

@@ -14,12 +14,14 @@ mod chrome;
 mod color;
 mod config;
 mod config_watch;
+mod copies;
 mod copy_mode;
 mod diag;
 mod drag;
 mod error;
 mod frames;
 mod gfx;
+mod incoming;
 mod keys;
 mod lang;
 mod links;
@@ -27,9 +29,11 @@ mod lookout;
 mod news;
 mod order;
 mod pane;
+mod pointer;
 mod prefix;
 mod procinfo;
 mod project_colors;
+mod quote;
 mod recall;
 mod restore;
 mod resume;
@@ -100,6 +104,7 @@ use config_watch::{ConfigWatcher, Outcome, Watch};
 use copy_mode::{Command, CopyMode};
 use drag::{Drag, Held};
 use gfx::{CellDraw, Gfx, PaneView};
+use incoming::Incoming;
 use lang::Lang;
 use links::Links;
 use lookout::{Facts, Lookout, Output};
@@ -1110,6 +1115,8 @@ struct WinState {
     mouse_last_cell: Option<(u64, usize, usize)>,
     /// What the user drags with the mouse.
     drag: Option<Drag>,
+    /// Files that the user drags here from another program.
+    incoming: Option<Incoming>,
     /// What the mouse is on, if that shows.
     hovered: Option<Hit>,
     links: Links,
@@ -2921,30 +2928,20 @@ fn copy_selection(ws: &mut WinState) {
 fn clipboard_paste_text(clipboard: &mut arboard::Clipboard) -> Option<String> {
     #[cfg(target_os = "macos")]
     if let Ok(paths) = clipboard.get().file_list() {
-        let escaped: Vec<String> = paths.iter().map(|p| shell_escape(&p.to_string_lossy())).collect();
+        let escaped: Vec<String> = paths.iter().map(|p| quote::escape(&p.to_string_lossy())).collect();
         return Some(escaped.join(" "));
     }
     clipboard.get_text().ok()
 }
 
-/// Backslash-escape everything a POSIX shell would treat specially. Non-ASCII
-/// passes through, so Japanese file names stay readable.
-#[cfg(target_os = "macos")]
-fn shell_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii() && !c.is_ascii_alphanumeric() && !"/._-+,:@%".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
+fn paste(ws: &mut WinState) {
+    if let Some(text) = ws.clipboard.as_mut().and_then(clipboard_paste_text) {
+        paste_each(ws, &[text]);
     }
-    out
 }
 
-fn paste(ws: &mut WinState) {
-    let Some(text) = ws.clipboard.as_mut().and_then(clipboard_paste_text) else {
-        return;
-    };
+/// Each of these texts is a paste of its own for the program in the focused pane.
+fn paste_each(ws: &mut WinState, texts: &[String]) {
     ws.leave_copy_mode();
     let session = ws.active_session();
     let bracketed = session
@@ -2953,7 +2950,9 @@ fn paste(ws: &mut WinState) {
         .mode()
         .contains(TermMode::BRACKETED_PASTE);
     session.scroll_to_bottom();
-    session.write(paste_bytes(&text, bracketed));
+    for text in texts {
+        session.write(paste_bytes(text, bracketed));
+    }
     ws.tabs[ws.active].focused_mut().typed(false);
     ws.typed_at = Some(Instant::now());
     ws.window.request_redraw();
@@ -3365,6 +3364,7 @@ impl ApplicationHandler<UserEvent> for App {
             mouse_capture: None,
             mouse_last_cell: None,
             drag: None,
+            incoming: None,
             hovered: None,
             links: Links::default(),
             toasts: Toasts::new(Box::new(move |click| {
@@ -3402,6 +3402,7 @@ impl ApplicationHandler<UserEvent> for App {
         let updates =
             Updates::start(updates, move |news| proxy.send_event(UserEvent::News(news)).is_ok());
         ws.corner = updates.map(Corner::new);
+        std::thread::spawn(copies::tidy);
         ws.window.request_redraw();
         self.win = Some(ws);
     }
@@ -3856,7 +3857,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 Ime::Enabled | Ime::Disabled => {}
             },
+            WindowEvent::HoveredFile(path) => ws.file_comes(path),
+            WindowEvent::HoveredFileCancelled => ws.files_leave(),
+            WindowEvent::DroppedFile(path) => ws.file_dropped(path),
             WindowEvent::CursorMoved { position, .. } => {
+                ws.mouse_is_back();
                 ws.mouse_pos = (position.x, position.y);
                 ws.links.mouse_inside = true;
                 if ws.resizing_sidebar {
@@ -4240,6 +4245,7 @@ impl ApplicationHandler<UserEvent> for App {
             ws.redraw_if_changed();
         }
         let now = Instant::now();
+        ws.receive_files(now);
         if ws.numbers_until.is_some_and(|until| until <= now) {
             ws.stop_waiting();
         }
@@ -4290,7 +4296,7 @@ impl ApplicationHandler<UserEvent> for App {
         let turn_wake = turn_due.filter(|due| *due > now);
         let key_due = [ws.prefix.deadline(now), ws.numbers_until, corner.filter(|at| *at > now)];
         let due = [tick, cursor_wake, rebuild_wake, turn_wake, ws.minute_due(), ws.front_at];
-        let written_due = [ws.keeper.deadline(), ws.follower.deadline()];
+        let written_due = [ws.keeper.deadline(), ws.follower.deadline(), ws.files_due()];
         let due = due.into_iter().chain(key_due).chain(written_due);
         match due.flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
@@ -4625,18 +4631,6 @@ mod tests {
         assert_eq!(project_name(Path::new("/src/a\nb\u{202e}c")), "abc");
         assert_eq!(project_name(Path::new("/")), "/");
         assert_eq!(usable_title("\u{202e}Claude\x07 Code").as_deref(), Some("Claude Code"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn shell_escape_quotes_specials_only() {
-        use super::shell_escape;
-        assert_eq!(
-            shell_escape("/Users/me/Desktop/スクリーンショット 2020-01-02 03.04.05.png"),
-            "/Users/me/Desktop/スクリーンショット\\ 2020-01-02\\ 03.04.05.png"
-        );
-        assert_eq!(shell_escape("/tmp/a'b(1)&$x.jpg"), "/tmp/a\\'b\\(1\\)\\&\\$x.jpg");
-        assert_eq!(shell_escape("/tmp/plain-name_1+2,3:4@5%6.webp"), "/tmp/plain-name_1+2,3:4@5%6.webp");
     }
 }
 

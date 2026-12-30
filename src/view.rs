@@ -17,6 +17,7 @@ use crate::chrome::{BAR, Input, List, ListRow, Notice, Question, StatusLine, Top
 use crate::config::Message;
 use crate::drag::Carried;
 use crate::frames::{self, Framed, Frames, Resume};
+use crate::incoming::Landing;
 use crate::keys::{Guide, Key, KeyList};
 use crate::lang::{Closing, Hints};
 use crate::links::Destination;
@@ -113,6 +114,8 @@ pub struct Words {
     /// Where the link goes that the mouse is on.
     link: Option<Destination>,
     carried: Option<Carried>,
+    /// Where the files go that are dragged over the window.
+    landing: Option<Landing>,
     preedit: Option<String>,
 }
 
@@ -580,6 +583,7 @@ impl WinState {
             }),
             link: self.links.destination((self.gfx.cell_w, self.gfx.cell_h)),
             carried: self.carried(),
+            landing: self.landing(),
             preedit: self.preedit.clone().filter(|_| !elsewhere),
         }
     }
@@ -689,6 +693,10 @@ impl Words {
         if let Some(link) = &self.link {
             c.next_layer();
             link.draw(areas.main, theme, &mut c);
+        }
+        // Below what is open over the panes, which would not be readable through it.
+        if let Some(landing) = &self.landing {
+            landing.draw(theme, &mut c);
         }
         if let Some(update) = &self.update {
             c.next_layer();

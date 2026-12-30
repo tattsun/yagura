@@ -44,6 +44,9 @@ features = ["vulkan", "gles"]
 # more: winit has them.
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# Where the mouse is while files are dragged over the window. Not one crate more: winit has
+# it.
+x11rb = { version = "0.13", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Notifications, for which there is no function in windows-sys. Not one crate more: wgpu
@@ -85,6 +88,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSMenuItem",
     "NSResponder",
     "NSScreen",
+    "NSView",
+    "NSWindow",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",

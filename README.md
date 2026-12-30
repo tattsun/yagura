@@ -54,6 +54,8 @@ you, and which one is done.
   next one PowerShell.
 - **[Everything in its place the next time.](#the-next-time)** Your tabs, their panes and
   folders come back when you start yagura again, after an update or a power cut too.
+- **[Drop a file on a pane](#drop-files)** to insert its path. An agent takes an image that
+  way, on macOS a screenshot that you have only just taken too.
 - **Search** in the scrollback with regular expressions, and in the open tabs.
 - **Japanese, Chinese and Korean text**, with an input method (IME).
 - **Careful with what it displays.** Escape sequences cannot read your clipboard,
@@ -423,6 +425,26 @@ lines you have scrolled up, and how many there are.
 You can select with the mouse as well, and use the prefix, for example to go to
 another pane and come back.
 
+## Drop files
+
+Drag a file onto a pane, and its path is inserted there, with a space after it. If it is an
+image, Claude Code attaches it. Nothing runs before you press <kbd>Enter</kbd> yourself, and
+what a shell would take for more than a name is quoted for the shell in that pane.
+
+- You see which pane it is before you let go. Next to the panes, for example on the
+  sidebar, it is the selected one.
+- You can drop several files at once.
+- **On macOS, a screenshot that you have just taken** can be dragged right from the corner
+  of the screen. That file is only there for a moment and is not saved anywhere else. So
+  yagura makes a copy in `~/Library/Caches/yagura/dropped`, inserts the path of the copy,
+  and deletes it after 7 days. Only you can read that folder. All other files stay where
+  they are, and none is copied.
+- **In WSL**, a file gets the path that it has there: `C:\Users\me\a.png` is
+  `/mnt/c/Users/me/a.png`. Files on a server or in another distribution have none.
+- If there is a line break or another control character in a name, none of the files is
+  inserted, and yagura tells you.
+- It does not work [with Wayland](#known-limits).
+
 ## Programs that say what they are doing
 
 yagura understands the [Program Status
@@ -460,7 +482,8 @@ rsync -a ~/Photos backup:/photos && status done "Copied" || status error "rsync 
   them. With X11, the prefix of [the keys of tmux](#keys-of-tmux) and copy mode can turn
   off Japanese input. With Wayland, the desktop decides whether a click on a notification
   brings yagura to the front. Sway, for example, only marks the window until you set
-  `focus_on_window_activation focus`.
+  `focus_on_window_activation focus`. Files cannot be [dropped](#drop-files) with Wayland,
+  only with X11.
 - Windows:
   - The taskbar does not show how many agents wait for you or are done; the Dock on
     macOS does.

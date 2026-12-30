@@ -326,6 +326,12 @@ fn detect(wsl_distro: Option<&str>) -> Vec<Profile> {
     profiles
 }
 
+/// The distribution of WSL that a shell runs in if its profile does not say.
+#[cfg(windows)]
+pub fn default_distro() -> Option<String> {
+    wsl::default_distro()
+}
+
 /// A text from the part of the registry that belongs to the user.
 #[cfg(windows)]
 pub fn user_registry_string(key: &str, name: &str) -> Option<String> {
@@ -367,6 +373,11 @@ mod wsl {
             }
         }
         names
+    }
+
+    pub fn default_distro() -> Option<String> {
+        let guid = reg_string(LXSS, "DefaultDistribution")?;
+        reg_string(&format!("{LXSS}\\{guid}"), "DistributionName")
     }
 
     fn wide(s: &str) -> Vec<u16> {

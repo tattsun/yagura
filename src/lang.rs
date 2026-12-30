@@ -12,6 +12,7 @@ use crate::agent::State;
 use crate::status::Kind;
 use crate::config::Message;
 use crate::drag::Refusal;
+use crate::incoming::Unfit;
 use crate::keys::Key;
 use crate::news::{Deed, Topic};
 use crate::pane::Toward;
@@ -553,6 +554,32 @@ impl Lang {
                 "A project only moves within the list",
                 "プロジェクトは一覧の中だけで動かせます",
             ),
+        }
+    }
+
+    /// What letting go of so many files over a pane does.
+    pub fn insert_paths(self, count: usize) -> &'static str {
+        match count {
+            1 => self.pick("insert the path", "パスを入れる"),
+            _ => self.pick("insert the paths", "パスを入れる"),
+        }
+    }
+
+    /// Why files cannot be dropped there.
+    pub fn unfit(self, unfit: Unfit) -> &'static str {
+        match unfit {
+            Unfit::Name => {
+                self.pick("This name is not safe in a terminal", "端末に入れると危ない名前です")
+            }
+            Unfit::Elsewhere => {
+                self.pick("This shell cannot get to the file", "このシェルからは開けない場所です")
+            }
+            Unfit::TooLarge => {
+                self.pick("Too large to make a copy of", "大きすぎて写しを取れません")
+            }
+            Unfit::Gone => {
+                self.pick("No copy could be made of it", "写しを取れませんでした")
+            }
         }
     }
 
