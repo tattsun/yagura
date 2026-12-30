@@ -127,6 +127,15 @@ macOS; [the README](README.md#keys) has the others.
     small.
   - While you hold something, let it end (`sleep 5; exit`), or save the settings. With
     the button down, but before you move, press a key: nothing is dragged any more.
+- **Dropping files** from the Finder or the Explorer (on Linux with X11), with a split tab.
+  - One file, several at once, and one that is called `My shot (1).png`. The pane under the
+    mouse is marked, gets the paths and has the focus after that. Over the sidebar, the
+    selected pane is marked. Nothing is once you have left the window.
+  - At the prompt of each shell, `cat` or `type` with a dropped file shows it. On Windows,
+    also with one called `%PATH% & $(calc).txt`, and in WSL with one from a drive and one
+    from `\\wsl.localhost`.
+  - With Claude Code in the pane, images become `[Image #1]`. On macOS, so does the small
+    picture of a screenshot (⌘⇧3), dragged right from the corner of the screen.
 - **Keys of tmux**: Ctrl+B and each key of [the table](README.md#keys-of-tmux).
   - In `cat -v`, Ctrl+B twice shows `^B` once, and Ctrl+B with a key that means
     nothing shows nothing.
@@ -157,7 +166,7 @@ macOS; [the README](README.md#keys) has the others.
   tab a name, and run `vim` in one of them.
   - Quit, and start yagura again: all is where it was, the same pane has the focus, and
     `vim` is a shell. No tab has a mark, and there is no notification.
-  - The same after killing yagura (`kill -9`, or the Task Manager) a few seconds later.
+  - The same after killing yagura (`kill -9`, or the Task Manager) 10 seconds later.
   - The window is where it was, and maximized or full screen if it was. Leave that: it is
     as large as before. With a lower resolution, or without the screen it was on, all of
     it can be seen. The sidebar is as wide as you have dragged it.
