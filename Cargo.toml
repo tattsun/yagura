@@ -46,7 +46,7 @@ wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 # Where the mouse is while files are dragged over the window. Not one crate more: winit has
 # it.
-x11rb = { version = "0.13", default-features = false }
+x11rb = { version = "0.14", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Notifications, for which there is no function in windows-sys. Not one crate more: wgpu
