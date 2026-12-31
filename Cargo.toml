@@ -51,7 +51,7 @@ x11rb = { version = "0.13", default-features = false }
 [target.'cfg(windows)'.dependencies]
 # Notifications, for which there is no function in windows-sys. Not one crate more: wgpu
 # has it.
-windows = { version = "0.62", default-features = false, features = [
+windows = { version = "0.101", default-features = false, features = [
     "Data_Xml_Dom",
     "UI_Notifications",
 ] }
