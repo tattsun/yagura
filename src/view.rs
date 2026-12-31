@@ -579,7 +579,8 @@ impl WinState {
                 },
             }),
             update: self.corner.as_ref().and_then(|corner| {
-                corner.frame(self.lang, self.prefix.chord.map(|chord| chord.label()))
+                let prefix = self.prefix.chord.map(|chord| chord.label());
+                corner.frame(self.lang, prefix, self.keeper.is_on())
             }),
             link: self.links.destination((self.gfx.cell_w, self.gfx.cell_h)),
             carried: self.carried(),
