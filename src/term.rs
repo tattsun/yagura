@@ -10,8 +10,9 @@ use alacritty_terminal::event_loop::{EventLoop as PtyEventLoop, Msg, Notifier};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::Point;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, Osc52, Term};
+use alacritty_terminal::term::{Config, Osc52, Term, TermMode, point_to_viewport};
 use alacritty_terminal::tty;
+use alacritty_terminal::vte::ansi::CursorShape;
 use winit::event_loop::EventLoopProxy;
 
 use crate::UserEvent;
@@ -481,6 +482,76 @@ impl CursorDamper {
     }
 }
 
+/// What the cursor of a pane is for: the block that is drawn, and the place where text
+/// goes, which is where the input method shows what is being composed.
+///
+/// The second one counts even if the program hides the cursor. Claude Code hides it from
+/// its start on and draws one of its own, but always puts that of the terminal back in the
+/// same place (2.1.357). Codex shows the cursor.
+///
+/// While it works, it repaints several times a second, and every time takes the hidden
+/// cursor to the top, to what has changed, to the last line and back. That is one write,
+/// but a frame can fall in the middle of it, because it may arrive in pieces. So the place
+/// has to come to rest like the block. A program that marks its frames as synchronized
+/// (`?2026`, as Codex does and Claude Code does not) is never seen half way:
+/// alacritty_terminal keeps all of it back until the end.
+///
+/// The place is not held while something is being composed. What was entered before often
+/// only arrives then, and moves the cursor to where the next text goes.
+///
+/// On Windows, only a cursor that is shown counts. ConPTY does not pass on where a hidden
+/// one goes: it stays where something was written last. With Claude Code that was at its
+/// logo, and while it worked, somewhere else in the line with the wheel every 0.1 seconds.
+#[derive(Default)]
+pub struct PaneCursor {
+    block: CursorDamper,
+    typing: CursorDamper,
+}
+
+/// Columns and rows, counted from the first one in view.
+#[derive(Debug, Default, PartialEq)]
+pub struct CursorCells {
+    /// None if the program hides it.
+    pub block: Option<(usize, usize)>,
+    pub typing: Option<(usize, usize)>,
+}
+
+impl PaneCursor {
+    /// Where the two are now.
+    pub fn look<T: EventListener>(&mut self, term: &Term<T>, now: Instant) -> CursorCells {
+        self.look_with(cfg!(not(windows)), term, now)
+    }
+
+    /// `hidden_counts`: it is known where a hidden cursor is.
+    fn look_with<T: EventListener>(
+        &mut self,
+        hidden_counts: bool,
+        term: &Term<T>,
+        now: Instant,
+    ) -> CursorCells {
+        let content = term.renderable_content();
+        let cursor = content.cursor;
+        let shown = (cursor.shape != CursorShape::Hidden).then_some(cursor.point);
+        let known = shown.or(hidden_counts.then_some(cursor.point));
+        let (block, typing) = if content.mode.contains(TermMode::VI) {
+            // In copy mode it only moves when the user moves it.
+            *self = Self::default();
+            (shown, shown)
+        } else {
+            (self.block.settle(shown, now), self.typing.settle(known, now))
+        };
+        let cell = |point| {
+            point_to_viewport(content.display_offset, point).map(|p| (p.column.0, p.line))
+        };
+        CursorCells { block: block.and_then(cell), typing: typing.and_then(cell) }
+    }
+
+    /// When a frame is due because one of them has come to rest.
+    pub fn deadline(&self) -> Option<Instant> {
+        [self.block.deadline(), self.typing.deadline()].into_iter().flatten().min()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +659,150 @@ mod tests {
         // Hiding the cursor is not a step, so it waits like any other change.
         assert_eq!(damper.settle(None, t0 + Duration::from_millis(43)), point(6, 9));
         assert_eq!(damper.settle(None, t0 + Duration::from_millis(80)), None);
+    }
+
+    /// A terminal, and what is seen of its cursor when a frame is drawn.
+    struct Screen {
+        term: Term<alacritty_terminal::event::VoidListener>,
+        parser: alacritty_terminal::vte::ansi::Processor,
+        cursor: PaneCursor,
+        hidden_counts: bool,
+        start: Instant,
+        ms: u64,
+    }
+
+    impl Screen {
+        const SIZE: GridSize = GridSize { cols: 100, rows: 30 };
+
+        fn new() -> Self {
+            Self {
+                term: Term::new(term_config(100), &Self::SIZE, alacritty_terminal::event::VoidListener),
+                parser: Default::default(),
+                cursor: PaneCursor::default(),
+                hidden_counts: true,
+                start: Instant::now(),
+                ms: 0,
+            }
+        }
+
+        /// Claude Code at rest: a cursor of its own in the line for the input, and that of
+        /// the terminal hidden in the same place.
+        fn with_claude_code() -> Self {
+            let mut screen = Self::new();
+            screen.write("$ claude\r\n\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
+            screen.write("\x1b[28;1H\u{276f}\u{a0}\x1b[7m \x1b[27m\x1b[30;1H\x1b[28;3H");
+            screen.at(0);
+            screen.at(40);
+            screen
+        }
+
+        fn write(&mut self, text: &str) {
+            self.parser.advance(&mut self.term, text.as_bytes());
+        }
+
+        /// What a frame shows that is drawn that many milliseconds after the last one.
+        fn at(&mut self, after: u64) -> CursorCells {
+            self.ms += after;
+            let now = self.start + Duration::from_millis(self.ms);
+            self.cursor.look_with(self.hidden_counts, &self.term, now)
+        }
+
+        fn typing(&mut self, after: u64) -> Option<(usize, usize)> {
+            self.at(after).typing
+        }
+    }
+
+    #[test]
+    fn a_hidden_cursor_is_not_drawn_but_says_where_to_compose() {
+        let mut screen = Screen::with_claude_code();
+        assert_eq!(screen.at(10), CursorCells { block: None, typing: Some((2, 27)) });
+        // The program takes what was typed, one wide character and then several.
+        screen.write("\x1b[H\r\x1b[2C\x1b[27B\u{3053}\x1b[7m \x1b[27m\x1b[30;1H\x1b[28;5H");
+        assert_eq!(screen.at(5), CursorCells { block: None, typing: Some((4, 27)) });
+        screen.write("\x1b[H\r\x1b[4C\x1b[27B\u{65e5}\u{672c}\u{8a9e}\x1b[7m \x1b[27m\x1b[30;1H\x1b[28;11H");
+        screen.at(5);
+        assert_eq!(screen.at(30), CursorCells { block: None, typing: Some((10, 27)) });
+        // A cursor that is there, as with CLAUDE_CODE_NATIVE_CURSOR=1.
+        screen.write("\x1b[?25h");
+        screen.at(5);
+        assert_eq!(screen.at(30), CursorCells { block: Some((10, 27)), typing: Some((10, 27)) });
+    }
+
+    #[test]
+    fn a_hidden_cursor_that_nobody_knows_about_changes_nothing() {
+        let mut screen = Screen { hidden_counts: false, ..Screen::new() };
+        screen.write("$ claude\r\n");
+        screen.at(0);
+        assert_eq!(screen.at(30), CursorCells { block: Some((0, 1)), typing: Some((0, 1)) });
+        screen.write("\x1b[?25l\x1b[10;20H");
+        screen.at(1);
+        assert_eq!(screen.at(30), CursorCells { block: None, typing: None });
+        screen.write("\x1b[?25h");
+        screen.at(1);
+        assert_eq!(screen.at(30), CursorCells { block: Some((19, 9)), typing: Some((19, 9)) });
+    }
+
+    #[test]
+    fn a_working_agent_does_not_carry_the_composed_text_around() {
+        let mut screen = Screen::with_claude_code();
+        // It turns its wheel, and the cursor passes the top, the wheel and the last line.
+        let repaint = ["\x1b[H\r\x1b[24B", "\u{2736}\x1b[7Gt\x1b[10Gi\x1b[30;1H", "\x1b[28;3H"];
+        for _ in 0..20 {
+            // What it writes may arrive in pieces, with a frame drawn after each.
+            for piece in repaint {
+                screen.write(piece);
+                assert_eq!(screen.at(8), CursorCells { block: None, typing: Some((2, 27)) });
+            }
+            assert_eq!(screen.typing(60), Some((2, 27)));
+        }
+        // With synchronized frames, the pieces are not even seen.
+        for _ in 0..20 {
+            screen.write("\x1b[?2026h");
+            for piece in repaint {
+                screen.write(piece);
+                assert_eq!(screen.typing(40), Some((2, 27)));
+            }
+            screen.write("\x1b[?2026l");
+            assert_eq!(screen.typing(1), Some((2, 27)));
+        }
+        // The line for the input has moved down for good, and what is composed goes along.
+        screen.write("\x1b[27;1H \x1b[29;3H");
+        assert_eq!(screen.typing(1), Some((2, 27)));
+        assert!(screen.cursor.deadline().is_some(), "a frame is due, whether or not more comes");
+        assert_eq!(screen.typing(30), Some((2, 28)));
+        assert_eq!(screen.cursor.deadline(), None);
+    }
+
+    #[test]
+    fn scrolling_back_moves_the_place_to_compose_like_the_cursor() {
+        let [shown, hidden] = ["", "\x1b[?25l"].map(|hide| {
+            let mut screen = Screen::new();
+            (0..60).for_each(|i| screen.write(&format!("line {i}\r\n")));
+            screen.write(&format!("{hide}\x1b[20;5H"));
+            screen.at(0);
+            screen.at(30);
+            [Scroll::Delta(5), Scroll::Delta(20), Scroll::Bottom].map(|scroll| {
+                screen.term.scroll_display(scroll);
+                screen.at(1)
+            })
+        });
+        let places = [Some((4, 24)), Some((4, 44)), Some((4, 19))];
+        assert_eq!(shown, places.map(|at| CursorCells { block: at, typing: at }));
+        assert_eq!(hidden, places.map(|at| CursorCells { block: None, typing: at }));
+    }
+
+    #[test]
+    fn copy_mode_has_a_cursor_of_its_own() {
+        let mut screen = Screen::with_claude_code();
+        screen.term.toggle_vi_mode();
+        screen.term.vi_mode_cursor.point = Point::new(Line(3), Column(7));
+        // It moves at once, however far.
+        assert_eq!(screen.at(1), CursorCells { block: Some((7, 3)), typing: Some((7, 3)) });
+        screen.term.vi_mode_cursor.point = Point::new(Line(20), Column(0));
+        assert_eq!(screen.at(1), CursorCells { block: Some((0, 20)), typing: Some((0, 20)) });
+        screen.term.toggle_vi_mode();
+        screen.at(1);
+        assert_eq!(screen.at(30), CursorCells { block: None, typing: Some((2, 27)) });
     }
 
     #[test]

@@ -85,7 +85,6 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{Term, TermMode, point_to_viewport, viewport_to_point};
-use alacritty_terminal::vte::ansi::CursorShape;
 use winit::application::ApplicationHandler;
 use winit::event::{
     ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
@@ -117,7 +116,7 @@ use resume::{Agent, Id, Offer, Place, Trace};
 use shell::Profile;
 use shortcuts::{Os, Shortcut};
 use status::{Says, Word};
-use term::{CursorDamper, EventProxy, MouseRequest, TabId, TermSession};
+use term::{EventProxy, MouseRequest, PaneCursor, TabId, TermSession};
 use theme::{Hue, Theme, Tint};
 use title::OscTitle;
 use toast::{Click, Toast, Toasts};
@@ -498,8 +497,8 @@ struct Pane {
     /// Shell profile this pane was started with, so splits and cwd
     /// inheritance stay within the same kind of shell.
     profile: Arc<Profile>,
-    /// Holds the drawn cursor still while a repaint moves it around.
-    cursor: CursorDamper,
+    /// Holds the cursor still while a repaint moves it around.
+    cursor: PaneCursor,
     /// When the app last asked for mouse reports, to take them back from a
     /// program that died with them on.
     mouse: MouseRequest,
@@ -564,7 +563,7 @@ impl Pane {
             offer: None,
             seen,
             place,
-            cursor: CursorDamper::default(),
+            cursor: PaneCursor::default(),
             mouse: MouseRequest::default(),
         };
         pane.look(colors);
@@ -2547,33 +2546,20 @@ fn build_pane_view(
     tint: &Tint,
     search_match: Option<Match>,
 ) -> PaneView {
-    let damper = &mut pane.cursor;
     let term = pane.copy.as_ref().map_or(&*pane.session.term, |copy| &copy.term);
     let (cursor_color, cursor_ink): (Rgb, Rgb) = match palette.cursor {
         Some(color) => (color, palette.bg),
         None => (tint.color, tint.ink),
     };
     let term = term.lock();
-    let content = term.renderable_content();
-    let display_offset = content.display_offset;
-
     // A repaint drags the cursor across the screen on its way through, so draw
     // it where it has come to rest rather than where this frame caught it.
-    let observed = (content.cursor.shape != CursorShape::Hidden).then_some(content.cursor.point);
-    let copying = content.mode.contains(TermMode::VI);
-    let settled = if copying {
-        // In copy mode it only moves when the user moves it.
-        *damper = CursorDamper::default();
-        observed
-    } else {
-        damper.settle(observed, Instant::now())
-    };
+    let settled = pane.cursor.look(&term, Instant::now());
     // Only the focused pane shows a cursor.
-    let cursor = if !active {
-        None
-    } else {
-        settled.and_then(|p| point_to_viewport(display_offset, p)).map(|p| (p.column.0, p.line))
-    };
+    let cursor = settled.block.filter(|_| active);
+    let content = term.renderable_content();
+    let display_offset = content.display_offset;
+    let copying = content.mode.contains(TermMode::VI);
 
     let selection = content.selection;
     let mut cells = Vec::new();
@@ -2646,6 +2632,7 @@ fn build_pane_view(
         cells,
         underlines: Vec::new(),
         cursor: cursor.map(|at| (at, cursor_color)),
+        typing: settled.typing.filter(|_| active),
     }
 }
 
@@ -4270,8 +4257,9 @@ impl ApplicationHandler<UserEvent> for App {
             ws.keeper.saw(open, now);
         }
         // A cursor that has been waiting long enough to be drawn needs one
-        // more frame, which the PTY may no longer be around to ask for.
-        let cursor_due = ws.tabs[ws.active].panes.iter().filter_map(|p| p.cursor.deadline()).min();
+        // more frame, which the PTY may no longer be around to ask for. That of the
+        // other panes is not drawn, and one behind a zoomed pane would never settle.
+        let cursor_due = ws.tabs[ws.active].focused().cursor.deadline();
         // A postponed GPU rebuild (after a device loss) is retried on a timer.
         let rebuild_due = ws.gfx.rebuild_due();
         if [cursor_due, rebuild_due]
