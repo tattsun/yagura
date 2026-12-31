@@ -169,8 +169,13 @@ impl Lang {
     }
 
     /// What the frame above them says: a title, and the rest. `prefix` is the key before
-    /// `u`, if there is one.
-    pub fn about_update(self, topic: Topic, prefix: Option<&str>) -> (String, String) {
+    /// `u`, if there is one. `comes_back`: what is open will be there again after a restart.
+    pub fn about_update(
+        self,
+        topic: Topic,
+        prefix: Option<&str>,
+        comes_back: bool,
+    ) -> (String, String) {
         let here = env!("CARGO_PKG_VERSION");
         let what = self.pick(
             "yagura asks GitHub for a new version when it starts and once a day. It checks the \
@@ -233,19 +238,31 @@ impl Lang {
                 };
                 (title.into(), this + rest)
             }
-            Topic::News(News::Ready(version)) => (
-                self.pick(format!("{version} is ready"), format!("{version}の用意ができました")),
-                self.pick(
-                    format!(
-                        "This is version {here}. A restart closes your tabs. Without one, \
-                         {version} is installed the next time you quit yagura."
+            Topic::News(News::Ready(version)) => {
+                let restart = match comes_back {
+                    true => self.pick(
+                        "A restart ends the programs in your tabs. The tabs and folders come back.",
+                        "再起動すると、実行中のプログラムは終了します。タブとフォルダは戻ります。",
                     ),
-                    format!(
-                        "いまの版は{here}です。再起動すると、開いているタブは閉じます。再起動しなくても、\
-                         次に終了したときに入れ替わります。"
+                    false => self.pick(
+                        "A restart closes your tabs and ends the programs in them.",
+                        "再起動すると、開いているタブは閉じ、実行中のプログラムは終了します。",
                     ),
-                ),
-            ),
+                };
+                (
+                    self.pick(format!("{version} is ready"), format!("{version}の用意ができました")),
+                    self.pick(
+                        format!(
+                            "This is version {here}. {restart} Without one, {version} is installed \
+                             the next time you quit yagura."
+                        ),
+                        format!(
+                            "いまの版は{here}です。{restart}再起動しなくても、次に終了したときに\
+                             入れ替わります。"
+                        ),
+                    ),
+                )
+            }
             Topic::Others(version) => (
                 self.pick("Other yaguras are open", "ほかのyaguraが開いています").into(),
                 self.pick(

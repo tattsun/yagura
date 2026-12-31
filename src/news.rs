@@ -210,9 +210,10 @@ impl Corner {
         })
     }
 
-    pub fn frame(&self, lang: Lang, prefix: Option<String>) -> Option<Frame> {
+    /// `comes_back`: what is open will be there again after a restart.
+    pub fn frame(&self, lang: Lang, prefix: Option<String>, comes_back: bool) -> Option<Frame> {
         let topic = self.open?;
-        let (title, text) = lang.about_update(topic, prefix.as_deref());
+        let (title, text) = lang.about_update(topic, prefix.as_deref(), comes_back);
         Some(Frame {
             title,
             bad: topic.is_bad(),

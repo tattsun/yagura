@@ -50,7 +50,7 @@ fn corner(news: Option<News>) -> Corner {
 }
 
 fn frame(corner: &Corner) -> Option<Frame> {
-    corner.frame(Lang::En, Some("Ctrl+B".into()))
+    corner.frame(Lang::En, Some("Ctrl+B".into()), true)
 }
 
 #[test]
@@ -168,6 +168,21 @@ fn the_keys_are_told_where_they_count() {
 }
 
 #[test]
+fn it_says_what_a_restart_does_to_the_tabs() {
+    let mut corner = corner(Some(News::Ready(version("0.4.0"))));
+    corner.toggle();
+    let says = |lang: Lang, comes_back: bool, words: &[&str]| {
+        let text = corner.frame(lang, None, comes_back).unwrap().text;
+        assert!(words.iter().all(|word| text.contains(word)), "{words:?} in: {text}");
+    };
+    // What runs in them ends in any case.
+    says(Lang::En, true, &["ends the programs", "tabs and folders come back"]);
+    says(Lang::En, false, &["closes your tabs", "ends the programs"]);
+    says(Lang::Ja, true, &["プログラムは終了します", "タブとフォルダは戻ります"]);
+    says(Lang::Ja, false, &["タブは閉じ", "プログラムは終了します"]);
+}
+
+#[test]
 fn there_is_one_way_to_say_close() {
     for topic in all_topics() {
         let mut corner = corner(None);
@@ -207,11 +222,14 @@ fn the_frame_fits_every_window() {
             for (lang, prefix) in
                 [(Lang::En, Some("Ctrl+B")), (Lang::Ja, Some("Ctrl+Option+Space")), (Lang::Ja, None)]
             {
-                let frame = corner.frame(lang, prefix.map(Into::into)).unwrap();
-                for (w, h) in SIZES {
-                    for scale in [1.0, 1.5, 2.0] {
-                        let picture = draw(w, h, scale, |area, theme, c| frame.draw(area, theme, c));
-                        fits(&picture, topic, (w, h), scale);
+                for comes_back in [true, false] {
+                    let frame = corner.frame(lang, prefix.map(Into::into), comes_back).unwrap();
+                    for (w, h) in SIZES {
+                        for scale in [1.0, 1.5, 2.0] {
+                            let picture =
+                                draw(w, h, scale, |area, theme, c| frame.draw(area, theme, c));
+                            fits(&picture, topic, (w, h), scale);
+                        }
                     }
                 }
             }
