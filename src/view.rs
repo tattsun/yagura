@@ -12,7 +12,7 @@ use super::{
     build_pane_view, group_headers, new_tab_label,
 };
 use crate::agent::{self, State};
-use crate::canvas::{Canvas, Font, Hit, Measure, Metrics, Picture, TabsAt};
+use crate::canvas::{Canvas, Cut, Font, Hit, Measure, Metrics, Picture, TabsAt};
 use crate::chrome::{BAR, Input, List, ListRow, Notice, Question, StatusLine, TopTabs, WaitingNote};
 use crate::config::Message;
 use crate::drag::Carried;
@@ -609,8 +609,9 @@ impl WinState {
 
         let tab = &mut self.tabs[self.active];
         let mut views = Vec::with_capacity(words.panes.len());
-        // Where the program's cursor is, for what the input method shows.
-        let mut cursor_at = None;
+        // Where the program takes text, for what the input method shows, and the terminal
+        // that is in.
+        let mut typing = None;
         for (id, part) in tab.pane_rects(frames.layout(areas.main)).0 {
             let focused = id == tab.active_pane;
             let Some(pane) = tab.pane_mut(id) else { continue };
@@ -619,13 +620,14 @@ impl WinState {
             let text = frames.text(part);
             let mut view = build_pane_view(pane, text, focused, &self.palette, tint, found);
             view.underlines = self.links.underlines(id, &view.cells);
-            if let Some(((col, row), _)) = view.cursor {
-                cursor_at = Some(Rect {
+            if let Some((col, row)) = view.typing {
+                let at = Rect {
                     x: text.x + col as f32 * self.gfx.cell_w,
                     y: text.y + row as f32 * self.gfx.cell_h,
                     w: self.gfx.cell_w,
                     h: self.gfx.cell_h,
-                });
+                };
+                typing = Some((at, text));
             }
             views.push(view);
         }
@@ -633,8 +635,8 @@ impl WinState {
         let m = self.gfx.metrics();
         let scroll = &mut self.scroll;
         let picture =
-            words.draw(&areas, &frames, tint, &self.theme, cursor_at, scroll, m, &mut self.gfx.texts);
-        if let Some(at) = picture.caret.or(cursor_at)
+            words.draw(&areas, &frames, tint, &self.theme, typing, scroll, m, &mut self.gfx.texts);
+        if let Some(at) = picture.caret.or(typing.map(|(at, _)| at))
             && self.last_ime_pos != Some(at)
         {
             self.last_ime_pos = Some(at);
@@ -665,7 +667,7 @@ impl Words {
         frames: &Frames,
         tint: &Tint,
         theme: &Theme,
-        cursor: Option<Rect>,
+        typing: Option<(Rect, Rect)>,
         scroll: &mut Scroll,
         m: Metrics,
         measure: &mut dyn Measure,
@@ -684,11 +686,13 @@ impl Words {
         }
         frames::draw(frames, &self.panes, tint, theme, &mut c);
         // What is being composed is over what the program has there.
-        if let (Some(text), Some(at)) = (&self.preedit, cursor) {
+        if let (Some(text), Some((at, terminal))) = (&self.preedit, typing) {
             c.next_layer();
-            let w = c.width(text, Font::NORMAL).max(at.w);
-            c.fill(Rect { w, ..at }, theme.line);
-            c.text(text, Font::NORMAL, theme.text, at.x, at.y + at.h / 2.0, w + 1.0);
+            let place = place_to_compose(c.width(text, Font::NORMAL), at, terminal);
+            c.fill(place, theme.line);
+            let middle = place.y + place.h / 2.0;
+            c.text_cut(text, Font::NORMAL, theme.text, place.x, middle, place.w + 1.0, Cut::Start);
+            c.picture.caret = Some(Rect { w: at.w, ..place });
         }
         if let Some(link) = &self.link {
             c.next_layer();
@@ -724,6 +728,13 @@ impl Words {
         }
         c.picture
     }
+}
+
+/// Where text that wide goes while it is being composed: at the cursor, or as far left of
+/// it as it takes to stay inside the terminal. If it is wider than that, its end is shown.
+fn place_to_compose(width: f32, at: Rect, terminal: Rect) -> Rect {
+    let w = width.ceil().max(at.w).min(terminal.w);
+    Rect { x: at.x.min(terminal.x + terminal.w - w), w, ..at }
 }
 
 #[cfg(test)]
@@ -792,6 +803,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_is_composed_stays_inside_the_terminal() {
+        let terminal = Rect { x: 100.0, y: 50.0, w: 800.0, h: 400.0 };
+        let at = |x: f32| Rect { x, y: 70.0, w: 10.0, h: 20.0 };
+        let place = |width: f32, x: f32| {
+            let Rect { x, y, w, h } = place_to_compose(width, at(x), terminal);
+            assert_eq!((y, h), (70.0, 20.0), "in the line of the cursor");
+            (x, w)
+        };
+        assert_eq!(place(60.0, 300.0), (300.0, 60.0));
+        assert_eq!(place(4.0, 300.0), (300.0, 10.0), "all of the cursor is covered");
+        assert_eq!(place(60.0, 840.0), (840.0, 60.0), "it just fits");
+        assert_eq!(place(59.3, 890.0), (840.0, 60.0), "from the last column to the left");
+        assert_eq!(place(800.0, 890.0), (100.0, 800.0));
+        assert_eq!(place(2000.0, 300.0), (100.0, 800.0), "as much of it as there is room for");
     }
 
     #[test]

@@ -207,6 +207,9 @@ pub struct PaneView {
     /// Cursor position in pane cells (col, row), and its color; None when hidden
     /// or the pane is not focused.
     pub cursor: Option<((usize, usize), Rgb)>,
+    /// The cell where text goes, also if the program hides the cursor there; None if the
+    /// pane is not focused. Only for what the input method shows.
+    pub typing: Option<(usize, usize)>,
 }
 
 #[derive(PartialEq, Eq, Hash)]

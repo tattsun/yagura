@@ -95,6 +95,13 @@ macOS; [the README](README.md#keys) has the others.
 
 - **Input**: letters, Japanese through an IME, Option+B / Option+F at a prompt,
   Ctrl keys.
+  - Japanese in Claude Code, which hides the cursor: what you compose is in its line for
+    the input, with the candidates next to it. Neither moves while it works. Not on
+    Windows, where ConPTY does not say where a hidden cursor is: there you only see the
+    candidates.
+  - Near the right edge of a pane, with another one next to it: all of it can be read, and
+    it stays inside the pane. Commit a word and go on with the next at once: that comes
+    after the first one.
 - **Width**: `echo "日本語 漢字 カナ 🦀 ┌─┐ ABC"` lines up with the text below it.
 - **Programs**: vim and htop, scrolling with the wheel, selecting, ⌘C and ⌘V.
 - **Links**: with an address in the text, in the middle of a Japanese sentence, and one
